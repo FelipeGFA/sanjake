@@ -55,9 +55,16 @@ pub(crate) fn of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
 }
 
 /// Whether priorities are set (`LARP_RESIDENCY_PRIORITY`).
+/// Defaults to off on Windows WDDM (avoids VidMm residency paging stalls on 8 GB cards;
+/// set `LARP_RESIDENCY_PRIORITY=1` or `on` to enable).
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_RESIDENCY_PRIORITY", "residency priorities of the card memory the frame uses")
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_PRIORITY")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: residency priorities of the card memory the frame uses (LARP_RESIDENCY_PRIORITY)");
+        on
+    })
 }
 
 /// Objects given a priority, and calls that failed.

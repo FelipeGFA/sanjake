@@ -267,3 +267,37 @@ Com todas as otimizações de engine (Waves 1, 2A e 3 + `options.ini` de produç
 
 - **Testes unitários:** `larp-gpu` (**110 passed, 0 failed**), `larp-hle` (**81 passed, 0 failed**), `larp-formats` (**45 passed, 0 failed**).
 - **Auditoria visual (`captures/w11-final-prod`):** **`9.7/10 PASS`** (sem flickering, iluminação/texturas/sombras e legendas limpas).
+
+---
+
+## 11. Wave 12 — Redução de Tráfego PCIe/VRAM, WDDM Residency Default Off e Zero-Alloc (`bee4cd4` + `ef84d41`)
+
+### 11.1 Diagnóstico `-CardTimes` na Baseline (`w12-base-diag`, `76835a9`)
+- `gpu_copy_avg = 44.7–49.2%` (saturação da Copy Engine via PCIe 4.0 x8 na RX 6650 XT 8 GB).
+- `between lists = 3.91–6.02 ms` (até `18.52 ms` em streaming), com `behind a wait for the copy queue = 1.25–2.24 ms` (até `7.16 ms`, pico `43.8 ms`) e `layer: mip handles' copies = 0.38–10.44 ms`.
+
+### 11.2 Otimizações Aplicadas e Validadas em A/B
+- **Batch A (`bee4cd4`) — Redução massiva de CopyQueue e VRAM:**
+  - **PR `#3900` (`bufobj.rs`, `host.rs`, `shadow.rs`):** upload incremental por spans sujos de 256 bytes para `bufobj` shadows (corta ~96,7% do tráfego de buffer objects, reduz staging compartilhado em ~115 MB e faz os uploads caberem no limiar direto `LARP_DIRECT_COPIES_KB=512` na graphics queue).
+  - **PR `#2420` (`resource.rs`, `barriers.rs`, `descriptor/host.rs`, `fsr.rs`, `list.rs`, `passrec.rs`, `queue.rs`, `texture.rs`):** alocação sob demanda do backing UAV (`twin`) de texturas de profundidade, economizando VRAM nos 8 GB.
+  - **PR `#3634` (`mips.rs`):** deduplicação de conjuntos de mips mantidos mais grossos via `ContentIndex` quando versões mais finas entram no cache.
+- **Batch B (`ef84d41`) — WDDM 8 GB Residency + Zero-Alloc CPU/Recording:**
+  - **`residency.rs`:** `LARP_RESIDENCY_PRIORITY` passa a default `off` (opt-in via `LARP_RESIDENCY_PRIORITY=1`/`on`), eliminando stalls síncronos de paginação VidMm no WDDM em GPUs de 8 GB.
+  - **PR `#3756` (`fsr.rs`):** remove alocações temporárias (`Vec`) no dispatch do FSR.
+  - **PR `#2478` (`descriptor/stage.rs`):** reusa buffer de scratch na aposentadoria de descriptors (`Order::ready`).
+  - **PR `#3236` (`queue.rs`):** snapshot CoW (`Arc<Vec<usize>>`) para `WAITING` queues.
+  - **PR `#2165` (`draw.rs`, `pipeline/host.rs`, `primitive.rs`):** elimina alocação de `Vec` por draw na expansão de retângulos.
+- **Rejeitado por instabilidade em A/B:** `7e0a7f0` (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` em `crates/larp-shader/src/emit/rayquery.rs`) causou `0x887A0006` (`DEVICE_HUNG`) aos 12,5s no driver AMD RDNA2 (`32.0.21045.29003`) e foi revertido imediatamente.
+
+### 11.3 Validação A/B (FSR Balanced `1120×624 -> 1920×1080`, `taa=0`, `-Tuning`, 90s)
+| Faixa | Baseline (`w11-dir512`, `76835a9`) | `w12-batchB` (`ef84d41`, run 1) | `w12-final-prod` (`ef84d41`, run 2) | Ganho Real vs Baseline |
+| :--- | :--- | :--- | :--- | :--- |
+| **Global (`>=1k draws`, `n=20`)** | `19.86 FPS` (`52.41 ms`) | `21.80 FPS` (`48.04 ms`) | **`22.28 FPS` (`47.46 ms`)** | **`+12.2%` FPS / `-4.95 ms`** |
+| **Leves (`1k–2k draws`)** | `21.84 FPS` (`46.44 ms`, pico `24.6`) | `24.67 FPS` (`40.68 ms`, pico `27.0`) | **`24.68 FPS` (`41.82 ms`, pico `27.6 / 36.2 ms`)** | **`+13.0%` FPS / `-4.62 a -5.76 ms`** |
+| **Médias/Pesadas (`2k–3.5k draws`)** | `16.18 FPS` (`62.10 ms`, pico `17.3`) | `17.36 FPS` (`58.14 ms`, pico `19.3`) | **`18.52 FPS` (`55.23 ms`, pico `24.7 / 40.4 ms`)** | **`+14.5%` FPS / `-6.87 ms`** |
+| **Pesadas (`3.5k+ draws`)** | `13.35 FPS` (`74.80 ms`) | **`14.25 FPS` (`70.55 ms`, pico `15.3`)** | — | **`+6.7%` FPS / `-4.25 ms`** |
+| **GPU 3D / Copy Engine** | `94.8%` / `49.2%` | `96.1%` / **`37.4%`** | **`96.4%` / `39.4%`** | **`+1.6 pp` 3D / `-9.8 a -11.8 pp` Copy** |
+| **Tempo total (boot + 90s)** | `157.4s` | **`145.4s`** | **`149.1s`** | **`-8.3 a -12.0s`** |
+| **Estabilidade** | `WORLD_OK`, `0` erros | `WORLD_OK`, `0` erros | **`WORLD_OK`, `0` erros** | Limpo |
+
+- **Auditoria visual (`captures/w12-final-prod`):** **`9.8/10 PASS`** (zero flickering, iluminação/RTGI, sombras, texturas, geometria e legendas 100% íntegros).

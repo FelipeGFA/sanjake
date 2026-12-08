@@ -326,6 +326,10 @@ struct Lower<'a> {
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    /// Preferred resource instruction and first dword for each descriptor load.
+    descriptor_uses: std::cell::OnceCell<HashMap<Site, (Site, u8)>>,
+    /// First equivalent scalar load which supplies a resource descriptor.
+    descriptor_twins: std::cell::OnceCell<HashMap<(Address, &'static str), (Site, u8)>>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
@@ -3092,6 +3096,8 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            descriptor_uses: Default::default(),
+            descriptor_twins: Default::default(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
@@ -8597,22 +8603,27 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
-        };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
+        let uses = self.descriptor_uses.get_or_init(|| {
+            let mut uses = HashMap::new();
+            // The first non-scalar use wins. A scalar load is the fallback
+            // only when no image or buffer instruction uses that descriptor.
+            for scalar in [false, true] {
+                for d in &x.res.descriptors {
+                    if d.role != Role::Resource
+                        || matches!(x.p.blocks[d.site.0].insts[d.site.1].fields, Fields::Smem { .. }) != scalar
+                    {
+                        continue;
+                    }
+                    for leaf in d.source.leaves() {
+                        if let Source::Loaded { load, first } = *leaf {
+                            uses.entry(load).or_insert((d.site, first));
+                        }
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |of: Site| uses.get(&of).copied();
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -8623,12 +8634,17 @@ impl<'a> Lower<'a> {
         let address = self.scalar.get(&site).copied();
         let twin = || {
             let a = address?;
-            let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
-                .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
+            let twins = self.descriptor_twins.get_or_init(|| {
+                let mut twins = HashMap::new();
+                for &(s, address) in &x.res.scalar {
+                    if let Some(u) = use_of(s) {
+                        let name = x.p.blocks[s.0].insts[s.1].name();
+                        twins.entry((address, name)).or_insert(u);
+                    }
+                }
+                twins
+            });
+            twins.get(&(a, inst.name())).copied()
         };
         let use_at = use_of(site).or_else(twin);
         let (first, src, props, image, uav, used) = if let Some((at, first)) = use_at {
@@ -15089,22 +15105,18 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut seen = HashMap::<Value, SeenConditions>::new();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            let done = seen.entry(v).or_default();
-            // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            if !seen.entry(v).or_default().visit(&known) {
                 continue;
             }
-            done.push(known.clone());
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -15548,6 +15560,121 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
         }),
         _ => false,
+    }
+}
+
+const MAX_KNOWN: usize = 4;
+type Fact = (Bool, bool);
+
+/// Conditions already explored at a join. An earlier subset covers every
+/// assignment covered by the new condition. Keep the usual short list cheap;
+/// for heavily revisited joins, query the at most 16 subsets of the new key.
+#[derive(Default)]
+struct SeenConditions {
+    short: Vec<Vec<Fact>>,
+    indexed: Option<HashSet<Vec<Fact>>>,
+    sizes: u8,
+}
+
+impl SeenConditions {
+    fn canonical(facts: &[Fact], sorted: &mut [Fact; MAX_KNOWN]) -> usize {
+        sorted[..facts.len()].copy_from_slice(facts);
+        sorted[..facts.len()].sort_unstable();
+        let mut len = 0;
+        for i in 0..facts.len() {
+            if len == 0 || sorted[len - 1] != sorted[i] {
+                sorted[len] = sorted[i];
+                len += 1;
+            }
+        }
+        len
+    }
+
+    fn visit(&mut self, known: &[Fact]) -> bool {
+        if self.indexed.is_none() {
+            if self.short.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+                return false;
+            }
+            if self.short.len() < 12 {
+                self.short.push(known.to_vec());
+                return true;
+            }
+            let mut index = HashSet::new();
+            for mut key in std::mem::take(&mut self.short) {
+                key.sort_unstable();
+                key.dedup();
+                self.sizes |= 1 << key.len();
+                index.insert(key);
+            }
+            self.indexed = Some(index);
+        }
+        let index = self.indexed.as_mut().expect("promoted");
+        let mut sorted = [(Bool::FALSE, false); MAX_KNOWN];
+        let len = Self::canonical(known, &mut sorted);
+        let full = (1u8 << len) - 1;
+        if self.sizes & (1 << len) != 0 && index.contains(&sorted[..len]) {
+            return false;
+        }
+        if self.sizes & full != 0 {
+            let mut subset = sorted;
+            for bits in 0..full {
+                let n = bits.count_ones() as usize;
+                if self.sizes & (1 << n) == 0 {
+                    continue;
+                }
+                let mut at = 0;
+                for (i, &fact) in sorted[..len].iter().enumerate() {
+                    if bits & (1 << i) != 0 {
+                        subset[at] = fact;
+                        at += 1;
+                    }
+                }
+                if index.contains(&subset[..n]) {
+                    return false;
+                }
+            }
+        }
+        self.sizes |= 1 << len;
+        index.insert(sorted[..len].to_vec());
+        true
+    }
+}
+
+#[cfg(test)]
+mod seen_conditions_tests {
+    use super::{Bool, Fact, SeenConditions};
+
+    #[test]
+    fn indexed_visits_match_the_subset_scan_with_duplicate_and_reordered_facts() {
+        let facts = [(Bool::FALSE, false), (Bool::FALSE, true), (Bool::TRUE, false), (Bool::TRUE, true)];
+        let mut seen = SeenConditions::default();
+        let mut reference: Vec<Vec<Fact>> = Vec::new();
+        let mut check = |key: &[Fact]| {
+            let new = !reference.iter().any(|old| old.iter().all(|f| key.contains(f)));
+            assert_eq!(seen.visit(key), new, "{key:?}");
+            if new {
+                reference.push(key.to_vec());
+            }
+        };
+        // Descending size forces the index to grow before a smaller key can cover a larger one.
+        for size in (1..=4).rev() {
+            for mask in 1u8..16 {
+                if mask.count_ones() != size {
+                    continue;
+                }
+                let mut key: Vec<_> = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| facts[i]).collect();
+                check(&key);
+                key.reverse();
+                check(&key);
+                while key.len() < 4 {
+                    key.push(key[0]);
+                    check(&key);
+                }
+            }
+        }
+        check(&[]);
+        check(&facts);
+        assert!(seen.indexed.is_some());
     }
 }
 

@@ -149,6 +149,27 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// The card's room under the target at the last look, in bytes (`NO_FIGURES` before a look or where
+/// the system reports no figures).
+static ROOM: AtomicU64 = AtomicU64::new(NO_FIGURES);
+const NO_FIGURES: u64 = u64::MAX;
+/// The looks that set [`ROOM`], counted after it is set.
+static ROOM_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// The card's room under the target as of the last look, `None` where the system reports no figures,
+/// with the count of looks it is from (lock-free, safe to read under the title's pager lock).
+pub(crate) fn room() -> (u64, Option<u64>) {
+    let looks = ROOM_LOOKS.load(std::sync::atomic::Ordering::Acquire);
+    let room = ROOM.load(Relaxed);
+    (looks, (room != NO_FIGURES).then_some(room))
+}
+
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    ROOM.store(room.unwrap_or(NO_FIGURES), Relaxed);
+    ROOM_LOOKS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -165,6 +186,8 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    ROOM.store(l.figures.map_or(NO_FIGURES, |f| f.target().saturating_sub(f.used)), Relaxed);
+    ROOM_LOOKS.fetch_add(1, std::sync::atomic::Ordering::Release);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);

@@ -119,6 +119,54 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// `g_sys_pause_q`: bit 0 kind 1 pause, bit 1 kind 2 streaming pause; 0 if unknown.
+    pub sys_pause: usize,
+    /// `g_user_pause_q`, `g_menu_pause_q`, `g_ui_frontend_active`; 0 if unknown.
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub ui_frontend: usize,
+}
+
+/// Bit 1 of `g_sys_pause_q` held while the title waits on streaming around a point.
+pub const STREAMING_PAUSE: u8 = 1 << 1;
+
+/// Minimum extra budget granted per loan step (64 MiB).
+const LOAN_STEP: u64 = 64 << 20;
+
+/// Small UI/map/icon category budgets at or below this size stay unscaled by default.
+const SMALL_CATEGORY_LIMIT: u64 = 32 << 20;
+
+/// Default minimum pause/map loan cushion when DXGI room is temporarily 0 on 8 GB GPUs.
+const DEFAULT_PAUSE_LOAN_MB: u64 = 384;
+
+/// Active pause reason detected in the title's state bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PauseKind {
+    Streaming,
+    MenuOrMap,
+}
+
+fn protect_small_categories() -> bool {
+    static PROTECT: OnceLock<bool> = OnceLock::new();
+    *PROTECT.get_or_init(|| !matches!(std::env::var("LARP_PROTECT_SMALL_CATEGORIES").as_deref(), Ok("0" | "false" | "off")))
+}
+
+fn pause_min_loan_bytes() -> u64 {
+    static MIN_BYTES: OnceLock<u64> = OnceLock::new();
+    *MIN_BYTES.get_or_init(|| {
+        let mb = match std::env::var("LARP_PAUSE_LOAN_MB") {
+            Ok(v) => {
+                let t = v.trim();
+                if t.eq_ignore_ascii_case("off") || t == "0" {
+                    0
+                } else {
+                    t.parse::<u64>().unwrap_or(DEFAULT_PAUSE_LOAN_MB)
+                }
+            }
+            Err(_) => DEFAULT_PAUSE_LOAN_MB,
+        };
+        mb.min(4096) << 20
+    })
 }
 
 /// The title's streaming categories, each with a budget of its own.
@@ -129,6 +177,16 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// The title's own pool budget and the one [`lower_budget`] lowered it to,
+/// in bytes; both 0 while the title's stands (nothing is lent).
+static OWN: AtomicU64 = AtomicU64::new(0);
+static LOWERED: AtomicU64 = AtomicU64::new(0);
+/// The most the budget may be lent up to in the current pause; 0 while none is lent.
+static CEILING: AtomicU64 = AtomicU64::new(0);
+/// The count of looks at the card (`cardmem::room`) that [`CEILING`] was last set at.
+static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+/// Loans made since the start (`Locked::lend`).
+static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -202,7 +260,9 @@ fn lower_budget() {
         );
         return;
     }
+    let protect_small = protect_small_categories();
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected_count = 0usize;
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
@@ -210,14 +270,22 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = if protect_small && c[0] > 0 && c[0] <= SMALL_CATEGORY_LIMIT {
+                protected_count += 1;
+                c[0] & !0xFFFF
+            } else {
+                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+            };
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    OWN.store(own, Relaxed);
+    LOWERED.store(asked, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
+        protected_small_categories = protected_count,
         "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
@@ -292,6 +360,130 @@ impl Locked {
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    fn set_budget(&self, v: u64) {
+        // SAFETY: as above; written under the pager lock.
+        unsafe { (self.0.budget as *mut u64).write_volatile(v) }
+    }
+    fn pause_kind(&self) -> Option<PauseKind> {
+        // SAFETY: the title's pause flags are single bytes in its mapped image.
+        unsafe {
+            let sys = if self.0.sys_pause != 0 {
+                (self.0.sys_pause as *const u8).read_volatile()
+            } else {
+                0
+            };
+            if sys & STREAMING_PAUSE != 0 {
+                return Some(PauseKind::Streaming);
+            }
+            let menu = self.0.menu_pause != 0 && (self.0.menu_pause as *const u8).read_volatile() != 0;
+            let user = self.0.user_pause != 0 && (self.0.user_pause as *const u8).read_volatile() != 0;
+            let frontend = self.0.ui_frontend != 0 && (self.0.ui_frontend as *const u8).read_volatile() != 0;
+            if menu || user || frontend || (sys & 1) != 0 {
+                return Some(PauseKind::MenuOrMap);
+            }
+        }
+        None
+    }
+    fn lend(&self, asked: u64) -> bool {
+        let lowered = LOWERED.load(Relaxed);
+        let Some(kind) = self.pause_kind() else {
+            return false;
+        };
+        if lowered == 0 {
+            return false;
+        }
+        let first = CEILING.load(Relaxed) == 0;
+        let ceiling = self.pause_ceiling();
+        if first {
+            let mb = |b: u64| b >> 20;
+            let (used, budget, room) = (self.used(), self.budget(), crate::cardmem::room().1);
+            if ceiling > budget {
+                tracing::info!(
+                    pause = ?kind,
+                    budget_mb = mb(budget),
+                    own_mb = mb(OWN.load(Relaxed)),
+                    card_room_mb = room.map(mb),
+                    min_loan_mb = mb(pause_min_loan_bytes()),
+                    "streamed memory: title paused ({:?}) with pool full at {} MB; lending up to {} MB",
+                    kind,
+                    mb(used),
+                    mb(ceiling)
+                );
+            } else {
+                tracing::info!(
+                    pause = ?kind,
+                    budget_mb = mb(budget),
+                    card_room_mb = room.map(mb),
+                    "streamed memory: title paused ({:?}) with pool full at {} MB, no room to lend",
+                    kind,
+                    mb(used)
+                );
+            }
+        }
+        let Some(to) = loan(self.used(), asked, self.budget(), ceiling) else {
+            return false;
+        };
+        self.set_budget(to);
+        LOANS.fetch_add(1, Relaxed);
+        true
+    }
+    fn pause_ceiling(&self) -> u64 {
+        let (look, room) = crate::cardmem::room();
+        let ceiling = CEILING.load(Relaxed);
+        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
+            return ceiling;
+        }
+        let used = self.used();
+        let min_loan = pause_min_loan_bytes();
+        let effective_room = room.map(|r| r.max(min_loan));
+        let fresh = loan_ceiling(used, OWN.load(Relaxed), effective_room);
+        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        CEILING.store(ceiling, Relaxed);
+        CEILING_LOOK.store(look, Relaxed);
+        ceiling
+    }
+    fn loans(&self) -> (u64, u64) {
+        (self.budget(), LOANS.load(Relaxed))
+    }
+    fn unlend(&self, before: (u64, u64)) {
+        if self.budget() == before.0 {
+            return;
+        }
+        self.set_budget(before.0.max(self.used().saturating_add(0xFFFF) & !0xFFFF));
+        LOANS.store(before.1, Relaxed);
+    }
+    fn repay(&self) {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 || (CEILING.load(Relaxed) == 0 && self.budget() <= lowered) {
+            return;
+        }
+        let budget = self.budget();
+        if self.pause_kind().is_some() {
+            if CEILING.load(Relaxed) != 0 {
+                let to = repaid(budget, lowered.max(self.pause_ceiling()), self.used());
+                if to != budget {
+                    self.set_budget(to);
+                }
+            }
+            return;
+        }
+        if CEILING.swap(0, Relaxed) != 0 {
+            tracing::info!(
+                loans = LOANS.load(Relaxed),
+                "streamed memory: pause ended with budget at {} MB (in use {} MB); stepping back to {} MB",
+                budget >> 20,
+                self.used() >> 20,
+                lowered >> 20
+            );
+        }
+        let to = repaid(budget, lowered, self.used());
+        if to != budget {
+            self.set_budget(to);
+            if to == lowered {
+                tracing::info!("streamed memory: lent budget back at {} MB", lowered >> 20);
+            }
+        }
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -641,7 +833,7 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        if t.used() == t.budget() {
+        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
             add(REFUSED_BUDGET, 1);
             return None;
         }
@@ -764,13 +956,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    t.repay();
+    let before = t.loans();
+    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         add(REFUSED_BUDGET, 1);
         return false;
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
+        t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
@@ -802,6 +997,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        t.unlend(before);
         add(REFUSED_MAPS, 1);
         return false;
     }
@@ -881,6 +1077,7 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    t.repay();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1041,4 +1238,171 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
+    let need = used.checked_add(asked)?;
+    (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
+}
+
+fn loan_ceiling(used: u64, own: u64, room: Option<u64>) -> u64 {
+    let Some(room) = room else { return used };
+    (own.min(used.saturating_add(room)) & !0xFFFF).max(used)
+}
+
+fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
+    budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct FakeTitle {
+        lock: Mutex<()>,
+        used: u64,
+        budget: u64,
+        starved: u8,
+        peak: u64,
+        categories: [u64; CATEGORIES],
+        sys_pause: u8,
+        user_pause: u8,
+        menu_pause: u8,
+        ui_frontend: u8,
+    }
+
+    static mut FAKE: FakeTitle = FakeTitle {
+        lock: Mutex::new(()),
+        used: 0,
+        budget: 0,
+        starved: 0,
+        peak: 0,
+        categories: [0; CATEGORIES],
+        sys_pause: 0,
+        user_pause: 0,
+        menu_pause: 0,
+        ui_frontend: 0,
+    };
+
+    extern "system" fn fake_lock(_: usize) {}
+    extern "system" fn fake_unlock(_: usize) {}
+
+    fn setup_fake<'a>(used: u64, budget: u64) -> std::sync::MutexGuard<'a, ()> {
+        let guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let f = &raw mut FAKE;
+            (*f).used = used;
+            (*f).budget = budget;
+            (*f).starved = 0;
+            (*f).peak = used;
+            (*f).categories = [
+                1029 * MIB, 96 * MIB, 100 * MIB, 80 * MIB, 100 * MIB,
+                16 * MIB, 8 * MIB, 16 * MIB, 1 * MIB, 0,
+            ];
+            (*f).sys_pause = 0;
+            (*f).user_pause = 0;
+            (*f).menu_pause = 0;
+            (*f).ui_frontend = 0;
+            let _ = TITLE.set(Title {
+                lock: (&raw mut (*f).lock) as usize,
+                lock_fn: fake_lock as *const () as usize,
+                unlock_fn: fake_unlock as *const () as usize,
+                used: (&raw mut (*f).used) as usize,
+                budget: (&raw mut (*f).budget) as usize,
+                starved: (&raw mut (*f).starved) as usize,
+                peak: (&raw mut (*f).peak) as usize,
+                categories: (&raw mut (*f).categories) as usize,
+                sys_pause: (&raw mut (*f).sys_pause) as usize,
+                user_pause: (&raw mut (*f).user_pause) as usize,
+                menu_pause: (&raw mut (*f).menu_pause) as usize,
+                ui_frontend: (&raw mut (*f).ui_frontend) as usize,
+            });
+        }
+        OWN.store(0, Relaxed);
+        LOWERED.store(0, Relaxed);
+        CEILING.store(0, Relaxed);
+        CEILING_LOOK.store(0, Relaxed);
+        LOANS.store(0, Relaxed);
+        ASKED.store(0, Relaxed);
+        guard
+    }
+
+    #[test]
+    fn loan_and_ceiling_math() {
+        assert_eq!(loan(2200 * MIB, 4 * MIB, 2200 * MIB, 3977 * MIB), Some(2268 * MIB));
+        assert_eq!(loan(3950 * MIB, 4 * MIB, 3950 * MIB, 3977 * MIB), Some(3977 * MIB));
+        assert_eq!(loan(3975 * MIB, 4 * MIB, 3975 * MIB, 3977 * MIB), None);
+        assert_eq!(loan_ceiling(2200 * MIB, 3977 * MIB, Some(384 * MIB)), 2584 * MIB);
+        assert_eq!(loan_ceiling(3800 * MIB, 3977 * MIB, Some(384 * MIB)), 3977 * MIB);
+        assert_eq!(loan_ceiling(2200 * MIB, 3977 * MIB, None), 2200 * MIB);
+    }
+
+    #[test]
+    fn small_categories_are_protected_when_lowering_budget() {
+        let _g = setup_fake(0, 3977 * MIB);
+        ASKED.store(2200 * MIB, Relaxed);
+        lower_budget();
+        unsafe {
+            let f = &raw const FAKE;
+            assert_eq!((*f).budget, 2200 * MIB);
+            // Large pool (1029 MB) scaled down; small pools (<= 32 MB) kept intact.
+            assert!((*f).categories[0] < 600 * MIB);
+            assert_eq!((*f).categories[5], 16 * MIB);
+            assert_eq!((*f).categories[6], 8 * MIB);
+            assert_eq!((*f).categories[7], 16 * MIB);
+            assert_eq!((*f).categories[8], 1 * MIB);
+        }
+    }
+
+    #[test]
+    fn menu_pause_lends_with_zero_card_room_and_repays_after() {
+        let _g = setup_fake(2200 * MIB, 3977 * MIB);
+        ASKED.store(2200 * MIB, Relaxed);
+        lower_budget();
+        crate::cardmem::set_room(Some(0));
+
+        let t = Locked::take();
+        // Outside pause: refused.
+        assert!(!t.lend(4 * MIB));
+
+        // Open map (`menu_pause = 1`): lends with 384 MB floor even when card room is 0.
+        unsafe { (*(&raw mut FAKE)).menu_pause = 1; }
+        assert!(t.lend(8 * MIB));
+        assert_eq!(t.budget(), 2272 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 1);
+
+        // Simulated map allocations within ceiling.
+        t.set_used(2260 * MIB);
+        t.repay();
+        assert_eq!(t.budget(), 2272 * MIB);
+
+        // Close map (`menu_pause = 0`) and unload assets: budget steps back to 2200 MB.
+        unsafe { (*(&raw mut FAKE)).menu_pause = 0; }
+        t.repay();
+        assert_eq!(t.budget(), 2260 * MIB);
+        t.set_used(2100 * MIB);
+        t.repay();
+        assert_eq!(t.budget(), 2200 * MIB);
+    }
+
+    #[test]
+    fn unlend_restores_budget_on_failed_map() {
+        let _g = setup_fake(2200 * MIB, 3977 * MIB);
+        ASKED.store(2200 * MIB, Relaxed);
+        lower_budget();
+        crate::cardmem::set_room(Some(500 * MIB));
+        unsafe { (*(&raw mut FAKE)).sys_pause = STREAMING_PAUSE; }
+
+        let t = Locked::take();
+        let before = t.loans();
+        assert!(t.lend(16 * MIB));
+        assert_eq!(t.budget(), 2280 * MIB);
+        t.unlend(before);
+        assert_eq!(t.budget(), 2200 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 0);
+    }
 }

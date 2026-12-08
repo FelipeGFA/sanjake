@@ -161,3 +161,32 @@ Com todas as otimizações de engine (Waves 1, 2A e 3 + `options.ini` de produç
   - **Estabilidade:** **`REASON=WORLD_OK`**, `0` erros, `0` draws descartados; auditoria visual (`flash`) em `captures/w1080-w5-final-prod/`: **`9.5 / 10 PASS`**.
 - **Testes unitários (`cargo test -p larp-gpu --lib`):** **`75 passed; 0 failed; 9 ignored`**.
 - **Limitação remanescente:** `dxc.exe` não está instalado no ambiente para recompilar os 6 shaders de RT em `shaders/replace` (ex.: `6d7fe774` e `7a071f90` que consome `~2.68 ms/frame`), e os próprios shaders do jogo em `GI=default` somam `~33–35 ms` de execução pura na RX 6650 XT em cenas de 5k–6k draws.
+
+---
+
+## 7. Wave 7: Port dos PRs da Comunidade (`larp-amd`) & DXC `v1.8.2407`
+
+### 7.1 PRs Portados e Validados (`12 PRs`)
+- **VRAM / GPU / Streaming:**
+  - **PR #590** (`hostmem.rs`, `residency.rs`, `lib.rs`): `SetResidencyPriority` para manter memória quente de frame residente em 8 GB VRAM.
+  - **PR #519** (`pager.rs`, `cardmem.rs`, `hooks.rs`): proteção de categorias pequenas de streaming e empréstimo de budget em Menu/Map.
+  - **PR #533** (`pieces.rs`): chunks menores para geometria sparse.
+  - **PR #444**: liberação de texture views obsoletas após reset do renderer.
+  - **PR #472** (`antilag.rs`): chamada de Anti-Lag 2 antes da amostragem de input.
+- **CPU / Formatos / Shader Lowering:**
+  - **PR #375** (`slotfree.rs`): cursor de prefixo para eliminar rescan $O(N^2)$ (upstream `#1576`).
+  - **PR #374** (`watch.rs`): scan zero-alloc, binary search em runs e fast path VEH de bloco único (upstream `#1587`).
+  - **PR #372** (`larp-formats/src/texture.rs`): otimização de tiling 3D e cache de `block_log2` (upstream `#1436`).
+  - **PRs #438, #439, #440, #441** (`crates/larp-shader`): reutilização de análise de branch, constantes e declarações DXIL no lowering.
+- **Shaders RT (`shaders/replace`) com `dxc.exe v1.8.2407`:**
+  - Desativados os atomics globais `rt_counts.InterlockedAdd` (`u252`) fora de `LARP_DIAGNOSTICS` nos 6 shaders RT (`08e50a38`, `0fa0a1fc`, `381ef164`, `41d94341`, `6d7fe774`, `8e5d070d`).
+
+### 7.2 PRs Rejeitados / Não Aplicados em A/B
+- **PR #489** (`heap_first_lane` no Windows AMD): causou **`0x887A0005` (`REASON=GPU_FAILURE`)** aos `24.4s` em `w1080-w7-prs`; revertido imediatamente e validado estável em `w1080-w7b-no489`.
+- **DXC `2026_11_26`:** causou `0x887A0005` no `amdxc64`; substituído por **`v1.8.2407` (`2024-07-31`)**.
+- **PRs #571, #622, #442:** conflitos com patches locais já ativos (`dstorage.rs`, `overlay.rs`, `larp-shader`); mantidas as implementações locais equivalentes.
+
+### 7.3 Resultado (`w1080-w7b-no489`, `92.7s` no mundo)
+- **`preparing` (CPU):** caiu para **`2.4–2.7 ms/frame`** (vs `3.2–4.4 ms` na Wave 5).
+- **Frametime & FPS:** **`28.8–39.7 FPS` (`25.2–34.7 ms/frame`)** com **`0.0–0.2 ms on the GPU`** na maior parte das janelas; `gpu3d_avg = 94.7%`, `cpu_avg = 66.3%`, `REASON=WORLD_OK`, `0` erros.
+- **Testes unitários:** `larp-gpu` (**103 testes, 0 falhas**) + `larp-formats` (**39 passed, 0 failed**).

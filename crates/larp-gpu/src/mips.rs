@@ -1572,9 +1572,31 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Texture handle abstraction for [`Store`] so unit tests can exercise real
+/// store state transitions without constructing live D3D12 resources.
+trait StoreTexture: Clone {
+    fn same(&self, other: &Self) -> bool;
+    fn unmade(&self) -> bool;
+    fn bytes(&self) -> Option<u64>;
+}
+
+impl StoreTexture for Arc<Hosted> {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+
+    fn unmade(&self) -> bool {
+        Hosted::unmade(self)
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        Hosted::bytes(self)
+    }
+}
+
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<T = Arc<Hosted>> {
+    hosted: T,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1586,11 +1608,47 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// `first` mip levels present in [`Store`] indexed by `(path, index)` for
+/// `O(1)` lookup of finer or coarser variants of the same texture.
+#[derive(Default)]
+struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+
+impl ContentIndex {
+    fn insert(&mut self, name: Name) {
+        let levels = self.0.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove(&mut self, name: Name) {
+        if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.0.remove(&(name.path, name.index));
+            }
+        }
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.0
+            .get(&(name.path, name.index))
+            .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
+    }
+
+    fn coarser_first_levels(&self, name: Name) -> Vec<u32> {
+        let Some(levels) = self.0.get(&(name.path, name.index)) else {
+            return Vec::new();
+        };
+        levels.iter().copied().filter(|&f| f > name.first).collect()
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: HashMap<Name, Stored>,
+struct Store<T = Arc<Hosted>> {
+    by_name: HashMap<Name, Stored<T>>,
+    by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1602,11 +1660,62 @@ struct Store {
     looked: u64,
 }
 
-impl Store {
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            by_content: ContentIndex::default(),
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: 0,
+        }
+    }
+}
+
+impl<T: StoreTexture> Store<T> {
+    fn insert_entry(&mut self, name: Name, stored: Stored<T>) {
+        self.by_name.insert(name, stored);
+        self.by_content.insert(name);
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored<T>> {
+        let removed = self.by_name.remove(&name)?;
+        self.by_content.remove(name);
+        Some(removed)
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.by_content.has_finer(name)
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the
+    /// same `(path, index)` when a finer level set is inserted or kept.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        let coarser: Vec<Name> = self
+            .by_content
+            .coarser_first_levels(name)
+            .into_iter()
+            .filter_map(|first| {
+                let candidate = Name { path: name.path, index: name.index, first };
+                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
+            })
+            .collect();
+        for candidate in coarser {
+            if let Some(s) = self.remove_entry(candidate) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(SUPERSEDED, 1);
+            }
+        }
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -1639,7 +1748,11 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>) -> bool {
+        self.enter_at(name, key, hosted, hashes, crate::frame::current())
+    }
+
+    fn enter_at(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>, frame: u64) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1649,29 +1762,54 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.drop_coarser_kept(name, frame);
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
-    /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+    /// none left it is kept, if the host made it (and no finer mip set of
+    /// the same texture is already in the store); else it leaves the store.
+    fn release(&mut self, name: Name, hosted: &T) {
+        self.release_with(name, hosted, crate::frame::current(), crate::cardmem::figures, crate::texheap::bytes);
+    }
+
+    fn release_with(
+        &mut self,
+        name: Name,
+        hosted: &T,
+        frame: u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        texheap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return;
+            }
+            s.hosted.bytes()
+        };
+        let Some(bytes) = bytes else {
+            self.remove_entry(name);
             return;
         };
+        if self.has_finer(name) {
+            self.remove_entry(name);
+            self.going.push_back((crate::host::started(), frame, bytes));
+            add(SUPERSEDED, 1);
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.drop_coarser_kept(name, frame);
+        self.trim_with(frame, figures, texheap_bytes);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1681,15 +1819,23 @@ impl Store {
     /// is kept. Looked at once a frame, at the first call of it: a frame
     /// keeps tens of textures and sends tens of submissions.
     fn trim(&mut self) {
+        self.trim_with(crate::frame::current(), crate::cardmem::figures, crate::texheap::bytes);
+    }
+
+    fn trim_with(
+        &mut self,
+        frame: u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        texheap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
         if self.looked == frame {
             return;
         }
         self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
             return;
@@ -1711,7 +1857,7 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = texheap_bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -1723,7 +1869,7 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);

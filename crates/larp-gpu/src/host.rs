@@ -6757,10 +6757,11 @@ pub(crate) fn direct_copies_limit() -> u64 {
         } else {
             None
         };
-        let up_heap_len = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let up_heap_len = up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         let total = pieces.len() + up_heap_len;
         if total > 0 {
-            let up_heap_bytes: u64 = up.iter().map(|s| s.len).sum::<u64>()
+            let up_heap_bytes: u64 = up.iter().map(|s| s.spans.total_len()).sum::<u64>()
                 + heap.as_ref().map_or(0, |(q, _)| q.iter().map(|c| c.len).sum::<u64>());
             let direct_limit = Self::direct_copies_limit();
             // Keep sparse/tiled geometry streaming (`pieces`) on the copy queue;
@@ -6793,13 +6794,16 @@ pub(crate) fn direct_copies_limit() -> u64 {
                 }
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset,
+                        at,
+                        len,
+                    });
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
@@ -6846,7 +6850,7 @@ pub(crate) fn direct_copies_limit() -> u64 {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -6884,7 +6888,9 @@ pub(crate) fn direct_copies_limit() -> u64 {
                     list.ResourceBarrier(&uavs);
                 }
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
+                    });
                 }
                 crate::cardzones::layer_close(&list);
                 self.finish_pre_list(&list, batch)?;
@@ -6899,7 +6905,7 @@ pub(crate) fn direct_copies_limit() -> u64 {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -6918,17 +6924,21 @@ pub(crate) fn direct_copies_limit() -> u64 {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
+            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset,
+                        at,
+                        len,
+                    });
+                });
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -6960,7 +6970,9 @@ pub(crate) fn direct_copies_limit() -> u64 {
                 }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len);
+                    });
                 }
                 crate::cardzones::layer_close(&list);
                 self.finish_pre_list(&list, batch)?;

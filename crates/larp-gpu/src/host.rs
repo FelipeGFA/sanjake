@@ -6721,17 +6721,17 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
 /// Max total copy payload (in bytes) routed directly to the graphics queue
-/// instead of the separate copy queue (`LARP_DIRECT_COPIES_KB`, default 512 KiB;
+/// instead of the separate copy queue (`LARP_DIRECT_COPIES_KB`, default 4096 KiB;
 /// `0` disables direct copies and sends all buffer copies to the copy queue).
-/// Eliminates cross-engine CopyQueue->GraphicsQueue fence bubbles on small
-/// per-submission fed-heap/buffer uploads (~0.6-1.1 ms/frame on RDNA2).
+/// Eliminates cross-engine CopyQueue->GraphicsQueue fence bubbles on
+/// per-submission fed-heap/buffer uploads (~1.5-2.3 ms/frame on RDNA2).
 fn direct_copies_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let kb = std::env::var("LARP_DIRECT_COPIES_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512);
+            .unwrap_or(4096);
         tracing::info!(kb, "direct buffer copies on graphics queue threshold (LARP_DIRECT_COPIES_KB)");
         kb.saturating_mul(1024)
     })
@@ -6740,7 +6740,7 @@ fn direct_copies_limit() -> u64 {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, queue: usize, batch: Option<&mut Vec<Option<ID3D12CommandList>>>) {
+    fn small_and_heap_send(&self, number: u64, queue: usize, mut batch: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -6756,33 +6756,40 @@ fn direct_copies_limit() -> u64 {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let up_heap_len = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up_heap_len;
         if total > 0 {
-            let total_bytes: u64 = pieces.iter().map(|c| c.len).sum::<u64>()
-                + up.iter().map(|s| s.len).sum::<u64>()
+            let up_heap_bytes: u64 = up.iter().map(|s| s.len).sum::<u64>()
                 + heap.as_ref().map_or(0, |(q, _)| q.iter().map(|c| c.len).sum::<u64>());
             let direct_limit = Self::direct_copies_limit();
             // Keep sparse/tiled geometry streaming (`pieces`) on the copy queue;
-            // route only small fed-heap / taken / buffer-object uploads directly
-            // onto the graphics queue to avoid cross-engine CopyQueue->GraphicsQueue stalls.
-            let use_direct = direct_limit > 0
+            // route fed-heap / taken / buffer-object uploads directly onto the
+            // graphics queue (even when `pieces` is active) to avoid
+            // cross-engine CopyQueue->GraphicsQueue stalls.
+            let up_heap_direct = direct_limit > 0
                 && queue == crate::queues::GRAPHICS
-                && pieces.is_empty()
-                && total_bytes <= direct_limit;
+                && up_heap_len > 0
+                && up_heap_bytes <= direct_limit;
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(if up_heap_direct {
+                up_heap_len
+            } else {
+                total
+            });
+            if !up_heap_direct {
+                for c in &pieces {
+                    copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    });
+                }
             }
             for send in &up {
                 copies.push(CopyRef {
@@ -6806,12 +6813,27 @@ fn direct_copies_limit() -> u64 {
                     });
                 }
             }
-            if use_direct {
-                self.copy_send_direct(number, &copies);
+            if up_heap_direct {
+                self.copy_send_direct(number, &copies, batch.as_deref_mut());
+                drop(copies);
+                if !pieces.is_empty() {
+                    let piece_copies: Vec<CopyRef<'_>> = pieces
+                        .iter()
+                        .map(|c| CopyRef {
+                            class: c.class,
+                            to: &c.to,
+                            from: &c.from,
+                            offset: c.offset,
+                            at: c.at,
+                            len: c.len,
+                        })
+                        .collect();
+                    self.copy_send_refs(number, &piece_copies);
+                }
             } else {
                 self.copy_send_refs(number, &copies);
+                drop(copies);
             }
-            drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -7161,7 +7183,12 @@ fn direct_copies_limit() -> u64 {
     /// decay and cache flush before subsequent title command lists read the
     /// copied buffers. Orders behind any prior pending copy-queue work
     /// (`behind_copies`) and marks `sends_made` for compute-queue coherence.
-    fn copy_send_direct(&self, number: u64, copies: &[CopyRef<'_>]) {
+    fn copy_send_direct(
+        &self,
+        number: u64,
+        copies: &[CopyRef<'_>],
+        mut batch: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) {
         let _zone = larp_tracy::zone!("copy_send_direct");
         if copies.is_empty() {
             return;
@@ -7253,7 +7280,7 @@ fn direct_copies_limit() -> u64 {
                             emit_run(&list, run, &mut local);
                         }
                         crate::cardzones::layer_close(&list);
-                        self.finish_pre_list(&list, None)?;
+                        self.finish_pre_list(&list, batch)?;
                         Ok(())
                     })()
                 };
@@ -7285,7 +7312,7 @@ fn direct_copies_limit() -> u64 {
                     }
                     emit_run(&list, run, &mut local);
                     crate::cardzones::layer_close(&list);
-                    self.finish_pre_list(&list, None)?;
+                    self.finish_pre_list(&list, batch.as_deref_mut())?;
                     Ok(())
                 })()
             };

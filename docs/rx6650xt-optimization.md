@@ -190,3 +190,26 @@ Com todas as otimizações de engine (Waves 1, 2A e 3 + `options.ini` de produç
 - **`preparing` (CPU):** caiu para **`2.4–2.7 ms/frame`** (vs `3.2–4.4 ms` na Wave 5).
 - **Frametime & FPS:** **`28.8–39.7 FPS` (`25.2–34.7 ms/frame`)** com **`0.0–0.2 ms on the GPU`** na maior parte das janelas; `gpu3d_avg = 94.7%`, `cpu_avg = 66.3%`, `REASON=WORLD_OK`, `0` erros.
 - **Testes unitários:** `larp-gpu` (**103 testes, 0 falhas**) + `larp-formats` (**39 passed, 0 failed**).
+
+## 8. Wave 8 — Eliminação de Bolhas de `copy_queue` em Cenas Pesadas (`host.rs`)
+
+### 8.1 Diagnóstico (`w1080-w7-diag`, `CardTimes=1`, 5.1k draws)
+- Em cenas pesadas (`5,121 draws/frame`), `between lists` atingia `5.085 ms`, dominado por:
+  - `behind a wait for the copy queue`: `2.322 ms` (`6.0` stretches/frame) — uploads de `heapfeed` + `up` acima de `512 KiB` ou concorrentes com `pieces` iam para `copy_queue` e travavam `GRAPHICS` via `Wait(&copy_fence)` na mesma submissão.
+  - `after layer: copies back behind the lists`: `1.166 ms` (`6.0` stretches/frame) — bolha de espera imediatamente atrás de `copyback::behind`.
+
+### 8.2 Alterações (`crates/larp-gpu/src/host.rs`)
+- **Threshold padrão `LARP_DIRECT_COPIES_KB`:** elevado de `512 KiB` para **`4096 KiB` (`4 MiB`)**.
+- **Desacoplamento `pieces` vs `up + heap` em `small_and_heap_send`:** uploads de `up` (`owned_sends`) e `heapfeed` agora vão direto para `copy_send_direct` na `GRAPHICS` mesmo quando `pieces` (geometria sparse) está ativo na `copy_queue`.
+- **Batching de `copy_send_direct` em `pre_lists`:** `copy_send_direct` agora recebe `batch: Option<&mut Vec<Option<ID3D12CommandList>>>` e empilha sua command list em `pre_lists` em vez de emitir um `ExecuteCommandLists` isolado.
+
+### 8.3 Validação A/B
+- **Diag (`w1080-w8-diag` vs `w1080-w7-diag`, `CardTimes=1`, `135s`):**
+  - Cenas pesadas (`5.1k–5.2k draws/frame`): **`50.4 ms -> 42.9 ms/frame`** (`19.8 -> 23.3 FPS`, **`-7.5 ms`**), `graphics queue` **`39.80 -> 31.64 ms`**.
+  - `after layer: copies back behind the lists`: caiu de `1.166 ms` para `<0.2 ms` (fora do top 20).
+  - `gpu3d_avg`: **`86.4% -> 91.1%`**, `cpu_avg`: **`82.2% -> 76.8%`**.
+- **Produção (`w1080-w8-prod`, `-Tuning`, `90.2s` no mundo):**
+  - **`REASON=WORLD_OK`**, `0` erros, `0` draws dropados.
+  - **`gpu3d_avg = 97.4%`** (vs `94.7%` na Wave 7), **`cpu_avg = 51.2%`** (vs `66.3%` na Wave 7).
+  - **`preparing = 2.0–2.8 ms`** em cenas leves (`35.4–38.5 FPS`), `27.2–32.0 FPS` em médias, `22.3–22.8 FPS` em streaming pesado (`4.1k–4.7k draws`).
+- **Testes unitários:** `cargo test -p larp-gpu --lib` (**86 passed, 0 failed, 12 ignored**).

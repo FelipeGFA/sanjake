@@ -10068,9 +10068,7 @@ pub(crate) fn direct_copies_limit() -> u64 {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let other_active = self.signalled[crate::queues::other(queue)].load(Ordering::Acquire) > 0;
-        let touch = (late && (queue != crate::queues::GRAPHICS || other_active))
-            .then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);

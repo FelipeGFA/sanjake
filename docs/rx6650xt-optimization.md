@@ -213,3 +213,29 @@ Com todas as otimizações de engine (Waves 1, 2A e 3 + `options.ini` de produç
   - **`gpu3d_avg = 97.4%`** (vs `94.7%` na Wave 7), **`cpu_avg = 51.2%`** (vs `66.3%` na Wave 7).
   - **`preparing = 2.0–2.8 ms`** em cenas leves (`35.4–38.5 FPS`), `27.2–32.0 FPS` em médias, `22.3–22.8 FPS` em streaming pesado (`4.1k–4.7k draws`).
 - **Testes unitários:** `cargo test -p larp-gpu --lib` (**86 passed, 0 failed, 12 ignored**).
+
+## 9. Wave 9–10 — Port Cirúrgico de `larpcity/larp` (`release/amd-v1.2.4`) + Modo `Detail` no F9 (`66c42d0`)
+
+### 9.1 Avaliação de `release/amd-v1.2.4` vs Base Wave 8 (`backup/amd-1.2.4-wave9`)
+- O rebase completo para `larpcity/release/amd-v1.2.4` trouxe `LARP_COHERENT_VIEWS=1` por padrão em AMD (`+9 ms` na RDNA2; desligá-lo causou flickering de texturas e iluminação ao abrir o HUD) e `1.08 GB` em Shared System Memory (`gpu_copy_avg = 52%`).
+- Decisão baseada em A/B: manter a base limpa **`amd-4.6` + Waves 1–8** (zero flickering sem precisar de `LARP_COHERENT_VIEWS`) e **portar cirurgicamente** apenas os commits de ganho comprovado da `1.2.4`, sem alterar `larp-shader`.
+
+### 9.2 Commits Portados Cirurgicamente (`66c42d0`)
+- **`#1716` (`db76869`)** (`crates/larp-formats/src/texture.rs`): macro-tile cache-line coalesced detile/tile e static swizzle LUTs.
+- **`#2337` (`7cc0059`)** (`crates/larp-gpu/src/draw.rs`): compactação in-place de ranges unidos.
+- **`#1549` (`64aebe5`)** (`crates/larp-hle/src/modules/dstorage.rs`): fix de *head-of-line blocking* no staging do DirectStorage + cap de workers pela RAM instalada.
+- **`#3219` / `#2378` (`64aebe5`)** (`crates/larp-gpu/src/host.rs`): `self.behind_copies(GRAPHICS)` antes de `sparse tile unmaps` em `tiles_send` (elimina race de `0x887A0006` / `DEVICE_HUNG`).
+- **`#611` (`64aebe5`)** (`crates/larp-gpu/src/host.rs`): espera síncrona em fatias de 1s checando `GetDeviceRemovedReason()` em vez de `WaitForSingleObject(INFINITE)`.
+- **Overlay F9 Modo `Detail` (`64aebe5`)** (`crates/larp-gpu/src/overlay/perf.rs`, `host.rs`): cicla `Off -> Normal -> Detail` (ou `LARP_PERF_OVERLAY=detail`), exibindo `DRAWS` (+ dropped), `CPU/GPU` (`prep` + `wait` ms), `QUEUE` (`in-flight` + `dir 4096K`) e `VRAM ROOM` (`MB free`).
+- **Rejeitado em A/B:** **`#2100` (`mimalloc`)** — no toolchain Windows GNU aumentou `cpu_avg` de `36.4% -> 60.1%` e regrediu `1k–2k draws` (`21.38 -> 18.84 FPS`); revertido em `66c42d0`.
+
+### 9.3 Validação A/B (Mesmo ambiente, FSR Balanced `1120×624 -> 1920×1080`, `taa=0`, `-Tuning`, 90s)
+| Faixa | `w10-baseline` (`698655f`) | `w10-no-mimalloc` (`66c42d0`) | `w10-ab-nores` (`66c42d0`, `LARP_RESIDENCY_PRIORITY=0`) |
+| :--- | :--- | :--- | :--- |
+| **`1000–2000 draws`** | `21.38 FPS` (`47.41 ms`, `prep 3.27 ms`) | `22.2–23.5 FPS` estáveis (`42.6–45.1 ms`) | **`21.25 FPS` (`47.43 ms`, `prep 2.64 ms`, `-19%` CPU)** |
+| **`2000–3500 draws`** | `13.00 FPS` (`85.52 ms`, `prep 11.76 ms`) | **`16.00 FPS` (`64.32 ms`, `+23.1%` FPS)** | **`16.25 FPS` (`61.95 ms`, `+25.0%` FPS, `-23.6 ms`!)** |
+| **`cpu_avg` / `gpu3d_avg`** | `36.4%` / `96.0%` | `42.5%` / **`96.2%`** | **`36.4%`** / `93.8%` |
+| **Estabilidade** | `REASON=WORLD_OK`, `0` erros | `REASON=WORLD_OK`, `0` erros | `REASON=WORLD_OK`, `0` erros |
+
+- **Testes unitários:** `larp-gpu` (**100 testes, 0 falhas**) + `larp-formats` (**45 passed, 0 failed**).
+- **Auditoria visual (`captures/w10-no-mimalloc`):** **`9.8/10 PASS`** (iluminação, reflexos, texturas e legendas limpas, zero flickering/artefatos).

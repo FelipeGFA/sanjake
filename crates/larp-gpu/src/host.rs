@@ -6725,7 +6725,7 @@ impl Host {
 /// `0` disables direct copies and sends all buffer copies to the copy queue).
 /// Eliminates cross-engine CopyQueue->GraphicsQueue fence bubbles on
 /// per-submission fed-heap/buffer uploads (~1.5-2.3 ms/frame on RDNA2).
-fn direct_copies_limit() -> u64 {
+pub(crate) fn direct_copies_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let kb = std::env::var("LARP_DIRECT_COPIES_KB")
@@ -9262,6 +9262,7 @@ fn direct_copies_limit() -> u64 {
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
+            self.behind_copies(crate::queues::GRAPHICS);
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
@@ -10216,7 +10217,13 @@ fn direct_copies_limit() -> u64 {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            while WaitForSingleObject(self.event, 1000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                if let Err(removed) = self.device.GetDeviceRemovedReason() {
+                                    fail(format_args!(
+                                        "host GPU device removed during synchronous submission ({removed})"
+                                    ));
+                                }
+                            }
                         }
                         stood(started);
                         working(true);
@@ -13522,7 +13529,8 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let in_flight = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed)) as u32;
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu, gpu, draws, dropped, in_flight);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);

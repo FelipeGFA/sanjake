@@ -37,24 +37,31 @@ fn parse_perf_overlay(value: Option<&str>) -> bool {
     }
 }
 
+fn parse_perf_overlay_mode(value: Option<&str>) -> u32 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("detail" | "detailed" | "large" | "2") => 2,
+        _ => u32::from(parse_perf_overlay(value)),
+    }
+}
+
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
     let t = TOGGLES.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let on = parse_perf_overlay(std::env::var("LARP_PERF_OVERLAY").ok().as_deref());
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let start = parse_perf_overlay_mode(std::env::var("LARP_PERF_OVERLAY").ok().as_deref());
+    let _ = TOGGLES.compare_exchange(UNREAD, start, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles the panel: Off (0) -> Normal (1) -> Detail (2).
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 3 == 0 {
         super::hide_corner();
     }
 }
@@ -73,11 +80,29 @@ pub(crate) fn presented() {
 /// memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+static PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static GPU_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static DRAWS_F: AtomicU32 = AtomicU32::new(u32::MAX);
+static DROPPED_F: AtomicU32 = AtomicU32::new(u32::MAX);
+static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
+pub(crate) fn second(
+    busy_percent: f64,
+    copied_mb: f64,
+    prep_ms: f64,
+    gpu_wait_ms: f64,
+    draws: f64,
+    dropped: f64,
+    in_flight: u32,
+) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+    PREP_MS.store((prep_ms as f32).to_bits(), Ordering::Relaxed);
+    GPU_WAIT_MS.store((gpu_wait_ms as f32).to_bits(), Ordering::Relaxed);
+    DRAWS_F.store((draws as f32).to_bits(), Ordering::Relaxed);
+    DROPPED_F.store((dropped as f32).to_bits(), Ordering::Relaxed);
+    IN_FLIGHT.store(in_flight, Ordering::Relaxed);
 }
 
 pub(crate) use sampler::frame;
@@ -163,18 +188,20 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles() % 3 == 0 {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let mode = t % 3;
+        if mode == 0 {
             return;
         }
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        let sess = t / 3;
+        if held.as_ref().is_none_or(|s| s.toggles != sess) {
             *held = Some(Sampler {
-                toggles: t,
+                toggles: sess,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
@@ -207,7 +234,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel(now);
+        let panel = s.panel(now, mode == 2);
         super::super::show_in_corner(panel);
     }
 
@@ -494,7 +521,7 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn panel(&mut self, now: Instant, detailed: bool) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -703,6 +730,32 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));
+            }
+            if detailed {
+                let draws = f32::from_bits(super::DRAWS_F.load(Ordering::Relaxed));
+                let dropped = f32::from_bits(super::DROPPED_F.load(Ordering::Relaxed));
+                if !draws.is_nan() {
+                    let (val, tone) = if !dropped.is_nan() && dropped >= 0.5 {
+                        (format!("{draws:.0}/f  -{dropped:.0} drop"), Tone::Fixed)
+                    } else {
+                        (format!("{draws:.0}/f"), Tone::Value)
+                    };
+                    rows.push(line("DRAWS", val, tone));
+                }
+                let prep = f32::from_bits(super::PREP_MS.load(Ordering::Relaxed));
+                let gpu_wait = f32::from_bits(super::GPU_WAIT_MS.load(Ordering::Relaxed));
+                if !prep.is_nan() && !gpu_wait.is_nan() {
+                    let tone = if prep >= 12.0 || gpu_wait >= 8.0 { Tone::Fixed } else { Tone::Value };
+                    rows.push(line("CPU/GPU", format!("prep {prep:.1}  wait {gpu_wait:.1} ms"), tone));
+                }
+                let in_flight = super::IN_FLIGHT.load(Ordering::Relaxed);
+                let direct_kb = crate::host::Host::direct_copies_limit() / 1024;
+                rows.push(line("QUEUE", format!("{in_flight} in-flight  dir {direct_kb}K"), Tone::Dim));
+                if let Some(f) = crate::cardmem::figures() {
+                    let room_mb = f.target().saturating_sub(f.used) >> 20;
+                    let tone = if room_mb < 256 { Tone::Fixed } else { Tone::Value };
+                    rows.push(line("VRAM ROOM", format!("{room_mb} MB free"), tone));
+                }
             }
             Panel { columns: COLUMNS, rows }
         }

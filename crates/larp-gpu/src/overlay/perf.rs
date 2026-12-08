@@ -30,13 +30,20 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
+fn parse_perf_overlay(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
     let t = TOGGLES.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let on = parse_perf_overlay(std::env::var("LARP_PERF_OVERLAY").ok().as_deref());
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -744,6 +751,17 @@ mod sampler {
             assert_eq!(fit("resolution", 3), "res");
             assert_eq!(fit("分辨率", 3), "分");
             assert_eq!(fit("RT", 10), "RT");
+        }
+
+        #[test]
+        fn perf_overlay_defaults_on_and_respects_disable() {
+            assert!(super::super::parse_perf_overlay(None));
+            assert!(super::super::parse_perf_overlay(Some("")));
+            assert!(super::super::parse_perf_overlay(Some("1")));
+            assert!(super::super::parse_perf_overlay(Some("on")));
+            assert!(!super::super::parse_perf_overlay(Some("0")));
+            assert!(!super::super::parse_perf_overlay(Some("off")));
+            assert!(!super::super::parse_perf_overlay(Some("FALSE")));
         }
     }
 }

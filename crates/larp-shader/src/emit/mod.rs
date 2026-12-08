@@ -330,7 +330,17 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+fn amd_wave32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_AMD_WAVE32").is_some_and(|v| v == "1"))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if lower::host_runs_wave64() && !host_uses_wave32() && amd_wave32() {
+        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+            return Ok(shader);
+        }
+    }
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32

@@ -198,6 +198,30 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// Stable digest of the loaded replacement shaders (for invalidating
+/// pipeline warm-skip indices when a replacement changes).
+pub(crate) fn fingerprint() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let Some(Ok(files)) = FOLDER.get() else {
+            return [0u8; 32];
+        };
+        let mut entries: Vec<_> = files.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut h = blake3::Hasher::new();
+        for ((hash, stage), file) in entries {
+            h.update(hash.as_bytes());
+            h.update(&[0]);
+            h.update(stage.as_bytes());
+            h.update(&[0]);
+            h.update(&(file.bytes.len() as u64).to_le_bytes());
+            h.update(&file.bytes);
+            h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
+        }
+        *h.finalize().as_bytes()
+    })
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.

@@ -23,7 +23,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -446,7 +446,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = std::thread::available_parallelism()
+            .map_or(4, |n| (n.get() / 2).clamp(2, 6));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -953,7 +954,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = ScratchBuf::take(size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1023,13 +1024,13 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = ScratchBuf::take(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        packed.0.truncate(n);
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1120,19 +1121,106 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Largest thread-local read/inflate scratch buffer retained between requests
+/// (matches `store::SCRATCH_RETAIN_CAP`).
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+
+thread_local! {
+    /// Two reusable scratch slots per worker thread: one for file reads /
+    /// bounce copies and a second when zlib+BCPack holds source and inflated
+    /// intermediate buffers simultaneously.
+    static READ_SCRATCH: RefCell<[Vec<u8>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// A `Vec<u8>` checked out from [`READ_SCRATCH`] and returned on drop when its
+/// capacity does not exceed [`SCRATCH_RETAIN_CAP`].
+struct ScratchBuf(Vec<u8>);
+
+impl ScratchBuf {
+    fn take(size: usize) -> Self {
+        if size == 0 {
+            return Self(Vec::new());
+        }
+        if size > SCRATCH_RETAIN_CAP {
+            return Self(vec![0; size]);
+        }
+        let mut buf = READ_SCRATCH.with_borrow_mut(|slots| {
+            if slots[0].capacity() >= slots[1].capacity() {
+                std::mem::take(&mut slots[0])
+            } else {
+                std::mem::take(&mut slots[1])
+            }
+        });
+        buf.clear();
+        buf.resize(size, 0);
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ScratchBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > 0 {
+            buf.clear();
+            let _ = READ_SCRATCH.try_with(|cell| {
+                if let Ok(mut slots) = cell.try_borrow_mut() {
+                    let dst = if slots[0].capacity() <= slots[1].capacity() {
+                        &mut slots[0]
+                    } else {
+                        &mut slots[1]
+                    };
+                    if buf.capacity() > dst.capacity() {
+                        *dst = buf;
+                    }
+                }
+            });
+        }
+    }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Scratch(b) => b,
+        }
+    }
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reusable thread-local scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::take(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1241,6 +1329,25 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    #[test]
+    fn scratch_buffers_reuse_storage_without_sharing_live_buffers() {
+        READ_SCRATCH.with_borrow_mut(|slots| *slots = [Vec::new(), Vec::new()]);
+        let mut first = ScratchBuf::take(16);
+        first.fill(7);
+        let first_ptr = first.as_ptr();
+        let second = ScratchBuf::take(16);
+        assert_ne!(first_ptr, second.as_ptr());
+        drop(first);
+        let reused = ScratchBuf::take(16);
+        assert_eq!(reused.as_ptr(), first_ptr);
+        assert_eq!(&*reused, &[0; 16]);
+        drop(second);
+        drop(reused);
+        drop(ScratchBuf::take(SCRATCH_RETAIN_CAP + 1));
+        READ_SCRATCH.with_borrow(|slots| {
+            assert!(slots.iter().all(|slot| slot.capacity() <= SCRATCH_RETAIN_CAP));
+        });
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.

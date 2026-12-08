@@ -3287,21 +3287,31 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        jobs.push((t.resource, kind, host, layout, footprints, runs, first));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, _, _, layout, ..)| layout.size as usize).max().unwrap_or(0);
+    let runs = union(jobs.iter().flat_map(|(_, _, _, _, _, runs, _)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
+    let mut skipped_unchanged = false;
+    let need_hash = check_on() || jobs.iter().any(|(_, _, h, ..)| (h.flags() & 0x7) == 0);
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
-        if check_on() {
+        if need_hash {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f, _, first) in jobs {
+            if let Some(h) = hash
+                && host.fed()
+                && (host.flags() & 0x7) == 0
+                && host.same_upload(h.as_bytes(), first)
+            {
+                skipped_unchanged = true;
+                continue;
+            }
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -3314,6 +3324,11 @@ fn feed_made(
                     add(EVENT_LOST, 1);
                 }
                 continue;
+            }
+            if let Some(h) = hash
+                && (host.flags() & 0x7) == 0
+            {
+                host.set_upload(h.as_bytes(), first);
             }
             let copies = f
                 .parts
@@ -3335,7 +3350,9 @@ fn feed_made(
     });
     let uploaded = fed.len();
     if uploaded == 0 {
-        stated(address, fill, from);
+        if !skipped_unchanged {
+            stated(address, fill, from);
+        }
         return 0;
     }
     for (_resource, host) in fed {

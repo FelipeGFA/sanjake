@@ -1780,6 +1780,22 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+/// Drops all kept mip textures immediately (e.g. before a title frame reset)
+/// so D3D12MA heap space is freed before new render targets are allocated.
+pub(crate) fn drop_all_kept() {
+    let frame = crate::frame::current();
+    let dropped_bytes = with_mips(|m| {
+        let mut total = 0u64;
+        while let Some(b) = m.store.drop_oldest(frame) {
+            total += b;
+        }
+        total
+    });
+    if dropped_bytes > 0 {
+        tracing::info!(mb = dropped_bytes >> 20, "kept mip levels: flushed before frame reset");
+    }
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

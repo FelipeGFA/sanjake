@@ -38,9 +38,9 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -141,7 +141,7 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// (`super::created::save`) and flushes the warmed-blob index, and says so.
 pub(crate) fn save_created() {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
@@ -150,6 +150,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+    save_warmed();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -303,6 +304,276 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The cross-run pipeline key (`Pending::key`) currently being built on
+    /// this thread, so [`pipeline`] can index `key -> blob_name` on disk.
+    static CURRENT_KEY: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Persistent `Pending::key -> blob_name` index so warmed graphics pipelines
+/// whose cached blob is already on disk skip shader deserialization, root
+/// signature creation, and DXIL hashing on subsequent starts.
+const WARMED_TAG: &[u8; 8] = b"VICWRM01";
+const WARMED_HEADER: usize = 8 + 32;
+const WARMED_RECORD: usize = 32;
+
+static WARMED_LOADED: OnceLock<HashMap<[u8; 16], [u8; 16]>> = OnceLock::new();
+static WARMED_NEEDS_REWRITE: AtomicBool = AtomicBool::new(false);
+static WARMED_FAST_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct WarmedPending {
+    seen: HashSet<([u8; 16], [u8; 16])>,
+    fresh: Vec<([u8; 16], [u8; 16])>,
+}
+
+static WARMED_PENDING: Mutex<Option<WarmedPending>> = Mutex::new(None);
+static WARMED_IO: Mutex<()> = Mutex::new(());
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex16(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_hex16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn warmed_fingerprint() -> [u8; 32] {
+    static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        crate::descriptor::host::probe_view_limit();
+        let mut h = blake3::Hasher::new();
+        h.update(WARMED_TAG);
+        for part in [larp_shader::SOURCES.as_bytes(), env!("LARP_SHADER_CACHE_SOURCE").as_bytes()] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        let sig = crate::shader_cache::host_signature();
+        h.update(&(sig.len() as u64).to_le_bytes());
+        h.update(sig.as_bytes());
+        h.update(&crate::shader_replace::fingerprint());
+        if let Some(dir) = DIR.get() {
+            let learned = std::fs::read(dir.with_file_name("shaders").join("no-live-quads-learned.txt"))
+                .unwrap_or_default();
+            h.update(&(learned.len() as u64).to_le_bytes());
+            h.update(&learned);
+        }
+        if let Some(entries_dir) = entries() {
+            let name = entries_dir.file_name().and_then(|n| n.to_str()).unwrap_or("blobs");
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        if let Some(host) = crate::host::host() {
+            let (vendor, device) = host.adapter_ids().unwrap_or((0, 0));
+            h.update(&vendor.to_le_bytes());
+            h.update(&device.to_le_bytes());
+            h.update(&[u8::from(host.depth_bounds()), u8::from(host.mesh_shaders())]);
+        }
+        *h.finalize().as_bytes()
+    })
+}
+
+fn warmed_path() -> Option<PathBuf> {
+    let dir = DIR.get()?;
+    let entries_dir = entries()?;
+    let suffix = entries_dir.file_name().and_then(|n| n.to_str()).unwrap_or("blobs");
+    Some(dir.join(format!("warmed-index-{suffix}.bin")))
+}
+
+fn read_warmed_file(path: &Path, expected_fp: &[u8; 32]) -> (HashMap<[u8; 16], [u8; 16]>, bool) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (HashMap::new(), true);
+    };
+    if bytes.len() < WARMED_HEADER
+        || &bytes[..8] != WARMED_TAG
+        || &bytes[8..WARMED_HEADER] != expected_fp
+    {
+        return (HashMap::new(), true);
+    }
+    let body = &bytes[WARMED_HEADER..];
+    let count = body.len() / WARMED_RECORD;
+    let mut loaded = HashMap::with_capacity(count);
+    for chunk in body.chunks_exact(WARMED_RECORD) {
+        let mut key = [0u8; 16];
+        let mut blob = [0u8; 16];
+        key.copy_from_slice(&chunk[..16]);
+        blob.copy_from_slice(&chunk[16..32]);
+        loaded.insert(key, blob);
+    }
+    let torn = body.len() % WARMED_RECORD != 0;
+    (loaded, torn)
+}
+
+fn warmed_loaded() -> &'static HashMap<[u8; 16], [u8; 16]> {
+    WARMED_LOADED.get_or_init(|| {
+        let Some(path) = warmed_path() else {
+            return HashMap::new();
+        };
+        let fp = warmed_fingerprint();
+        let (loaded, rewrite) = read_warmed_file(&path, &fp);
+        if rewrite {
+            WARMED_NEEDS_REWRITE.store(true, Relaxed);
+        }
+        if !loaded.is_empty() {
+            tracing::info!(
+                entries = loaded.len(),
+                path = %path.display(),
+                "pipeline blobs: loaded warmed pipeline index for fast startup skip"
+            );
+        }
+        loaded
+    })
+}
+
+/// Fast check before `HostPipeline::new()`: if `key` is in the warmed index
+/// for the current translator/host fingerprint and its blob exists on disk,
+/// skips shader decoding, root signature creation, and DXIL hashing.
+pub(crate) fn warmed_on_disk(key: &str) -> bool {
+    if DIR.get().is_none() {
+        return false;
+    }
+    let Some(key_bytes) = decode_hex16(key) else {
+        return false;
+    };
+    let Some(blob_bytes) = warmed_loaded().get(&key_bytes) else {
+        return false;
+    };
+    let blob_name = encode_hex16(blob_bytes);
+    if on_disk(&blob_name) {
+        PASSED_OVER.fetch_add(1, Relaxed);
+        WARMED_FAST_HITS.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
+}
+
+fn note_warmed(blob_name: &str) {
+    if DIR.get().is_none() {
+        return;
+    }
+    let Some(key_bytes) = CURRENT_KEY.get() else {
+        return;
+    };
+    let Some(blob_bytes) = decode_hex16(blob_name) else {
+        return;
+    };
+    let loaded = warmed_loaded();
+    if loaded.get(&key_bytes) == Some(&blob_bytes) && !WARMED_NEEDS_REWRITE.load(Relaxed) {
+        return;
+    }
+    let mut pending = WARMED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = pending.get_or_insert_with(WarmedPending::default);
+    if pending.seen.insert((key_bytes, blob_bytes)) {
+        pending.fresh.push((key_bytes, blob_bytes));
+    }
+}
+
+fn warmed_waiting() -> bool {
+    WARMED_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|p| !p.fresh.is_empty())
+}
+
+fn write_warmed_file(
+    path: &Path,
+    fp: &[u8; 32],
+    loaded: &HashMap<[u8; 16], [u8; 16]>,
+    fresh: &[([u8; 16], [u8; 16])],
+    rewrite: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if rewrite {
+        let tmp = path.with_extension("tmp");
+        let write_result = (|| -> std::io::Result<()> {
+            let mut buf = Vec::with_capacity(WARMED_HEADER + (loaded.len() + fresh.len()) * WARMED_RECORD);
+            buf.extend_from_slice(WARMED_TAG);
+            buf.extend_from_slice(fp);
+            for (k, b) in loaded {
+                buf.extend_from_slice(k);
+                buf.extend_from_slice(b);
+            }
+            for (k, b) in fresh {
+                buf.extend_from_slice(k);
+                buf.extend_from_slice(b);
+            }
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&buf)?;
+            Ok(())
+        })();
+        match write_result.and_then(|()| std::fs::rename(&tmp, path)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    } else {
+        let mut buf = Vec::with_capacity(fresh.len() * WARMED_RECORD);
+        for (k, b) in fresh {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(b);
+        }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(&buf)?;
+        Ok(())
+    }
+}
+
+fn save_warmed() {
+    let _io = WARMED_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = {
+        let mut pending = WARMED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pending) = pending.as_mut() else {
+            return;
+        };
+        if pending.fresh.is_empty() {
+            return;
+        }
+        std::mem::take(&mut pending.fresh)
+    };
+    let Some(path) = warmed_path() else {
+        return;
+    };
+    let fp = warmed_fingerprint();
+    let rewrite = WARMED_NEEDS_REWRITE.swap(false, Relaxed) || !path.is_file();
+    let loaded = warmed_loaded();
+    if let Err(e) = write_warmed_file(&path, &fp, loaded, &fresh, rewrite) {
+        if rewrite {
+            WARMED_NEEDS_REWRITE.store(true, Relaxed);
+        }
+        tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: warmed index was not saved");
+    } else {
+        tracing::debug!(new = fresh.len(), rewrite, "pipeline blobs: warmed index saved");
+    }
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -311,10 +582,12 @@ thread_local! {
 /// writer ([`on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+pub(crate) fn unless_on_disk<T>(key: &str, warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    CURRENT_KEY.set(decode_hex16(key));
     WARMING.set((warming, false));
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
+    CURRENT_KEY.set(None);
     (made, passed)
 }
 
@@ -458,7 +731,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    let is_graphics = kind != "compute";
+    if WARMING.get().0 && is_graphics && on_disk(name) {
+        note_warmed(name);
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -474,6 +749,9 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
+                    if is_graphics {
+                        note_warmed(name);
+                    }
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
@@ -542,7 +820,12 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            queue(name, blob, replace);
+            if is_graphics {
+                note_warmed(name);
+            }
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -671,7 +954,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !warmed_waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
@@ -679,13 +962,14 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): waits up to 5 s for the
+/// writer's queue to be written, flushes the warmed index, then says the counts.
 pub(crate) fn end() {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    save_warmed();
     say("the end");
 }
 
@@ -713,6 +997,7 @@ fn say(at: &str) {
         at,
         loaded_with_blob = loaded,
         made_without = made,
+        warmed_fast_skips = WARMED_FAST_HITS.load(Relaxed),
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,
@@ -739,4 +1024,49 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex16_roundtrip() {
+        let hex = "0123456789abcdefdeadbeefcafebabe";
+        let bytes = decode_hex16(hex).expect("valid 32-hex");
+        assert_eq!(encode_hex16(&bytes), hex);
+        assert_eq!(decode_hex16("short"), None);
+        assert_eq!(decode_hex16("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn warmed_index_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("larp-warmed-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("warmed-index-test.bin");
+        let _ = std::fs::remove_file(&path);
+
+        let fp1 = [0x11u8; 32];
+        let fp2 = [0x22u8; 32];
+        let k1 = decode_hex16("0123456789abcdef0123456789abcdef").unwrap();
+        let b1 = decode_hex16("fedcba9876543210fedcba9876543210").unwrap();
+        let k2 = decode_hex16("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let b2 = decode_hex16("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+
+        write_warmed_file(&path, &fp1, &HashMap::new(), &[(k1, b1)], true).unwrap();
+        write_warmed_file(&path, &fp1, &HashMap::new(), &[(k2, b2)], false).unwrap();
+
+        let (loaded, torn) = read_warmed_file(&path, &fp1);
+        assert!(!torn);
+        assert_eq!(loaded.get(&k1), Some(&b1));
+        assert_eq!(loaded.get(&k2), Some(&b2));
+
+        // Different fingerprint invalidates the whole index cleanly.
+        let (stale, rewrite) = read_warmed_file(&path, &fp2);
+        assert!(rewrite);
+        assert!(stale.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

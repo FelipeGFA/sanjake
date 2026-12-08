@@ -1737,7 +1737,15 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// The host GPU address of `self.buffer` (cached at creation to avoid
+    /// repeated `ID3D12Resource::GetGPUVirtualAddress` COM calls on hot paths).
+    #[inline]
+    pub(crate) fn buffer_gpu(&self) -> u64 {
+        self.gpu
+    }
+
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }

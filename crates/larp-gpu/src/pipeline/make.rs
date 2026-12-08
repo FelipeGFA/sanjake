@@ -163,7 +163,11 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = if warming && super::blobs::warmed_on_disk(&self.key) {
+            (None, true)
+        } else {
+            super::blobs::unless_on_disk(&self.key, warming, host)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,7 +458,10 @@ fn hold_drawn() -> bool {
 const DRAWN_HOLD_MIN: usize = 200;
 
 fn parse_hold_drawn(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => v.eq_ignore_ascii_case("drawn"),
+    }
 }
 
 /// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32, default 2): the workers
@@ -1992,9 +1999,9 @@ mod tests {
 
     #[test]
     fn hold_switch_parses() {
-        assert!(!parse_hold_drawn(None));
+        assert!(parse_hold_drawn(None));
+        assert!(parse_hold_drawn(Some("")));
         assert!(!parse_hold_drawn(Some("all")));
-        assert!(!parse_hold_drawn(Some("")));
         assert!(!parse_hold_drawn(Some("1")));
         assert!(parse_hold_drawn(Some("drawn")));
         assert!(parse_hold_drawn(Some(" Drawn ")));

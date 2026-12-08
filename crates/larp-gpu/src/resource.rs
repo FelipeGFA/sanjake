@@ -372,6 +372,7 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) footprints: Vec<windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -512,10 +513,12 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
+    let mut footprints = Vec::new();
     let through = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        footprints.resize(planes as usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
         let mut bytes = 0;
         // SAFETY: a plain query; the out pointer is ours.
         unsafe {
@@ -524,7 +527,7 @@ fn twin_texture(
                 planes,
                 planes,
                 0,
-                None,
+                Some(footprints.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -576,6 +579,7 @@ fn twin_texture(
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
+        footprints,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
@@ -1140,6 +1144,10 @@ pub(crate) struct HostTexture {
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     fed: std::sync::atomic::AtomicBool,
+    /// Last blake3 prefix (16 bytes) and starting mip level uploaded via
+    /// `texevents::feed_made` for read-only (`flags & 0x7 == 0`) textures.
+    upload_hash: [std::sync::atomic::AtomicU64; 2],
+    upload_from: std::sync::atomic::AtomicU32,
     /// Diagnostics: a list recorded it in a write state since its last
     /// upload at a lock of a texture the host writes (`crate::texevents`
     /// `lock_written`; set in `HostList::uses`).
@@ -1881,6 +1889,8 @@ impl HostTexture {
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            upload_hash: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+            upload_from: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
@@ -2003,6 +2013,27 @@ impl HostTexture {
     /// did before.
     pub(crate) fn feed(&self) -> bool {
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns true if the last recorded upload matches `(digest[0..16], from)`.
+    pub(crate) fn same_upload(&self, digest: &[u8; 32], from: u32) -> bool {
+        let prev_from = self.upload_from.load(std::sync::atomic::Ordering::Acquire);
+        if prev_from != from {
+            return false;
+        }
+        let h0 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+        let h1 = u64::from_le_bytes(digest[8..16].try_into().unwrap());
+        self.upload_hash[0].load(std::sync::atomic::Ordering::Relaxed) == h0
+            && self.upload_hash[1].load(std::sync::atomic::Ordering::Relaxed) == h1
+    }
+
+    /// Records the blake3 prefix and starting mip level of the latest upload.
+    pub(crate) fn set_upload(&self, digest: &[u8; 32], from: u32) {
+        let h0 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+        let h1 = u64::from_le_bytes(digest[8..16].try_into().unwrap());
+        self.upload_hash[0].store(h0, std::sync::atomic::Ordering::Relaxed);
+        self.upload_hash[1].store(h1, std::sync::atomic::Ordering::Relaxed);
+        self.upload_from.store(from, std::sync::atomic::Ordering::Release);
     }
 
     /// Diagnostics: a list records it in a write state ([`HostTexture::list_wrote`]).

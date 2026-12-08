@@ -5,7 +5,7 @@
 //! for the build is `larp_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -254,44 +254,52 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
             heapfeed::written(start, end - start, Event::Flip);
         }
     }
-    let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
-    for &heap in &f.cards {
-        // SAFETY: by the contract, a u32 per heap each and the heap's
-        // buffer slots.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for slot in 0..count {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    cards.push((buffer, buffer + size));
+    thread_local! {
+        static CARDS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        static PARTS: RefCell<Vec<heapfeed::Region>> = const { RefCell::new(Vec::new()) };
+    }
+    CARDS.with_borrow_mut(|cards| {
+        cards.clear();
+        for &heap in &f.cards {
+            // SAFETY: by the contract, a u32 per heap each and the heap's
+            // buffer slots.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for slot in 0..count {
+                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    if buffer != 0 && size != 0 {
+                        cards.push((buffer, buffer + size));
+                    }
                 }
             }
         }
-    }
-    heapfeed::cards_own(&cards);
+        heapfeed::cards_own(cards);
+    });
     // The heap's parts by name, for the check's report: every buffer of
     // frame heaps 1 to 5 and the gpupool region.
-    let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
-    for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
-        // SAFETY: by the contract, as above.
-        unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
-            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
-            for (slot, &name) in names.iter().enumerate().take(count) {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
-                if buffer != 0 && size != 0 {
-                    parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+    PARTS.with_borrow_mut(|parts| {
+        parts.clear();
+        for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
+            // SAFETY: by the contract, as above.
+            unsafe {
+                let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+                let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+                for (slot, &name) in names.iter().enumerate().take(count) {
+                    let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                    if buffer != 0 && size != 0 {
+                        parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+                    }
                 }
             }
         }
-    }
-    // SAFETY: by the contract: the gpupool region's address and size.
-    let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
-    if pool != 0 && bytes != 0 {
-        parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
-    }
-    heapfeed::regions(&parts);
+        // SAFETY: by the contract: the gpupool region's address and size.
+        let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+        if pool != 0 && bytes != 0 {
+            parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
+        }
+        heapfeed::regions(parts);
+    });
     let tp = &t.transient;
     // SAFETY: by the contract.
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
@@ -430,20 +438,25 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
-    let tp = &t.transient;
-    let mut freed = Vec::new();
-    // SAFETY: by the contract.
-    unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
-            }
-        });
+    thread_local! {
+        static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
+    let tp = &t.transient;
+    FREED.with_borrow_mut(|freed| {
+        freed.clear();
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                freed.push(memory);
+                release_page(pool, memory, page);
+            });
+            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                    heapfeed::written(memory, page, Event::TransientRetired);
+                }
+            });
+        }
+    });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left

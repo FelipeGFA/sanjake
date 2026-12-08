@@ -551,7 +551,7 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        texture: Option<(ID3D12Resource, u32, u32)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -600,11 +600,13 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let mut buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .flatten()
             .collect();
+        buffers.shrink_to_fit();
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -619,13 +621,17 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
+        let mut retired = Vec::new();
         if drawn.as_ref().is_some_and(|d| d.output != output) {
+            if let Some(prev) = drawn.as_mut().and_then(|d| d.texture.take()) {
+                retired.push(prev.0);
+            }
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn { output, texture: None, number: 0, inset: 0 });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -640,7 +646,7 @@ mod copy {
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let (staging, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -654,26 +660,97 @@ mod copy {
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+
+            let same_dim = d
+                .texture
+                .as_ref()
+                .is_some_and(|(_, tw, th)| *tw == picture.width && *th == picture.height);
+            let vram = if same_dim {
+                d.texture.as_ref().map(|t| t.0.clone()).unwrap()
+            } else {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(picture.width),
+                    Height: picture.height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut tex: Option<ID3D12Resource> = None;
+                // SAFETY: plain device-local 2D texture for cached overlay blit.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut tex,
+                    )
+                }
+                .ok()?;
+                let tex = tex?;
+                crate::hostmem::committed(crate::hostmem::Pool::Upload, &heap, &tex);
+                if let Some(prev) = d.texture.replace((tex.clone(), picture.width, picture.height)) {
+                    retired.push(prev.0);
+                }
+                tex
+            };
+
+            let to_tex = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer kept alive by `d.texture` / `retired`.
+                pResource: unsafe { std::mem::transmute_copy(&vram) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from_stage = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer kept alive by `retired`.
+                pResource: unsafe { std::mem::transmute_copy(&staging) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            // SAFETY: open list; transitions `vram` into COPY_DEST (if reused from COPY_SOURCE),
+            // copies staged pixels once on change, then transitions to COPY_SOURCE for VRAM blit.
+            unsafe {
+                if same_dim {
+                    list.ResourceBarrier(&[crate::host::transition(
+                        &vram,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                list.CopyTextureRegion(&to_tex, 0, 0, 0, &from_stage, None);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &vram,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            retired.push(staging);
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
-        let f = footprint.Footprint;
+        let (vram, fw, fh) = d.texture.as_ref()?;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
+        if *fw + inset > width || *fh + inset > height {
+            return (!retired.is_empty()).then_some(retired);
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle => ((width - *fw) / 2, (height - *fh) / 2),
             Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => ((width - *fw) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            pResource: unsafe { std::mem::transmute_copy(vram) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -681,10 +758,9 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
+        // SAFETY: an open list; both textures are VRAM-local and in COPY_SOURCE / COPY_DEST.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        retired.push(vram.clone());
+        Some(retired)
     }
 }

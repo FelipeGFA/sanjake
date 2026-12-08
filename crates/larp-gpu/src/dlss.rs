@@ -269,6 +269,12 @@ pub fn external_active() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    // Drain in-flight GPU work and flush kept mips before the title destroys
+    // and recreates its renderer targets + FSR context (prevents double-VRAM
+    // overflow into shared system RAM on 8 GB GPUs during F10 graphics changes).
+    crate::host::settle_now(crate::host::WHY_SYNC);
+    crate::dlssfg::before_resize();
+    crate::mips::drop_all_kept();
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);

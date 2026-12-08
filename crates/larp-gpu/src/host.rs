@@ -6721,17 +6721,18 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
 /// Max total copy payload (in bytes) routed directly to the graphics queue
-/// instead of the separate copy queue (`LARP_DIRECT_COPIES_KB`, default 4096 KiB;
+/// instead of the separate copy queue (`LARP_DIRECT_COPIES_KB`, default 512 KiB;
 /// `0` disables direct copies and sends all buffer copies to the copy queue).
-/// Eliminates cross-engine CopyQueue->GraphicsQueue fence bubbles on
-/// per-submission fed-heap/buffer uploads (~1.5-2.3 ms/frame on RDNA2).
+/// With early copy-fence signalling (#1161), 512 KiB keeps small per-submission
+/// uploads lockstep on GRAPHICS while offloading large (>512 KiB) transfers to
+/// the async copy queue in parallel with CPU prep.
 pub(crate) fn direct_copies_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let kb = std::env::var("LARP_DIRECT_COPIES_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(4096);
+            .unwrap_or(512);
         tracing::info!(kb, "direct buffer copies on graphics queue threshold (LARP_DIRECT_COPIES_KB)");
         kb.saturating_mul(1024)
     })
@@ -10067,7 +10068,9 @@ pub(crate) fn direct_copies_limit() -> u64 {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let other_active = self.signalled[crate::queues::other(queue)].load(Ordering::Acquire) > 0;
+        let touch = (late && (queue != crate::queues::GRAPHICS || other_active))
+            .then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);

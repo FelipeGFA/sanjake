@@ -1002,12 +1002,10 @@ mod host {
         };
         let pad = |id, state| Pad {
             id,
-            handle: 0,
             path: Vec::new(),
             mac: None,
             state,
             rumble: (0, 0),
-            releasing: false,
         };
         let pads = [pad(1, Some(state)), pad(2, None)];
         let mut out = Vec::with_capacity(2);

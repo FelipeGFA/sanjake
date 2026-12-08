@@ -239,3 +239,31 @@ Com todas as otimizações de engine (Waves 1, 2A e 3 + `options.ini` de produç
 
 - **Testes unitários:** `larp-gpu` (**100 testes, 0 falhas**) + `larp-formats` (**45 passed, 0 failed**).
 - **Auditoria visual (`captures/w10-no-mimalloc`):** **`9.8/10 PASS`** (iluminação, reflexos, texturas e legendas limpas, zero flickering/artefatos).
+
+## 10. Wave 11 — 15 Commits `perf` Cirúrgicos de `release/amd-v1.2.4` + `#1161` + Real-FFT DSP (`8659677`)
+
+### 10.1 Diagnóstico (`w11-base-diag`, `CardTimes=1`, FSR Balanced)
+- Em `cf580f3`, `layer: direct buffer copies` (`4096 KiB`) consumia **`3.77–4.19 ms`** da fila `GRAPHICS` (em `96%` busy), enquanto as 2 submissões na `copy_queue` geravam `behind a wait for the copy queue = 1.44–11.28 ms` por não sinalizarem `copy_fence` antecipadamente.
+
+### 10.2 Otimizações Portadas (`cf580f3..8659677`, zero alterações em `larp-shader`)
+- **GPU / RT / Indirect / Copy Overlap:**
+  - **`#1161` (`caf3515`)**: `signal_copies()` imediato após `small_and_heap_send` para sobrepor `copy_queue` com `sparse`/`card_before`/`Touch`.
+  - **`LARP_DIRECT_COPIES_KB=512` default + lazy `Touch` (`8659677`)**: mantém cópias pequenas lockstep na `GRAPHICS` e devolve transferências `>512 KiB` para a `copy_queue` assíncrona; pula `Touch::of(...)` quando a fila `COMPUTE` está inativa.
+  - **`#1477`**: argument clamp shader sem atomics globais por thread nem loop CAS.
+  - **`#1278`**: hoist de loads invariantes da matriz 3×4 para fora do loop `TRIANGLES` de RT.
+- **CPU / Lock-free Seqlocks / Zero-Alloc / DSP:**
+  - **`#1566` (`finals`)**, **`#1526` (`regions`)**, **`#1537` (`bufobj`)**, **`#1765` (`object`)**: fast paths lock-free com seqlock e fix de leak `NAMED`.
+  - **`#1926`** (aliases de mapped views em 1 passada), **`#1200`** (skip query mutex quando ocioso), **`#2158`/`#2159`/`#1683`/`#2151`/`#2152`** (reuso de capacidade em `allocators`, `query`, `pager`, `input`).
+  - **`#1824` (`8659677`)**: convolução real-FFT 1024-pt segura em `chad.dll` (`crates/larp-hle/src/modules/dsp/`).
+
+### 10.3 Validação A/B (FSR Balanced `1120×624 -> 1920×1080`, `taa=0`, `-Tuning`, 90s)
+| Faixa | Baseline (`w10-baseline`, `698655f`) | `w11-dir512` (`caf3515`, `dir=512`) | `w11-final-prod` (`8659677`) |
+| :--- | :--- | :--- | :--- |
+| **Global (`AVG_FPS` / `AVG_MS`)** | `19.17 FPS` (`57.44 ms`) | **`19.86 FPS` (`52.41 ms`, `-5.03 ms`)** | `18.34 FPS` (`58.66 ms`, 0 spikes) |
+| **`1000–2000 draws`** | `21.38 FPS` (`47.41 ms`, pico `23.5`) | **`21.84 FPS` (`46.44 ms`, pico `24.6 / 40.7 ms`)** | `20.56 FPS` (picos **`23.6–23.8 / 42.0 ms`**, `prep 1.9–2.3 ms`) |
+| **`2000–3500 draws`** | `13.00 FPS` (`85.52 ms`, `prep 11.76 ms`) | **`16.18 FPS` (`62.10 ms`, `+24.5%` / `-23.4 ms`)** | **`13.72–16.27 FPS` (`62.1–74.0 ms`, `-11.5 a -23.5 ms`)** |
+| **`cpu_avg`** | `36.4%` | **`33.4%` (`-3.0%`)** | `33.2–41.8%` |
+| **Estabilidade** | `REASON=WORLD_OK`, `0` erros | `REASON=WORLD_OK`, `0` erros | `REASON=WORLD_OK`, `0` erros |
+
+- **Testes unitários:** `larp-gpu` (**110 passed, 0 failed**), `larp-hle` (**81 passed, 0 failed**), `larp-formats` (**45 passed, 0 failed**).
+- **Auditoria visual (`captures/w11-final-prod`):** **`9.7/10 PASS`** (sem flickering, iluminação/texturas/sombras e legendas limpas).

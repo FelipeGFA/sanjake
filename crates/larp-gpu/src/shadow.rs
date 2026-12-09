@@ -141,6 +141,9 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    #[allow(dead_code)]
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1971,6 +1974,7 @@ impl Shadow {
             bufobj_mirror: Mutex::new(None),
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -2016,6 +2020,17 @@ impl Shadow {
             }
             buffer
         });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+            slab = Some(placed);
+            Some(buffer)
+        });
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
@@ -2027,6 +2042,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

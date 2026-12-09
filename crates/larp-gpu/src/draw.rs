@@ -1878,9 +1878,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+    list.fill_scratch(address as *const u8, len, crate::host::StepFrom::FillRoot)
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of

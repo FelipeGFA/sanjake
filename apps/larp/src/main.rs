@@ -212,6 +212,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 advisor::check();
                 mods::load_mfg();

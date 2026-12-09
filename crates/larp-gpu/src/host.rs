@@ -14529,6 +14529,13 @@ impl Host {
     ) -> Option<(ID3D12Resource, *mut u8)> {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         let supported = *SUPPORTED.get_or_init(|| {
+            if matches!(
+                std::env::var("LARP_GPU_UPLOAD").ok().as_deref(),
+                Some("0" | "off" | "false" | "OFF" | "FALSE")
+            ) {
+                tracing::info!(supported = false, env = "LARP_GPU_UPLOAD=0", "card memory the CPU maps");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -14538,7 +14545,9 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+            let ok = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(supported = ok, way = "GPU_UPLOAD", "card memory the CPU maps");
+            ok
         });
         if !supported {
             return None;

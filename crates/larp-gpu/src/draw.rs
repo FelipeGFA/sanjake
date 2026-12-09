@@ -1924,7 +1924,9 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
-    list.fill_scratch(address as *const u8, len, crate::host::StepFrom::FillRoot)
+    let (gpu, to) = list.scratch(len)?;
+    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    Some(gpu)
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -2602,7 +2604,7 @@ impl State {
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static BIND_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BIND_CACHE.get_or_init(|| std::env::var("LARP_BIND_CACHE").map_or(true, |v| v != "0"))
+        if *BIND_CACHE.get_or_init(|| std::env::var("LARP_BIND_CACHE").is_ok_and(|v| v == "1"))
             && self.host_targets.as_ref() == Some(&now)
         {
             return;

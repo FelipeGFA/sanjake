@@ -3628,9 +3628,6 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
-    /// Scratch memory [`HostList::fill_scratch`] fills since the list last
-    /// wrote title memory (source, bytes): its host GPU address.
-    filled: FastMap<(usize, usize), u64>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3705,7 +3702,6 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
-            filled,
             textures,
             writes,
             backs,
@@ -3733,7 +3729,6 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
-        filled.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -11320,7 +11315,6 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        deferred.filled.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -11460,20 +11454,6 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
-    }
-
-    /// The host GPU address of `len` bytes of scratch memory holding the title
-    /// memory at `src` as of the list's submission: one fill for every ask
-    /// until the list next writes title memory (`cool_fox c96525d`).
-    pub(crate) fn fill_scratch(&self, src: *const u8, len: u64, from: StepFrom) -> Option<u64> {
-        let key = (src as usize, len as usize);
-        if let Some(gpu) = self.deferred().filled.get(&key).copied() {
-            return Some(gpu);
-        }
-        let (gpu, to) = self.scratch(len)?;
-        self.defer_fill(to, src, len as usize, from);
-        self.deferred().filled.insert(key, gpu);
-        Some(gpu)
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -12047,7 +12027,6 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        deferred.filled.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 

@@ -72,6 +72,190 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
+// SSE2 vectorized small-copy routine (LARP_SMALL_COPY_SSE2, <= 1 KiB):
+// avoids `rep movsb` start-up penalty on Zen 2/3 for short reads.
+// Uses only volatile registers and no stack so a fault goes straight to
+// `larp_read_small_fault`.
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_read_small",
+    ".def larp_read_small; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_small",
+    "larp_read_small:",
+    ".seh_endprologue",
+    "cmp r8, 16",
+    "jb .Lsmall_below_16",
+    "cmp r8, 32",
+    "ja .Lsmall_above_32",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    ".Lsmall_above_32:",
+    "cmp r8, 64",
+    "ja .Lsmall_above_64",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
+    "xor eax, eax",
+    "ret",
+    ".Lsmall_above_64:",
+    "lea r9, [rdx + r8 - 64]",
+    "lea r10, [rcx + r8 - 64]",
+    ".Lsmall_loop:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "cmp rdx, r9",
+    "jb .Lsmall_loop",
+    "movdqu xmm0, xmmword ptr [r9]",
+    "movdqu xmm1, xmmword ptr [r9 + 16]",
+    "movdqu xmm2, xmmword ptr [r9 + 32]",
+    "movdqu xmm3, xmmword ptr [r9 + 48]",
+    "movdqu xmmword ptr [r10], xmm0",
+    "movdqu xmmword ptr [r10 + 16], xmm1",
+    "movdqu xmmword ptr [r10 + 32], xmm2",
+    "movdqu xmmword ptr [r10 + 48], xmm3",
+    "xor eax, eax",
+    "ret",
+    ".Lsmall_below_16:",
+    "cmp r8, 8",
+    "jb .Lsmall_below_8",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "xor eax, eax",
+    "ret",
+    ".Lsmall_below_8:",
+    "cmp r8, 4",
+    "jb .Lsmall_below_4",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "xor eax, eax",
+    "ret",
+    ".Lsmall_below_4:",
+    "test r8, r8",
+    "jz .Lsmall_done",
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx eax, byte ptr [rdx]",
+    "movzx r11d, byte ptr [rdx + r10]",
+    "movzx r9d, byte ptr [rdx + r8 - 1]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r11b",
+    "mov byte ptr [rcx + r8 - 1], r9b",
+    ".Lsmall_done:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_small_fault",
+    "larp_read_small_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+);
+
+// AVX2 128-byte unrolled long-copy routine (LARP_COPY_AVX2, > 1 KiB):
+// aligns destination to 32 bytes and streams 4x32B per iteration into upload memory
+// (larpcity/larp PR #3568, GPL-3.0).
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_read_avx2",
+    ".def larp_read_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_avx2",
+    "larp_read_avx2:",
+    ".seh_endprologue",
+    ".globl larp_read_avx2_begin",
+    "larp_read_avx2_begin:",
+    "cmp r8, 128",
+    "jb 3f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and rax, 31",
+    "mov r9, 32",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 128",
+    "jb 3f",
+    ".p2align 4",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 2b",
+    "3:",
+    "cmp r8, 32",
+    "jb 4f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "jmp 3b",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "jmp 4b",
+    "5:",
+    "test r8, r8",
+    "jz 6f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jmp 5b",
+    ".globl larp_read_avx2_end",
+    "larp_read_avx2_end:",
+    "6:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_avx2_fault",
+    "larp_read_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+);
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
@@ -80,6 +264,51 @@ unsafe extern "C" {
     /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+    fn larp_read_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static larp_read_small_fault: u8;
+    fn larp_read_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static larp_read_avx2_begin: u8;
+    static larp_read_avx2_end: u8;
+    static larp_read_avx2_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+fn small_copy_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        if std::env::var("LARP_SMALL_COPY_SSE2").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            return 0;
+        }
+        std::env::var("LARP_SMALL_COPY_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx2_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_COPY_AVX2")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+            && std::is_x86_feature_detected!("avx2")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: caller guarantees valid writable `dst` and fault handling via `install()`.
+    unsafe {
+        if len <= small_copy_max() {
+            larp_read_small(dst, src, len) == 0
+        } else if avx2_copy() {
+            larp_read_avx2(dst, src, len) == 0
+        } else {
+            larp_read_in_place(dst, src, len) == 0
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +327,22 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            let small = larp_read_small as *const () as usize;
+            if (small..std::ptr::addr_of!(larp_read_small_fault) as usize).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_read_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let avx2_begin = std::ptr::addr_of!(larp_read_avx2_begin) as usize;
+            if (avx2_begin..std::ptr::addr_of!(larp_read_avx2_end) as usize).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_read_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -276,7 +514,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { copy_in_place(dst, src, len) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +559,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy_in_place(dst, src, len) },
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });

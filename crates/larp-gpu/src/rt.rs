@@ -2366,7 +2366,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         let copy_pool = !shared && from_range.is_some() && range.is_some();
-        l.noted_barrier();
         // SAFETY: an open list; both structures and (when copying positions) the pool live while
         // the list holds them.
         unsafe {

@@ -299,25 +299,12 @@ pub(crate) fn share_pool() -> bool {
 /// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
 /// the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first figures there are, and then for the run, as
-    // [`share_pool`].
-    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_CARD.get() {
-        Some(&pack) => pack,
-        None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| {
-                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
-            })
-        }),
-    })
+    static ASKED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_PACK_COPIES").as_deref() == Ok("1"));
+    *ASKED
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
 /// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
 /// vkd3d-proton, whose small committed buffers were not measured, so there

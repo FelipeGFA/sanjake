@@ -113,6 +113,13 @@ impl DynamicSlots {
     }
 
     #[inline]
+    fn is_taken(&self, idx: u32) -> bool {
+        let i = idx as usize;
+        let word = i / 64;
+        word < self.words.len() && (self.words[word] & (1u64 << (i % 64))) != 0
+    }
+
+    #[inline]
     fn release_range(&mut self, from: u32, to: u32) -> u32 {
         let to = to.min(self.len);
         if from >= to {
@@ -1603,26 +1610,32 @@ impl HostHeap {
         };
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = at.saturating_add(n).min(self.dynamic);
+        // Take kept resources from taken slots BEFORE marking them free so
+        // another list cannot allocate a slot in between and have its newly
+        // kept resource retired out from under it (#1735).
+        let mut retired = Vec::new();
+        if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let base = self.dynamic_base as usize;
+            for idx in at..end {
+                if slots.is_taken(idx)
+                    && let Some(slot) = self.kept.get(base + idx as usize)
+                {
+                    let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(old) = old {
+                        self.dynamic_kept.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        retired.push(old);
+                    }
+                }
+            }
+        }
         let given = slots.release_range(at, end);
         if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
         drop(slots);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written. Fast-path skip when no dynamic slot holds a resource.
-        if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return;
-        }
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at) as usize;
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                self.dynamic_kept.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                crate::host::retire(old);
-            }
+        for old in retired {
+            crate::host::retire(old);
         }
     }
 

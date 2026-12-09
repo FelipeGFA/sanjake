@@ -25,6 +25,85 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+/// The panel's size for F9 and the F10 settings menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    Off = 0,
+    Small = 1,
+    Medium = 2,
+}
+
+impl Size {
+    pub fn of(n: u32) -> Size {
+        match n % 3 {
+            1 => Size::Small,
+            2 => Size::Medium,
+            _ => Size::Off,
+        }
+    }
+}
+
+/// The panel's size now.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn key(held: bool) {
+    if HELD.swap(held, Ordering::AcqRel) != held && held {
+        toggle();
+    }
+}
+
+/// Shows the panel at `size` from now on (from the F10 settings menu).
+pub fn set_size(size: Size) {
+    let t = toggles();
+    let _sampler = sampler::lock();
+    let ahead = (size as u32 + 3 - t % 3) % 3;
+    if ahead == 0 {
+        return;
+    }
+    TOGGLES.store(t + ahead, Ordering::Release);
+    if size == Size::Off {
+        super::hide_corner();
+    }
+    super::painted::sized(size);
+}
+
+/// Frame generation now for `overlay::painted`.
+pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    match crate::dlssfg::running() {
+        Some(g) => (
+            crate::dlssfg::generated_each() + 1,
+            g.name(),
+            matches!(g, crate::dlssfg::Generator::Fsr),
+            false,
+        ),
+        None => (0, "", false, false),
+    }
+}
+
+/// Frame times (ms) for the 1% low, 0.1% low, and longest frame.
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = times.len();
+    if count < 100 {
+        return None;
+    }
+    let mut samples: Vec<_> = times.collect();
+    let one = count.div_ceil(100);
+    let tenth = count.div_ceil(1000);
+    let descending = |a: &f32, b: &f32| b.total_cmp(a);
+    samples.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut samples[..one];
+    tail.sort_unstable_by(descending);
+    Some([
+        tail.iter().sum::<f32>() / one as f32,
+        tail[..tenth].iter().sum::<f32>() / tenth as f32,
+        tail[0],
+    ])
+}
+
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
@@ -61,9 +140,11 @@ pub fn toggle() {
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 3 == 0 {
+    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    if now == Size::Off {
         super::hide_corner();
     }
+    super::painted::sized(now);
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and

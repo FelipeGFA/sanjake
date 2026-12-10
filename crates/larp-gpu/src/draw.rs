@@ -1895,9 +1895,11 @@ impl<T> Picks<T> {
 
     /// The spans as a pass refreshes them, rebuilt only when a span was
     /// added, removed or changed its outer endpoints (one snapshot per
-    /// change instead of per pass).
+    /// change instead of per pass). `LARP_HEAP_SPANS_CACHE=0` rebuilds them
+    /// every pass, as before #4178 (a probe for whether the cache is what
+    /// a flicker comes from).
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
-        if self.spans_dirty {
+        if self.spans_dirty || !spans_cache() {
             let built: Vec<_> =
                 self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
             self.published = std::sync::Arc::from(built);
@@ -1922,6 +1924,18 @@ impl<T> Picks<T> {
             _ => None,
         }
     }
+}
+
+/// Whether the per-copy spans a heap pass refreshes are kept between passes
+/// (`LARP_HEAP_SPANS_CACHE`, default on; `0` rebuilds them every pass).
+#[inline]
+fn spans_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_SPANS_CACHE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "heap buffer views: spans kept between passes (LARP_HEAP_SPANS_CACHE)");
+        on
+    })
 }
 
 /// Advances a monotonic frame gate where `0` means never run and `frame + 1`

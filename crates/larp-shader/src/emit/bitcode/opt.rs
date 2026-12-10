@@ -1,4 +1,4 @@
-﻿//! Clean-up of a finished module before it is written: the lowering emits
+//! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
 //! nothing stands between it and the driver's compiler. Every pass here is
 //! exact: the module computes the same values and has the same effects for
@@ -68,8 +68,21 @@ pub const FIXED: u32 = 64;
 pub const FIRST: u32 = 32;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+/// Every pass a release run translates with: the module passes, the
+/// first-lane form, and the two that change the module's shape (#3758,
+/// #3883).
+pub const ALL: u32 = MODULE | FIRST | SIMPLIFY_CFG | RETYPE_FLOATS;
+
+/// Control-flow simplification (larpcity #3758): branches to a block that
+/// only branches on, dead diamonds, latches folded into their header, and
+/// the loads a block inherits from the one before it. It runs with
+/// [`FOLD`]; a `LARP_SHADER_OPT` value that leaves 128 out turns it off
+/// (127 is every pass there was before it).
+pub const SIMPLIFY_CFG: u32 = 128;
+/// Bitcast-only float phis retyped and float bitcast selects folded
+/// (larpcity #3883). It runs with [`FOLD`]; a `LARP_SHADER_OPT` value that
+/// leaves 256 out turns it off.
+pub const RETYPE_FLOATS: u32 = 256;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -2551,7 +2564,7 @@ mod tests {
         }
         let elapsed_mod = t0.elapsed();
 
-        // 3) Benchmark large single-shader lowering + opt + write (200 shaders ├ù 400 loop steps).
+        // 3) Benchmark large single-shader lowering + opt + write (200 shaders +x 400 loop steps).
         let mut big_digest = blake3::Hasher::new();
         let t1 = Instant::now();
         let mut big_bytes = 0usize;

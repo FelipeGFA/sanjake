@@ -48,6 +48,8 @@ pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;
+pub use larp_gpu::fence::wait_on_address;
+pub use larp_gpu::perf_flags::opt_fence_wait;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;

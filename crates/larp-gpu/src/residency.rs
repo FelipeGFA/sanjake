@@ -35,7 +35,7 @@ use crate::hostmem::{Place, Pool};
 
 /// The priority of what every frame uses. Above it the system's
 /// documentation advises against (`MAXIMUM` is not guaranteed).
-const HIGH: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_HIGH;
+pub(crate) const HIGH: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_HIGH;
 /// The priority of memory the game can do without.
 const LOW: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_LOW;
 
@@ -63,6 +63,46 @@ fn on() -> bool {
         let on = std::env::var_os("LARP_RESIDENCY_PRIORITY")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
         tracing::info!(on, "perf: residency priorities of the card memory the frame uses (LARP_RESIDENCY_PRIORITY)");
+        on
+    })
+}
+
+
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
+/// budget under 10 GiB) are tagged high priority, as the committed render
+/// targets and depth buffers they stand for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `LARP_RESIDENCY_PRIORITY` on).
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// targets) ranks under the card buffer heaps and is what the system moves
+/// to the PC's memory when a new heap needs room (#3789: a 512 MiB heap of
+/// aliased placed resources moved off the card for two new 128 MiB heaps of
+/// the high class, 22 failed moves back, the wait for the card at 90 to 128
+/// ms a frame from then on; #4650 measured it: 25.9 fps fell to 7.7 without
+/// it, 26.5 fell only to 18-20 with it).
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        if on {
+            tracing::info!(
+                "residency: the shared alias pool's heaps are kept at the render targets' priority \
+                 (LARP_RESIDENCY_ALIAS_POOL)"
+            );
+        }
         on
     })
 }
@@ -98,6 +138,28 @@ pub(crate) fn set(object: &ID3D12Object, pool: Pool, place: Place) {
             }
         }
         Err(e) => failed(pool, &e.to_string()),
+    }
+}
+
+/// Gives `heap` (an `ID3D12Heap` of ours, just made) `priority` when
+/// priorities are on: the shared alias pool's heaps are not committed
+/// resources and take no per-texture priority, so this is the only place
+/// their class is set (`crate::poolheap`, `residency::alias_pool`).
+pub(crate) fn set_heap(heap: &ID3D12Heap, priority: D3D12_RESIDENCY_PRIORITY) {
+    if !on() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
+        failed(Pool::AliasPool, "no ID3D12Device1 or not a pageable heap");
+        return;
+    };
+    // SAFETY: one live pageable heap of this device and its priority.
+    match unsafe { device.SetResidencyPriority(1, &Some(pageable), &priority) } {
+        Ok(()) => {
+            SET.fetch_add(1, Relaxed);
+        }
+        Err(e) => failed(Pool::AliasPool, &e.to_string()),
     }
 }
 

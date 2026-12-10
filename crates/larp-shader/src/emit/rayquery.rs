@@ -117,7 +117,7 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, true, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -190,15 +190,24 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// Whether the ray is valid (every input ordered, `max(t min, 0) <= t max`), along with
+    /// the non-negative t min the trace uses, so `0 <= TMin <= TMax` holds unconditionally
+    /// (both in `self.cur`, #3586).
+    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         let c = self.cur;
+        let tmin = if clamp_tmin {
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            let below = self.s.m.cmp(c, pred::OLT, tmin, zero);
+            self.s.m.select(c, below, zero, tmin)
+        } else {
+            tmin
+        };
         let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
-        valid
+        (valid, tmin)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -229,7 +238,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let flags = self.s.m.i32(site.flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, true, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,

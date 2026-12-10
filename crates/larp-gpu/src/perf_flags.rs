@@ -47,3 +47,17 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// `LARP_HEAP_PASS_LINE`: the heap buffer views pass line (counts, ms, copies
+/// refreshed) at the default level, for measuring one run. Default off.
+pub(crate) fn heap_pass_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_PASS_LINE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+/// Whether to replace the title's fence wait spin with a wait that sleeps
+/// (`LARP_OPT_FENCE_WAIT`, default on; `0` leaves the title's own wait).
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}

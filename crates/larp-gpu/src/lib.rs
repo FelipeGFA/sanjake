@@ -70,7 +70,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
-mod perf_flags;
+pub mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -101,6 +101,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 #[cfg(test)]
 mod shader_manifest;

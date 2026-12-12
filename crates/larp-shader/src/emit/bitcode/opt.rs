@@ -1689,6 +1689,10 @@ impl Module {
             let n = self.low_ones_width(bits)?;
             return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
         }
+        if self.keep_first_lane {
+            // (an AMD host's pixel program: the reads are the workaround, `set_keep_first_lane`)
+            return None;
+        }
         let x = self
             .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
             .or_else(|| {
@@ -6554,6 +6558,7 @@ impl Module {
             if let Op::Call(f, args) = &inst.op {
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.waveReadLaneFirst.")
+                    && !self.keep_first_lane
                     && args
                         .first()
                         .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
@@ -6563,6 +6568,7 @@ impl Module {
                     repl[id] = Some(arg);
                     any_repl = true;
                 } else if name == "dx.op.createHandleFromHeap"
+                    && !self.keep_non_uniform
                     && !keep_nu[id]
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
@@ -11673,6 +11679,37 @@ mod pr3145_tests {
                 "dead inner select must not rewrite shared bitcast operand to false arm"
             );
         }
+    }
+
+    /// An AMD host's pixel program (`Module::set_keep_first_lane`): the read of a value every
+    /// lane holds the same stays, it is the driver workaround ahead of a heap handle.
+    #[test]
+    fn a_kept_first_lane_read_of_a_uniform_value_stays() {
+        let mut m = Module::default();
+        m.set_keep_first_lane(true);
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let k0 = m.i32(0);
+        let k5 = m.i32(5);
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let scaled = m.bin(entry, Bin::Shl, gid, k5);
+        let rd = m.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[scaled]);
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(write_ty);
+        let wf = m.function("test.write", write_ty, Some(Attr::NoUnwind), false);
+        m.call(entry, wf, vec![rd, k0]);
+        m.terminate(entry, Term::Ret);
+        m.optimise(ALL);
+        assert!(
+            m.blocks[entry].body.iter().any(|&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            }),
+            "the kept first-lane read was folded away"
+        );
     }
 
     #[test]

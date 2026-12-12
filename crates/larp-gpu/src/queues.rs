@@ -89,13 +89,23 @@ pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        // Not on an RX 6000 card unless asked for (`crate::amdgen::host_is_rx6000`): 4.6.1 ran
+        // those cards with the compute queues' lists on a direct queue, and 4.7 with the compute
+        // queue has not been seen to stay in the world on one.
+        let asked = std::env::var("LARP_ASYNC_COMPUTE").ok();
+        let rx6000 = crate::amdgen::host_is_rx6000();
         let on = !one()
-            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+            && match asked.as_deref().map(str::trim) {
                 Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
+                Some(_) => true,
+                None => !rx6000,
             };
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else if rx6000 && asked.is_none() {
+            tracing::info!(
+                "host queues: no compute queue of its own on an RX 6000 card: the compute queues' lists run on a                  direct queue, as before 4.7 (LARP_ASYNC_COMPUTE=1 asks for it)"
+            );
         }
         on
     })

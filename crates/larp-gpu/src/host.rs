@@ -2304,6 +2304,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             "host device: selected high-performance adapter"
                         );
                         larp_core::crashctx::note_event(&format!("card {name}, driver {driver}, {vram_mb} MB"));
+                        // (ahead of the host queues: an RX 6000 card gets no compute queue of its own)
+                        crate::amdgen::set_host(vendor, desc.as_ref().map_or(0, |d| d.DeviceId));
                         return Ok(dev);
                     }
                     Err(e) => {

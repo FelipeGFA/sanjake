@@ -925,6 +925,11 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        // On an AMD host the first-lane reads ahead of heap handles and the handles' non-uniform
+        // marks are a driver workaround: the clean-up leaves them as the lowering made them.
+        let amd_heap_forms = super::lower::heap_first_lane();
+        self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
+        self.m.set_keep_non_uniform(amd_heap_forms);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()

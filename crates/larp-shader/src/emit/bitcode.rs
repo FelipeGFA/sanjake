@@ -311,6 +311,10 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// The first-lane reads stay as the lowering made them ([`Module::set_keep_first_lane`]).
+    keep_first_lane: bool,
+    /// The non-uniform marks of heap handles stay ([`Module::set_keep_non_uniform`]).
+    keep_non_uniform: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -588,6 +592,30 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Keeps every `dx.op.waveReadLaneFirst` and `dx.op.waveReadLaneAt` of the module where
+    /// [`Module::optimise`] would put the value read in its place because every lane holds the
+    /// same (`fold_uniform_wave_reads`, `fold_idiom`).
+    ///
+    /// For a pixel program on an AMD host (`lower::heap_first_lane`): there the lowering reads a
+    /// heap index as one value for the wave ahead of `createHandleFromHeap`
+    /// (`Shader::heap_handle`) because AMD's driver makes a wrong address from an index loaded
+    /// per lane, although every lane holds the same. Taking the read away for that very reason
+    /// took the workaround away: in 4.7 every RX 6000 card lost the device in the world's first
+    /// frames, a page fault past the view heap (larp-amd issues 1077, 1079, 1082 to 1092; in
+    /// pixel 59b1ba494f18c894, the program of the draw issue 1092 names, 8 of 11 such handles
+    /// had lost the read).
+    pub fn set_keep_first_lane(&mut self, on: bool) {
+        self.keep_first_lane = on;
+    }
+
+    /// Keeps the non-uniform mark of every `dx.op.createHandleFromHeap` where
+    /// [`Module::optimise`] would clear it for an index every lane holds the same
+    /// (`fold_uniform_wave_reads`). For an AMD host: the mark is the other half of the same
+    /// workaround (`lower::heap_nonuniform_programs`).
+    pub fn set_keep_non_uniform(&mut self, on: bool) {
+        self.keep_non_uniform = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay

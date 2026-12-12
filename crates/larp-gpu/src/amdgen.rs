@@ -51,6 +51,34 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     }
 }
 
+/// The generation of the card the host device was made on, as [`set_host`] left it: 0 for none
+/// said or no AMD card the table knows, else 1 to 4.
+static HOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Says which card the host device is on (its PCI vendor and device ids), at the adapter's
+/// choice: ahead of the host queues, whose kind follows it ([`host_is_rx6000`]).
+pub(crate) fn set_host(vendor: u32, device: u32) {
+    let n = match generation(device).filter(|_| vendor == 0x1002) {
+        None => 0,
+        Some(AmdGen::Rdna1) => 1,
+        Some(AmdGen::Rdna2) => 2,
+        Some(AmdGen::Rdna3) => 3,
+        Some(AmdGen::Rdna4) => 4,
+    };
+    HOST.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host device is on an RX 6000 card (RDNA 2) by its device id ([`set_host`]).
+///
+/// What follows it: no compute queue of its own (`crate::queues::async_compute`). The queue is
+/// new with 4.7's layer, 4.6.1 ran these cards without it, and nobody has run 4.7 on one with
+/// it and stayed in the world: until someone has, such a card is as 4.6.1 had it. (What the
+/// cards lost the device over on entering the world with 4.7 was in the translator:
+/// `larp_shader`'s `Module::set_keep_first_lane`.)
+pub(crate) fn host_is_rx6000() -> bool {
+    HOST.load(std::sync::atomic::Ordering::Relaxed) == 2
+}
+
 /// Whether the RX 6000 workarounds go on: by the generation where the table knows the card, else
 /// (an unknown id, RDNA 1) by the driver rule, no byte offset views.
 pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
@@ -78,6 +106,18 @@ pub(crate) fn driver_version(umd: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_is_an_rx6000_card_by_its_ids() {
+        set_host(0x1002, 0x73df); // RX 6700 XT
+        assert!(host_is_rx6000());
+        set_host(0x1002, 0x747e); // RX 7800 XT
+        assert!(!host_is_rx6000());
+        set_host(0x10de, 0x73df); // another vendor's card with that id
+        assert!(!host_is_rx6000());
+        set_host(0, 0);
+        assert!(!host_is_rx6000());
+    }
 
     #[test]
     fn generation_by_device_id() {

@@ -2243,9 +2243,10 @@ pub fn handle_window_message(
         set_capture(hwnd, true);
     }
 
-    // The prompts follow the device used last (fork pull request 658): the mouse, while it looks.
+    // The prompts follow the device used last (fork pull request 658): the mouse, while it looks. Its
+    // buttons and wheel here; its motion where the raw counts are read ([`PromptMotion`]).
     if CAPTURED.load(Ordering::Relaxed)
-        && matches!(message, wm::WM_INPUT | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_MOUSEWHEEL)
+        && matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_MOUSEWHEEL)
     {
         larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
     }
@@ -2427,6 +2428,14 @@ pub fn handle_window_message(
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
                         }
+                        if larp_game::prompts::follows_input()
+                            && PROMPT_MOTION
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .moved(m.lLastX, m.lLastY, Instant::now())
+                        {
+                            larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
+                        }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                             crate::mousehook::add_motion(m.lLastX, m.lLastY);
@@ -2437,6 +2446,47 @@ pub fn handle_window_message(
             false
         }
         _ => false,
+    }
+}
+
+/// The mouse's motion as a use of the mouse, for the prompts that follow the device used last
+/// (fork pull request 658): [`PROMPT_MOTION_COUNTS`] raw counts within [`PROMPT_MOTION_WINDOW`].
+/// Every raw report counted before, and a mouse at rest sends one now and then (a sensor that
+/// jitters, a desk that is bumped): each took the prompts from a pad in use, which counts as
+/// used only at a press or a stick moved, so they stayed on the keys (larp-amd issue 1108).
+struct PromptMotion {
+    /// When the counts began to add up.
+    since: Option<Instant>,
+    counts: u32,
+}
+
+const PROMPT_MOTION_COUNTS: u32 = 48;
+const PROMPT_MOTION_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+static PROMPT_MOTION: Mutex<PromptMotion> = Mutex::new(PromptMotion { since: None, counts: 0 });
+
+impl PromptMotion {
+    /// A raw report of `dx`, `dy` counts at `now`: whether the mouse was used.
+    fn moved(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+        let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        if step == 0 {
+            return false;
+        }
+        match self.since {
+            Some(since) if now.duration_since(since) <= PROMPT_MOTION_WINDOW => {
+                self.counts = self.counts.saturating_add(step);
+            }
+            _ => {
+                self.since = Some(now);
+                self.counts = step;
+            }
+        }
+        if self.counts < PROMPT_MOTION_COUNTS {
+            return false;
+        }
+        self.since = None;
+        self.counts = 0;
+        true
     }
 }
 
@@ -2988,6 +3038,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mouse at rest that reports a count now and then is not a mouse in use; one that is moved is
+    /// (larp-amd issue 1108).
+    #[test]
+    fn the_prompts_take_the_mouse_for_used_only_when_it_moves() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut m = PromptMotion { since: None, counts: 0 };
+        // A count every 100 ms, for ten seconds: each window sees three at most.
+        assert!((0..100).all(|i| !m.moved(1, 0, at(i * 100))));
+        // A report with no motion in it counts for nothing.
+        assert!(!m.moved(0, 0, at(10_000)));
+        // A sweep: 8 counts a millisecond.
+        let mut m = PromptMotion { since: None, counts: 0 };
+        assert_eq!((0..10).position(|i| m.moved(6, -2, at(20_000 + i))), Some(5));
+        // Used, it begins to count again.
+        assert!(!m.moved(1, 1, at(20_010)));
+    }
 
     #[test]
     #[cfg(windows)]

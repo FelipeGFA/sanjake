@@ -1723,6 +1723,16 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// With pipelines waiting and none made for this long, the title is held for them no more
+/// ([`progress`], [`wait_until_all_made`]). Both waits had no limit, so anything that keeps a
+/// pipeline from being made kept the title at its menu for good, the count a few short of its
+/// end, with nothing in the log (larp-amd issues 1142 and 1140, whose cause was
+/// [`wait_for_commit`]). The line says what the workers and the queue were at.
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// None was made for [`HOLD_STUCK`] with some waiting, and none has been since.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1749,10 +1759,18 @@ pub fn wait_until_all_made() {
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while counted.load(Ordering::Relaxed) > 0 {
+    while counted.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    if counted.load(Ordering::Relaxed) > 0 {
+        tracing::warn!(
+            still_waiting = counted.load(Ordering::Relaxed),
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made \
+             (said by the progress thread); the title goes on without them"
+        );
+    }
     if drawn {
         larp_core::crashctx::note_world();
         tracing::info!(
@@ -1813,8 +1831,48 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
+        // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let finished = FINISHED.load(Ordering::Relaxed);
+            let all_waiting = WAITING.load(Ordering::Relaxed);
+            if finished != still.0 || all_waiting == 0 {
+                still = (finished, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && still.1.elapsed() >= HOLD_STUCK {
+                let (lanes, first_compiles) = {
+                    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        [q.requested.len(), q.first.len(), q.first_compute.len(), q.queued.len(), q.queued_compute.len()],
+                        q.compiling.len(),
+                    )
+                };
+                tracing::warn!(
+                    waiting = all_waiting,
+                    s = HOLD_STUCK.as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    queued_requested_first_firstcompute_rest_restcompute = ?lanes,
+                    first_compiles_in_flight = first_compiles,
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no \
+                     more (a draw with one of them is left out until it is made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                if HOLD.swap(false, Ordering::Relaxed) && drawn {
+                    // As at the end of a `drawn` hold, below.
+                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    DRAWN_RELEASED.store(true, Ordering::Relaxed);
+                    AVAILABLE.notify_all();
+                }
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
             {
@@ -2258,6 +2316,12 @@ fn waits_for_commit(waiting: bool, left: u64) -> bool {
 /// commits memory for every pipeline in the making, and with many workers a PC with little
 /// memory and a small pagefile ran out of it (vodka's issue 129: "unbounded commit charge
 /// during shader/pipeline compilation"; here: starts that end without a word on 16 GB).
+///
+/// A worker waits before it takes its next pipeline. It waited with the one it had taken, and
+/// the wait ends only with the hold: on a PC that never has [`COMMIT_ENOUGH`] left again the
+/// first two workers made all the rest, every other worker kept its one, and the hold, which
+/// ends when none is waiting, never ended. The count stood short of its end by the workers
+/// less two for good (10 of 60619 with 12 workers, 14 with 16; larp-amd issues 1142, 1140).
 fn wait_for_commit(worker: usize) {
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static WAITING: AtomicBool = AtomicBool::new(false);
@@ -2323,13 +2387,14 @@ fn workers() -> bool {
                     // thread raised it ([`WORKER_RAISED`]).
                     let mut lowest = Some(false);
                     loop {
+                        // Before it takes one, not with one in hand ([`wait_for_commit`]).
+                        wait_for_commit(i);
                         let asked = Instant::now();
                         let Some((p, of_rest)) = next(i, workers) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                             return;
                         };
-                        wait_for_commit(i);
                         let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             lowest = None;

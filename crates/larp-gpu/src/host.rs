@@ -2304,8 +2304,6 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             "host device: selected high-performance adapter"
                         );
                         larp_core::crashctx::note_event(&format!("card {name}, driver {driver}, {vram_mb} MB"));
-                        // (ahead of the host queues: an RX 6000 card gets no compute queue of its own)
-                        crate::amdgen::set_host(vendor, desc.as_ref().map_or(0, |d| d.DeviceId));
                         return Ok(dev);
                     }
                     Err(e) => {
@@ -15682,6 +15680,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        keep_display_on();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -17272,25 +17271,39 @@ unsafe extern "system" {
     fn SetThreadExecutionState(flags: u32) -> u32;
 }
 
-/// Tells Windows the display and the PC are in use for as long as this
-/// thread lives (the window's, so the run): input through GameInput or
-/// XInput is not input to Windows, and with a controller alone it turned
-/// the display off after its idle time in the middle of play (fork issue
-/// 845). `LARP_KEEP_DISPLAY_ON=0` leaves Windows its timers.
+/// Tells Windows the display and the PC are in use for the rest of the
+/// run: input through GameInput or XInput is not input to Windows, and with
+/// a controller alone it turned the display off after its idle time in the
+/// middle of play (fork issue 845). The state belongs to the thread that
+/// asks for it and ends with it, so a thread of its own asks and then
+/// sleeps for good: asked from the message thread of our own window it was
+/// never asked at all with a title that makes its window itself, which is
+/// every run (fork issue 1107). Once, at the first swap chain.
+/// `LARP_KEEP_DISPLAY_ON=0` leaves Windows its timers.
 fn keep_display_on() {
     const ES_SYSTEM_REQUIRED: u32 = 0x1;
     const ES_DISPLAY_REQUIRED: u32 = 0x2;
     const ES_CONTINUOUS: u32 = 0x8000_0000;
-    if std::env::var("LARP_KEEP_DISPLAY_ON").is_ok_and(|v| v.trim() == "0") {
-        return;
-    }
-    // SAFETY: a plain call that sets a state of this thread.
-    let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-    tracing::info!(set = before != 0, "window: Windows keeps the display on while the window's thread runs");
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        if std::env::var("LARP_KEEP_DISPLAY_ON").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let made = std::thread::Builder::new().name("larp-awake".into()).spawn(|| {
+            // SAFETY: a plain call that sets a state of this thread.
+            let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            tracing::info!(set = before != 0, "window: Windows keeps the display on for the rest of the run");
+            loop {
+                std::thread::park();
+            }
+        });
+        if made.is_err() {
+            tracing::warn!("window: no thread to keep the display on; Windows keeps its timers");
+        }
+    });
 }
 
 fn pump() {
-    keep_display_on();
     let mut message = MSG::default();
     // SAFETY: the standard message loop of this thread's window.
     unsafe {

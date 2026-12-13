@@ -332,13 +332,22 @@ struct Packets {
 }
 
 impl Packets {
-    /// A read of `slot`: its packet number (a count of the host state's
-    /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
+    /// The pad in `slot` reads `pad`: where that is a use of it (a press, a trigger or a stick moved)
+    /// with the window in front, the prompts that follow the device used last take its `style`
+    /// (fork pull request 658). Every source of pads tells it: a PlayStation pad read by its own
+    /// HID reports did not, so with it the prompts went to the key caps at the first key or mouse
+    /// move and never came back (larp-amd issue 1108).
+    fn used(&mut self, slot: usize, pad: &PadState, style: larp_game::prompts::InputStyle) {
         if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
             larp_game::prompts::note_input(style);
         }
         self.prompt_previous[slot] = *pad;
+    }
+
+    /// A read of `slot`: its packet number (a count of the host state's
+    /// changes), what is down (in [`Packets::down`]'s layout), its state.
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
+        self.used(slot, pad, style);
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -1871,6 +1880,7 @@ mod host {
             }) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                self.packets.used(slot, &ps_pad, larp_game::prompts::InputStyle::PlayStation);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

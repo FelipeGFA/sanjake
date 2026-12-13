@@ -19,7 +19,24 @@ fn mip_bias_offset() -> f32 {
     let mode = MODE.get_or_init(|| {
         let value = std::env::var("LARP_MIP_BIAS").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => MipBias::Auto,
+            // Not set: the title's own level bias is its upscaler's already (its secondary bias, `level_bias`:
+            // -1 at the full size, -1.59 at two thirds, -2 at half, as the upscaler's formula gives), so the
+            // layer adds none. 4.7 to 4.7.3 added the same again and sampled every texture about a level and
+            // a half finer than the console does: shimmer under the upscaler, and streaming asked for mips
+            // the picture did not need (larp-amd 1153, 1164, 1190). The layer's own only where the title's
+            // is left out (`LARP_SECONDARY_BIAS=0`), as before the title's was read.
+            "" => {
+                if secondary_bias_on() {
+                    tracing::info!(
+                        "samplers: the layer adds no level bias of its own, the title's is its upscaler's \
+                         (LARP_MIP_BIAS=auto adds the layer's too, as 4.7 to 4.7.3 did)"
+                    );
+                    MipBias::Off
+                } else {
+                    MipBias::Auto
+                }
+            }
+            "auto" => MipBias::Auto,
             "auto-soft" => MipBias::AutoSoft,
             "off" => MipBias::Off,
             value => match value.parse::<f32>() {

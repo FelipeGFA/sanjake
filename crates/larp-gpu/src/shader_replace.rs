@@ -330,6 +330,17 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+    // larp-amd issues 1131, 1120, 1150: ray-walking programs whose host ray queries the translator
+    // makes itself (`larp_shader`'s sites table). Their files were earlier outputs of the translator
+    // and took its place; with them the device hung or faulted at 3592426e3e9142d8 and
+    // b58eb3ca6ee46427 on RX 7000 and RX 9000 cards, and ran with the file of the first moved out.
+    "0873f80dd84a3c5c.compute",
+    "32ed072b9f845048.compute",
+    "3592426e3e9142d8.compute",
+    "36f04a4ed0ad1d9b.compute",
+    "b58eb3ca6ee46427.compute",
+    "f22a76fcb967ee59.compute",
+    "f607780aa8e502d0.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -370,6 +381,10 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        // A retired replacement's declaration goes with it, unsaid: its `.dxil` was said above.
+        if retired(name) {
+            continue;
+        }
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
@@ -973,6 +988,8 @@ mod tests {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(retired("3592426e3e9142d8.compute.dxil"));
+        assert!(retired("b58eb3ca6ee46427.compute.views"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));

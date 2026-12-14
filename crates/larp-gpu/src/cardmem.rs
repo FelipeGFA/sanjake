@@ -375,6 +375,17 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+/// Whether the streaming pressure may thin far textures: `LARP_STREAM_PRESSURE=0` keeps it at
+/// level 0 (the title's own choice of detail); the elastic budget and summary line go on.
+fn pressure_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_STREAM_PRESSURE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "streaming pressure: far streamed textures may be thinned (LARP_STREAM_PRESSURE)");
+        on
+    })
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -394,7 +405,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = pressure_on().then(|| p.step(Sample { refused, pool_milli, card_over })).flatten() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,

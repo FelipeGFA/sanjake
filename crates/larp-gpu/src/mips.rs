@@ -1278,8 +1278,9 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
-    if ops.len() < MIN_BATCH {
+    const MIN_OPS: usize = 4;
+    const MIN_PENDING: usize = 8;
+    if ops.len() < MIN_OPS {
         return;
     }
     let mut seen = crate::host::FastSet::default();
@@ -1299,7 +1300,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
             Op::Shows { hosted, .. } => note(hosted),
         }
     }
-    if pending.len() < MIN_BATCH {
+    if pending.len() < MIN_PENDING {
         return;
     }
 
@@ -1337,14 +1338,27 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), across dedicated worker threads (`Ahead`).
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
-    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    static MAKERS: OnceLock<Vec<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let makers = MAKERS.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(1, |n| if n.get() >= 8 { 2 } else { 1 });
+        let per_queue = (EARLY_MOST as usize / count).max(64);
+        (0..count)
+            .filter_map(|_| Ahead::start("larp-mips-textures", per_queue, make_early))
+            .collect()
+    });
+    if makers.is_empty() {
+        add(EARLY_NO_THREAD, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let idx = NEXT.fetch_add(1, Relaxed) % makers.len();
+    let given = makers[idx].give(hosted.clone());
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
@@ -1375,7 +1389,7 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 512;
+const EARLY_MOST: u64 = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Given {

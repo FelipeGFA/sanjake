@@ -3752,7 +3752,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::shadow::find(a, 1).map(|s| (s.offset(a) & 15) as u32)
+                crate::descriptor::host::find_in_list(a, 1).map(|s| (s.offset(a) & 15) as u32)
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -4031,6 +4031,8 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _memo = crate::descriptor::host::copy_memo()
+            .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {

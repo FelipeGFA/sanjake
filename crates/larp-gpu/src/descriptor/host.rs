@@ -2904,13 +2904,189 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+fn parse_copy_memo(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
+/// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+pub(crate) fn copy_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
+        if on {
+            tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
+        }
+        on
+    })
+}
+
+const LIST_MEMO_SLOTS: usize = 64;
+
+struct CopyMemo<T> {
+    list: usize,
+    seq: u64,
+    frame: u64,
+    slots: Vec<Option<(u64, u64, std::sync::Weak<T>)>>,
+    filled: usize,
+}
+
+impl<T> Default for CopyMemo<T> {
+    fn default() -> Self {
+        Self { list: 0, seq: 0, frame: 0, slots: Vec::new(), filled: 0 }
+    }
+}
+
+impl<T> CopyMemo<T> {
+    fn clear(&mut self) {
+        if self.filled > 0 {
+            self.slots.iter_mut().for_each(|s| *s = None);
+            self.filled = 0;
+        }
+        self.list = 0;
+    }
+
+    fn clear_for(&mut self, list: usize) {
+        if list == 0 || self.list == list {
+            self.clear();
+        }
+    }
+
+    fn slot_index(address: u64, len: u64) -> usize {
+        let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> 58) as usize) % LIST_MEMO_SLOTS
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        list: usize,
+        seq_before: u64,
+        frame_before: u64,
+        address: u64,
+        len: u64,
+        mut read_seq: impl FnMut() -> u64,
+        mut read_frame: impl FnMut() -> u64,
+        on_hit: impl FnOnce(&T),
+        lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
+    ) -> Option<std::sync::Arc<T>> {
+        if self.list != list || self.seq != seq_before || self.frame != frame_before {
+            self.clear();
+            self.list = list;
+            self.seq = seq_before;
+            self.frame = frame_before;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(LIST_MEMO_SLOTS, || None);
+        }
+        let i = Self::slot_index(address, len);
+        if let Some((a, l, weak)) = &self.slots[i]
+            && *a == address
+            && *l == len
+        {
+            if let Some(arc) = weak.upgrade() {
+                if read_seq() == seq_before && read_frame() == frame_before {
+                    on_hit(&arc);
+                    return Some(arc);
+                }
+                self.clear_for(list);
+                drop(arc);
+                return lookup(address, len);
+            }
+            self.slots[i] = None;
+            self.filled -= 1;
+        }
+        let found = lookup(address, len)?;
+        if read_seq() == seq_before && read_frame() == frame_before {
+            if self.slots[i].is_none() {
+                self.filled += 1;
+            }
+            self.slots[i] = Some((address, len, std::sync::Arc::downgrade(&found)));
+        } else {
+            self.clear_for(list);
+        }
+        Some(found)
+    }
+}
+
+thread_local! {
+    static MEMO_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPY_MEMO: std::cell::RefCell<CopyMemo<crate::shadow::Shadow>> =
+        std::cell::RefCell::new(CopyMemo::default());
+}
+
+pub(crate) struct MemoScope(Option<usize>);
+
+impl Drop for MemoScope {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            MEMO_LIST.set(prev);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn memo_scope(list: usize) -> MemoScope {
+    if !copy_memo() {
+        return MemoScope(None);
+    }
+    let prev = MEMO_LIST.get();
+    MEMO_LIST.set(list);
+    MemoScope(Some(prev))
+}
+
+#[inline]
+pub(crate) fn clear_list_memo(list: usize) {
+    if !copy_memo() {
+        return;
+    }
+    COPY_MEMO.with(|m| m.borrow_mut().clear_for(list));
+}
+
+#[track_caller]
+pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if !copy_memo() {
+        return crate::shadow::find(address, len);
+    }
+    let list = MEMO_LIST.get();
+    if list == 0 {
+        return crate::shadow::find(address, len);
+    }
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(fed.clone());
+    }
+    let seq_before = crate::descriptor::stage::seq();
+    let frame_before = crate::frame::current();
+    COPY_MEMO.with(|m| {
+        m.borrow_mut().get_or_insert_with(
+            list,
+            seq_before,
+            frame_before,
+            address,
+            len,
+            crate::descriptor::stage::seq,
+            crate::frame::current,
+            |shadow| shadow.used_again(),
+            crate::shadow::find,
+        )
+    })
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = (if copy_memo() {
+        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    } else {
+        crate::shadow::found(address, len)
+    }) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -3124,7 +3300,11 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = (if copy_memo() {
+        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    } else {
+        crate::shadow::found(address, len)
+    }) else {
         null_buffer(w::NO_COPY);
         return None;
     };

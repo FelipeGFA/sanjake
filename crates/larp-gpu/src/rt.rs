@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -340,10 +340,20 @@ fn make_ready() -> Option<Ready> {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
     let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+        (counts, data as usize)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = buffer(
+        u64::from(dwords) * 4,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "host ray tracing counts",
+    )?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -357,7 +367,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -4414,7 +4424,7 @@ fn give_sizes(
     if let Some(post) = post {
         l.keep(&post.resource);
     }
-    let mut copied = false;
+    let mut post_barriers = PostCopyBarriers::new(uav_barrier);
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4454,15 +4464,81 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            copied = true;
+            post_barriers.push(
+                copy.buffer.as_raw() as usize,
+                || resource_uav_barrier(&copy.buffer),
+                uav_barrier,
+            );
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
-            copied = true;
         }
     }
-    if copied {
-        // Preserve the ordering after GPU copies into title memory.
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    let barriers = post_barriers.as_slice();
+    if !barriers.is_empty() {
+        // Preserve the ordering after GPU copies into title memory with scoped UAV barriers (#6757).
+        // SAFETY: an open list; every destination buffer is kept alive for the command list's
+        // lifetime via its `Arc<Shadow>` in `copy.refresh` / `copy.gpu_writes`.
+        unsafe { l.list.ResourceBarrier(barriers) };
+    }
+}
+
+struct PostCopyBarriers<B> {
+    inline_keys: [usize; 8],
+    inline_len: usize,
+    overflow_keys: Option<HashSet<usize>>,
+    inline_barriers: [B; 8],
+    overflow_barriers: Vec<B>,
+}
+
+impl<B> PostCopyBarriers<B> {
+    fn new(mut make_empty: impl FnMut() -> B) -> Self {
+        Self {
+            inline_keys: [0; 8],
+            inline_len: 0,
+            overflow_keys: None,
+            inline_barriers: std::array::from_fn(|_| make_empty()),
+            overflow_barriers: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        key: usize,
+        make_barrier: impl FnOnce() -> B,
+        mut make_empty: impl FnMut() -> B,
+    ) {
+        if let Some(set) = self.overflow_keys.as_mut() {
+            if set.insert(key) {
+                self.overflow_barriers.push(make_barrier());
+            }
+            return;
+        }
+        if self.inline_keys[..self.inline_len].contains(&key) {
+            return;
+        }
+        if self.inline_len < self.inline_keys.len() {
+            self.inline_keys[self.inline_len] = key;
+            self.inline_barriers[self.inline_len] = make_barrier();
+            self.inline_len += 1;
+            return;
+        }
+        let mut keys = HashSet::with_capacity(16);
+        let mut barriers = Vec::with_capacity(16);
+        for i in 0..self.inline_len {
+            keys.insert(self.inline_keys[i]);
+            barriers.push(std::mem::replace(&mut self.inline_barriers[i], make_empty()));
+        }
+        keys.insert(key);
+        barriers.push(make_barrier());
+        self.overflow_keys = Some(keys);
+        self.overflow_barriers = barriers;
+    }
+
+    fn as_slice(&self) -> &[B] {
+        if self.overflow_keys.is_some() {
+            &self.overflow_barriers
+        } else {
+            &self.inline_barriers[..self.inline_len]
+        }
     }
 }
 

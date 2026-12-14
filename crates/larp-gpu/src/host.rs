@@ -15428,7 +15428,16 @@ impl Host {
         // size, and the planes are drawn down to it: the generated frames have that size, and
         // in larger buffers (the interface is 3840x2160 below a 4K output) some of them were
         // shown black (larp-amd issue 237, found by jmsncode; from SAS CNF LARP LAUNCHER 1.4.1).
-        let (width, height) = if crate::dlssfg::at_picture_size() {
+        let swap_picture_size = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_SWAP_PICTURE_SIZE").ok().as_deref().map(str::trim),
+                    Some("0" | "false" | "off" | "no")
+                )
+            })
+        };
+        let (width, height) = if crate::dlssfg::at_picture_size() || swap_picture_size {
             own
         } else {
             over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
@@ -15604,13 +15613,14 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
+            // The layer's panel over the frame, if one shows.
+            let show_overlay = crate::overlay::shown() && !fitted_later;
+            if show_overlay && state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
-            // The layer's panel over the frame, if one shows.
             let overlay =
                 // (Under AMD's swap chain's present callback the panel is drawn there, over the fitted picture.)
-                if crate::overlay::shown() && !fitted_later { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if show_overlay { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -15620,7 +15630,9 @@ impl Host {
                 crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            if state != D3D12_RESOURCE_STATE_PRESENT {
+                to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

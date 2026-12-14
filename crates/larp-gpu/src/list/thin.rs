@@ -67,16 +67,14 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
-/// host device).
+/// Whether list calls are only written down (`LARP_DEFER_LISTS`, default ON;
+/// `0`/`off`/`false`/`no` disables, `auto` adapts at runtime).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // (On by default in vodka; here it is asked for, until it has been looked at
-        // for a while on the cards this tree is for.)
-        if !(auto || matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes"))) {
+        if matches!(asked.as_deref(), Some("0" | "off" | "false" | "no")) {
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
@@ -235,6 +233,9 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() == 0 {
+            self.words = take_word_buf();
+        }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
@@ -284,8 +285,13 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = take_word_buf();
-        let words = std::mem::replace(&mut self.words, fresh);
+        // Closed fronts will not record again until `begin()`; leave them empty
+        // instead of holding a warm 5 KiB chunk buffer idle on every closed list.
+        let words = if self.closed {
+            std::mem::take(&mut self.words)
+        } else {
+            std::mem::replace(&mut self.words, take_word_buf())
+        };
         let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
         let schedule = {
@@ -308,8 +314,18 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        held(&READY).push_back(recording.clone());
-        WORK.notify_one();
+        let wake = {
+            let mut ready = held(&READY);
+            if recording.required.load(Acquire) {
+                ready.queue.push_front(recording.clone());
+            } else {
+                ready.queue.push_back(recording.clone());
+            }
+            ready.idle != 0
+        };
+        if wake {
+            WORK.notify_one();
+        }
     }
 
     fn close(&mut self) {
@@ -426,10 +442,38 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Ready queue plus sleeping-worker count under one mutex so `hand_over()`
+/// skips `WakeConditionVariable` when every worker is busy (zero lost wakeups).
+struct ReadyQueue {
+    queue: VecDeque<Arc<Recording>>,
+    idle: usize,
+}
+
+impl ReadyQueue {
+    const fn new() -> Self {
+        Self { queue: VecDeque::new(), idle: 0 }
+    }
+}
+
 /// Recordings with words to translate, waiting for a thread.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
+/// Active blocking submissions (`submitted()`) waiting on thin-list translation.
+static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct SubmissionGuard;
+impl SubmissionGuard {
+    fn enter() -> Self {
+        SUBMITTING.fetch_add(1, AcqRel);
+        Self
+    }
+}
+impl Drop for SubmissionGuard {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Release);
+    }
+}
 
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -441,6 +485,8 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Needed by an active blocking submission (`submitted()`).
+    required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
@@ -476,6 +522,7 @@ impl Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
@@ -502,9 +549,9 @@ impl Recording {
     /// translates it ([`Self::run`]).
     fn claim(self: &Arc<Self>) -> bool {
         let mut ready = held(&READY);
-        match ready.iter().position(|r| Arc::ptr_eq(r, self)) {
+        match ready.queue.iter().position(|r| Arc::ptr_eq(r, self)) {
             Some(i) => {
-                ready.remove(i);
+                ready.queue.remove(i);
                 true
             }
             None => false,
@@ -584,6 +631,28 @@ impl Recording {
                         let (c, _) = prev.take().unwrap();
                         (c, false)
                     } else {
+                        // WORKER_QUANTUM = 1: if a blocking submission is waiting and this
+                        // worker is translating a non-required future-frame list, yield it
+                        // back to the tail of `READY` so required work runs immediately.
+                        let should_yield = TRANSLATOR.get()
+                            && !self.required.load(Acquire)
+                            && SUBMITTING.load(Acquire) != 0
+                            && !inner.chunks.is_empty();
+                        if should_yield {
+                            drop(inner);
+                            if wake {
+                                self.moved.notify_all();
+                            }
+                            let wake_worker = {
+                                let mut ready = held(&READY);
+                                ready.queue.push_back(self.clone());
+                                ready.idle != 0
+                            };
+                            if wake_worker {
+                                WORK.notify_one();
+                            }
+                            return;
+                        }
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
@@ -617,6 +686,10 @@ impl Recording {
             if wake_done {
                 self.moved.notify_all();
             }
+            if TRANSLATOR.get() && priority_mode() == PriorityMode::Demand {
+                let want_boost = self.required.load(Acquire) || SUBMITTING.load(Acquire) != 0;
+                set_translator_boost(want_boost);
+            }
             // (A global table is read under [`reading`], at each draw.)
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
             prev = Some((chunk, closed));
@@ -633,7 +706,7 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
+            const BACKS_MOST: usize = 48;
             let keep = {
                 let mut backs = held(&BACKS);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
@@ -663,6 +736,40 @@ fn back_list(kind: u32) -> This {
 thread_local! {
     /// This thread is one of ours that translates.
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this translator thread is currently boosted to `ABOVE_NORMAL` under `PriorityMode::Demand`.
+    static TRANSLATOR_BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorityMode {
+    Normal,
+    Demand,
+    AboveNormal,
+    Highest,
+}
+
+fn priority_mode() -> PriorityMode {
+    static MODE: OnceLock<PriorityMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "normal" | "OFF" | "NORMAL") => PriorityMode::Normal,
+            Some("1" | "above" | "ABOVE" | "above_normal" | "ABOVE_NORMAL") => PriorityMode::AboveNormal,
+            Some("2" | "highest" | "HIGHEST") => PriorityMode::Highest,
+            _ => PriorityMode::Demand,
+        }
+    })
+}
+
+fn set_translator_boost(boost: bool) {
+    if TRANSLATOR_BOOSTED.get() == boost {
+        return;
+    }
+    // SAFETY: plain call on the current translator thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(if boost { 1 } else { 0 }));
+    }
+    TRANSLATOR_BOOSTED.set(boost);
 }
 
 fn threads() -> usize {
@@ -690,15 +797,17 @@ fn threads() -> usize {
 /// (Adapted from vodka 360e65aa, itself from recompdev/tequila b1bafc74, both
 /// GPL-3.0.)
 fn priority() -> Option<(i32, &'static str)> {
-    match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => None,
-        Some("2" | "highest" | "HIGHEST") => Some((2, "highest")),
-        _ => Some((1, "above normal")),
+    match priority_mode() {
+        PriorityMode::Normal => None,
+        PriorityMode::Demand => Some((0, "demand")),
+        PriorityMode::AboveNormal => Some((1, "above normal")),
+        PriorityMode::Highest => Some((2, "highest")),
     }
 }
 
 fn start() {
     let n = threads();
+    let mode = priority_mode();
     let priority = priority();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
@@ -711,8 +820,12 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if let Some((level, _)) = priority {
+            if matches!(mode, PriorityMode::Demand | PriorityMode::AboveNormal | PriorityMode::Highest) {
                 crate::host::disable_thread_power_throttling();
+            }
+            if let Some((level, _)) = priority
+                && level != 0
+            {
                 // SAFETY: a plain call on this thread of ours.
                 unsafe {
                     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
@@ -723,13 +836,31 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
+                        let picked = if SUBMITTING.load(Acquire) != 0 {
+                            ready
+                                .queue
+                                .iter()
+                                .position(|r| r.required.load(Acquire))
+                                .and_then(|idx| ready.queue.remove(idx))
+                                .or_else(|| ready.queue.pop_front())
+                        } else {
+                            ready.queue.pop_front()
+                        };
+                        if let Some(r) = picked {
                             break r;
                         }
+                        if mode == PriorityMode::Demand {
+                            set_translator_boost(false);
+                        }
+                        ready.idle += 1;
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        ready.idle -= 1;
                     }
                 };
                 recording.run_guarded();
+                if mode == PriorityMode::Demand && SUBMITTING.load(Acquire) == 0 {
+                    set_translator_boost(false);
+                }
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
@@ -821,18 +952,22 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        let _submitting = SubmissionGuard::enter();
+        for rec in &pending {
+            rec.required.store(true, Release);
+        }
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
         let mut first_claimed: Option<Arc<Recording>> = None;
         {
             let mut ready = held(&READY);
-            if !ready.is_empty() {
+            if !ready.queue.is_empty() {
                 let mut promoted: Vec<Arc<Recording>> = Vec::new();
                 for rec in &pending {
                     if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
+                        && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                        && let Some(r) = ready.queue.remove(pos)
                     {
                         promoted.push(r);
                     }
@@ -840,7 +975,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 if let Some((first, rest)) = promoted.split_first() {
                     first_claimed = Some(first.clone());
                     for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
+                        ready.queue.push_front(r.clone());
                     }
                 }
             }
@@ -859,8 +994,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 let mut ready = held(&READY);
                 let mut found = None;
                 for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
+                    if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                        found = ready.queue.remove(pos);
                         break;
                     }
                 }

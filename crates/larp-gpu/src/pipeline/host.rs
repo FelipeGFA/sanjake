@@ -900,6 +900,8 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
@@ -930,13 +932,27 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        // On AMD, place every stage's user-data root constants ahead of all
+        // root views so hot per-draw constants stay in the first user-data
+        // SGPRs instead of spilling behind another stage's descriptors (#5401).
+        let user_data = if constants_first(is_amd) {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| {
+                    Some((translation(shader, quad, fallback)?.host.user_data_dwords(), visibility))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
             let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data: user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -948,19 +964,9 @@ impl HostPipeline {
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                params.push(user_data_param(dwords, visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -1803,6 +1809,47 @@ fn code_bytes<'a>(code: &'a D3D12_SHADER_BYTECODE) -> &'a [u8] {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+}
+
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes one user-data root constants parameter per stage with `dwords > 0`
+/// ahead of all root views/tables, returning each stage's `(param_index, dwords)`.
+fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    wanted: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    wanted
+        .iter()
+        .map(|&(dwords, visibility)| {
+            if dwords > 0 {
+                let index = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                Some((index, dwords))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// On AMD (`is_amd()`), place every stage's user-data root constants before
+/// all root views/tables (`LARP_ROOT_CONSTANTS_FIRST=0` kill-switch).
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
 }
 
 /// Root signature flags tailored to the active stages of the pipeline.

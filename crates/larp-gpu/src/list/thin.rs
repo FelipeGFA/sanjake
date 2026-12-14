@@ -706,7 +706,7 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 48;
+            const BACKS_MOST: usize = 256;
             let keep = {
                 let mut backs = held(&BACKS);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()

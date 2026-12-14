@@ -18,28 +18,31 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium, or full detail.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Full,
             _ => Size::Off,
         }
     }
 
-    /// The size after `n` presses of F9 from off: the panel, its short form, off.
+    /// The size after `n` presses of F9 from off: small, medium, full detail, off.
     fn at_press(n: u32) -> Size {
-        match n % 3 {
-            1 => Size::Medium,
-            2 => Size::Small,
+        match n % 4 {
+            1 => Size::Small,
+            2 => Size::Medium,
+            3 => Size::Full,
             _ => Size::Off,
         }
     }
@@ -48,8 +51,9 @@ impl Size {
     fn presses(self) -> u32 {
         match self {
             Size::Off => 0,
-            Size::Medium => 1,
-            Size::Small => 2,
+            Size::Small => 1,
+            Size::Medium => 2,
+            Size::Full => 3,
         }
     }
 }
@@ -66,9 +70,10 @@ fn toggles() -> u32 {
         return t;
     }
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
+        "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
-        _ => Size::Medium,
+        "medium" | "med" => Size::Medium,
+        _ => Size::Full,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start.presses(), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
@@ -148,7 +153,7 @@ pub fn toggle() {
 pub fn set_size(size: Size) {
     let t = toggles();
     let _sampler = sampler::lock();
-    let ahead = (size.presses() + 3 - t % 3) % 3;
+    let ahead = (size.presses() + 4 - t % 4) % 4;
     if ahead == 0 {
         return;
     }
@@ -160,8 +165,8 @@ pub fn set_size(size: Size) {
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+    // Each round of four presses is one session; the start size counts as the first round's.
+    t / 4
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -319,6 +324,10 @@ mod sampler {
         /// the dispatches of the layer's upscaler.
         rt: Seen,
         upscales: Seen,
+        /// Last draw counter and frame number for per-frame draw rate in Full mode.
+        last_drawn: u64,
+        last_frame: u64,
+        draws_per_frame: u64,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -342,7 +351,8 @@ mod sampler {
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if Size::at_press(t) != Size::Medium {
+        let cur_size = Size::at_press(t);
+        if !matches!(cur_size, Size::Medium | Size::Full) {
             return;
         }
         let now = Instant::now();
@@ -357,6 +367,9 @@ mod sampler {
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 rt: Seen::new(crate::rt::activity().0),
                 upscales: Seen::new(crate::dlss::last_upscale().0),
+                last_drawn: crate::draw::drawn(),
+                last_frame: crate::frame::current(),
+                draws_per_frame: 0,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -381,7 +394,15 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel(now);
+        let drawn_now = crate::draw::drawn();
+        let frame_now = crate::frame::current();
+        let df = frame_now.saturating_sub(s.last_frame);
+        if df > 0 {
+            s.draws_per_frame = drawn_now.saturating_sub(s.last_drawn) / df;
+            s.last_drawn = drawn_now;
+            s.last_frame = frame_now;
+        }
+        let panel = s.panel(now, cur_size == Size::Full);
         super::super::show_in_corner(panel);
     }
 
@@ -645,7 +666,7 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64, full: bool) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
@@ -667,8 +688,9 @@ mod sampler {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
             parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
         }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-        parts.retain(|p| p.1 >= ROW_LEAST);
+        let min_row = if full { 16 << 20 } else { ROW_LEAST };
+        let small: u64 = parts.iter().filter(|p| p.1 < min_row).map(|p| p.1).sum();
+        parts.retain(|p| p.1 >= min_row);
         if small > 0 {
             parts.push((larp_core::i18n::text("perf.smaller_pools"), small, OTHER));
         }
@@ -680,10 +702,16 @@ mod sampler {
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
+        if full {
+            let host_total = a.total(Place::Pc);
+            if host_total > 0 {
+                rows.push(line("PC POOLS", size(host_total), Tone::Dim));
+            }
+        }
     }
 
     impl Sampler {
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn panel(&mut self, now: Instant, full: bool) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -797,10 +825,31 @@ mod sampler {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+                if full {
+                    let avg_ms = self.minute_ms / slowest.len() as f32;
+                    let p95 = slowest[(slowest.len() as f32 * 0.05) as usize];
+                    let p99 = slowest[(slowest.len() as f32 * 0.01) as usize];
+                    let hitches_60 = slowest.iter().take_while(|&&ms| ms >= 60.0).count();
+                    rows.push(line("AVG / MED", format!("{avg_ms:.1} / {median:.1} ms"), Tone::Value));
+                    rows.push(line("P95 / P99", format!("{p95:.1} / {p99:.1} ms"), Tone::Value));
+                    let h_tone = if hitches_60 > 0 { Tone::Fixed } else { Tone::Rgb(GENERATED) };
+                    rows.push(line("HITCH >=60ms", format!("{hitches_60} / min"), h_tone));
+                }
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
+            }
+            if full {
+                rows.push(line("DRAWS / FRAME", format!("{}", self.draws_per_frame), Tone::Value));
+                let pressure = crate::cardmem::pressure_level();
+                let p_tone = if pressure >= 2 { Tone::Fixed } else if pressure == 1 { Tone::Value } else { Tone::Rgb(GENERATED) };
+                rows.push(line("STREAM PRESSURE", format!("level {pressure} / 4"), p_tone));
+                let frame_no = crate::frame::current();
+                let presents_no = PRESENTS.load(Ordering::Relaxed);
+                rows.push(line("FRAME / PRES", format!("{frame_no} / {presents_no}"), Tone::Dim));
+                let thin_str = if crate::list::thin::on() { "ON (Demand)" } else { "OFF" };
+                rows.push(line("THIN LISTS", thin_str, Tone::Value));
             }
             // The card's last second, from the frame line.
             if !busy.is_nan() {
@@ -817,7 +866,7 @@ mod sampler {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
+                memory(&mut rows, g[0][0], g[0][1], full);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
@@ -909,6 +958,9 @@ mod sampler {
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            if full {
+                rows.push(line("PSO MADE/LOAD", format!("{made} / {loaded}"), Tone::Dim));
+            }
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(

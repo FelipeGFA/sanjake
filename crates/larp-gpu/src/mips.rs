@@ -2152,9 +2152,15 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    // Never block the submitting thread on a streaming worker holding `MIPS`:
+    // if busy, trim on the next frame instead of stalling the submission.
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+    {
+        m.store.trim();
+    }
     if compact_enabled() {
-        check_compaction();
+        check_compaction(frame);
     }
 }
 
@@ -2190,9 +2196,12 @@ pub(crate) fn submission() {
 // `LARP_COMPACT_TEXTURES=0` opts out of the compaction (read once), which
 // is on by default, so it can be A/B benchmarked.
 
-/// The most bytes and textures moved at one look.
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most bytes and textures moved at one look (amortized to avoid
+/// multi-millisecond stalls on the submitting thread).
+const COMPACT_MOST_BYTES: u64 = 8 << 20;
+const COMPACT_MOST_TEXTURES: usize = 8;
+/// Minimum frames between compaction probes on the submitting thread.
+const COMPACT_EVERY_FRAMES: u64 = 4;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
@@ -2240,7 +2249,13 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
-fn check_compaction() {
+fn check_compaction(frame: u64) {
+    static LAST_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_COMPACT_FRAME.load(Relaxed);
+    if frame.saturating_sub(last) < COMPACT_EVERY_FRAMES {
+        return;
+    }
+    LAST_COMPACT_FRAME.store(frame, Relaxed);
     static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *COMPACT_ALWAYS.get_or_init(|| {
         std::env::var("LARP_COMPACT_TEXTURES")

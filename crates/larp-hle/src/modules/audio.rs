@@ -1245,7 +1245,16 @@ fn wake_decoder() {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+            .map_or(
+                if std::env::var("LARP_RECORD_PRIORITY")
+                    .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"))
+                {
+                    1
+                } else {
+                    2
+                },
+                |p| p.clamp(-2, 2),
+            );
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         std::thread::Builder::new()
             .name("larp XMA decoder".into())

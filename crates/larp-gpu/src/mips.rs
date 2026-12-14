@@ -3027,7 +3027,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
                 }
                 // SAFETY: the upload memory's mapping holds each footprint
                 // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                let bytes = unsafe { tight_from_upload(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
                 Ok(Got::Image(plan.image(bytes)))
             }
@@ -3226,6 +3226,75 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// [`tight`] for upload memory, which the CPU maps write-combined: plain
+/// loads there are uncached and slow (tens of milliseconds for megabytes of
+/// rows), so rows are read with SSE4.1 streaming loads (`movntdqa`), 64 bytes
+/// at a time.
+///
+/// # Safety
+/// `base` holds every footprint, and nothing writes them during the read.
+unsafe fn tight_from_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.1") {
+        let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+        let total = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+        let mut out = vec![0u8; total];
+        let mut at = 0;
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                // SAFETY: caller's for source; `out` has `total` bytes and SSE4.1 was checked.
+                unsafe { stream_read(out.as_mut_ptr().add(at), base.add(f.Offset as usize + row * pitch), row_bytes) };
+                at += row_bytes;
+            }
+        }
+        return out;
+    }
+    // SAFETY: caller's.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+/// Copies `len` bytes from write-combined `from` to `to` using SSE4.1 `movntdqa`.
+///
+/// # Safety
+/// `from` and `to` hold `len` bytes each and do not overlap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_read(to: *mut u8, from: *const u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let head = from.align_offset(16).min(len);
+    // SAFETY: caller's, every slice stays within `len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut at = head;
+        while at + 64 <= len {
+            let src = from.add(at) as *const __m128i;
+            let (a, b, c, d) = (
+                _mm_stream_load_si128(src),
+                _mm_stream_load_si128(src.add(1)),
+                _mm_stream_load_si128(src.add(2)),
+                _mm_stream_load_si128(src.add(3)),
+            );
+            let dst = to.add(at) as *mut __m128i;
+            _mm_storeu_si128(dst, a);
+            _mm_storeu_si128(dst.add(1), b);
+            _mm_storeu_si128(dst.add(2), c);
+            _mm_storeu_si128(dst.add(3), d);
+            at += 64;
+        }
+        while at + 16 <= len {
+            _mm_storeu_si128(to.add(at) as *mut __m128i, _mm_stream_load_si128(from.add(at) as *const __m128i));
+            at += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with

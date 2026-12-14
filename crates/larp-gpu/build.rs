@@ -78,6 +78,9 @@ fn main() {
         .file("d3d12ma/seh_guard.c")
         .warnings(false)
         .compile("larp_seh_guard");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-lib=uuid");
+    }
 }
 
 /// The same search as `apps/larp/build.rs`.

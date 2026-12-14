@@ -92,6 +92,15 @@ mod tests {
     }
 }
 
+/// `LARP_RECORD_PRIORITY` (on by default; `0`/`off` disables): raises the
+/// title's command-list recording threads to `THREAD_PRIORITY_HIGHEST` so
+/// background job threads do not preempt frame recording on 6-core CPUs (#1970).
+#[inline]
+pub(crate) fn record_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RECORD_PRIORITY", "highest priority for command-list recording threads")
+}
+
 // From this tree's perf_flags.rs (before the merge of vodka v0.6.3).
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {

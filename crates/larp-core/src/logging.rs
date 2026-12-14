@@ -60,19 +60,71 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+struct AsyncStderr {
+    tx: SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl Write for AsyncStderr {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            let _ = self.tx.try_send(chunk);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncStderr {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+fn async_stderr_tx() -> &'static SyncSender<Vec<u8>> {
+    static TX: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Vec<u8>>(4096);
+        let _ = std::thread::Builder::new()
+            .name("larp-log".into())
+            .spawn(move || {
+                let stderr = std::io::stderr();
+                let mut handle = std::io::BufWriter::with_capacity(64 * 1024, stderr.lock());
+                while let Ok(chunk) = rx.recv() {
+                    let _ = handle.write_all(&chunk);
+                    while let Ok(more) = rx.try_recv() {
+                        let _ = handle.write_all(&more);
+                    }
+                    let _ = handle.flush();
+                }
+            });
+        tx
+    })
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let tx = async_stderr_tx().clone();
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(move || AsyncStderr { tx: tx.clone(), buf: Vec::with_capacity(256) }),
         )
         .try_init();
 }

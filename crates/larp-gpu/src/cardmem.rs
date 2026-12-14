@@ -375,12 +375,15 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
-/// Whether the streaming pressure may thin far textures: `LARP_STREAM_PRESSURE=0` keeps it at
-/// level 0 (the title's own choice of detail); the elastic budget and summary line go on.
+/// Whether the streaming pressure may thin far textures: off by default
+/// (`LARP_STREAM_PRESSURE=1` enables); the elastic budget and summary line go on.
 fn pressure_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_STREAM_PRESSURE").is_ok_and(|v| v.trim() == "0");
+        let on = matches!(
+            std::env::var("LARP_STREAM_PRESSURE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        );
         tracing::info!(on, "streaming pressure: far streamed textures may be thinned (LARP_STREAM_PRESSURE)");
         on
     })

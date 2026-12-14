@@ -1452,9 +1452,9 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 fn early_depth_recover() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("LARP_EARLY_DEPTH_RECOVER").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "no")
+            Some("1" | "on" | "true" | "yes")
         )
     })
 }

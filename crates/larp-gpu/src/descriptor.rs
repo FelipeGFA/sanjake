@@ -1479,7 +1479,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = 2048u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     let mut spins = 0;

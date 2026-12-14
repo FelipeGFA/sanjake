@@ -4880,8 +4880,12 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Both start past the last list, not at list 0 (clancy-larp 36f87af). FindFreeBlock
+    // leaves an index alone when no list from its size up has a free block; the full search
+    // below then starts from the end and walks nothing instead of walking every small free
+    // block of a full 8 GB VRAM heap.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

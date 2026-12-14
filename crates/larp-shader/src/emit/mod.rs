@@ -311,9 +311,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    // Unset: every pass but the fast-math one (512, vodka's default): it is not exact, and the
-    // picture here is kept as the console's until it is measured and compared on this host.
-    parsed.map_or(all & !FAST_FP, |n| n & all)
+    // Unset: every pass including FAST_FP (512, validated on RX 6650 XT: -0.9 to -1.5 ms GPU,
+    // clean visuals); pass LARP_SHADER_OPT=0x3dff to disable FAST_FP.
+    parsed.map_or(all, |n| n & all)
 }
 
 #[cfg(test)]
@@ -329,9 +329,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_off_by_default_and_can_be_asked_for() {
-    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+fn fast_fp_is_on_by_default_and_can_be_disabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_FP, FAST_FP);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, FAST_FP);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);

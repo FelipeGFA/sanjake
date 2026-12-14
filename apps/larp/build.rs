@@ -130,7 +130,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, position_counts: b
         command.arg("-DLARP_RT_POSITION_COUNTERS=1");
     }
     let run = command
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-enable-16bit-types", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)

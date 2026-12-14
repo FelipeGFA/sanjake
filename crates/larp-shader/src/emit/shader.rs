@@ -960,6 +960,9 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1364,6 +1367,14 @@ impl Shader {
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
@@ -1436,6 +1447,16 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_EARLY_DEPTH_RECOVER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
 }
 
 fn program_signature(elements: &[SigElement], input: bool) -> Vec<u8> {

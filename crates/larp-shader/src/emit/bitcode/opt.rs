@@ -117,6 +117,10 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A `dx.op.discard` call.
+    pub discard: bool,
+    /// A UAV store, atomic, or counter update.
+    pub uav_writes: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -429,6 +433,8 @@ enum UsageCall {
     Heap,
     Annotate,
     Atomic64,
+    Discard,
+    UavWrite,
     TypedLoad,
 }
 
@@ -7942,8 +7948,17 @@ impl Module {
                 UsageCall::Heap
             } else if name == "annotateHandle" {
                 UsageCall::Annotate
+            } else if name == "discard" {
+                UsageCall::Discard
             } else if name.starts_with("atomic") && name.ends_with(".i64") {
                 UsageCall::Atomic64
+            } else if name.starts_with("rawBufferStore")
+                || name.starts_with("bufferStore")
+                || name.starts_with("textureStore")
+                || name.starts_with("atomic")
+                || name == "bufferUpdateCounter"
+            {
+                UsageCall::UavWrite
             } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                 UsageCall::TypedLoad
             } else {
@@ -7999,7 +8014,12 @@ impl Module {
                         u.rovs |= annotation(V::Inst(i))
                             .is_some_and(|(kind, _)| kind & 0x2000 != 0);
                     }
-                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::Atomic64 => {
+                        u.atomic64 = true;
+                        u.uav_writes = true;
+                    }
+                    UsageCall::Discard => u.discard = true,
+                    UsageCall::UavWrite => u.uav_writes = true,
                     UsageCall::TypedLoad => {
                         u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,

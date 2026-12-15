@@ -330,17 +330,6 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
-    // larp-amd issues 1131, 1120, 1150: ray-walking programs whose host ray queries the translator
-    // makes itself (`larp_shader`'s sites table). Their files were earlier outputs of the translator
-    // and took its place; with them the device hung or faulted at 3592426e3e9142d8 and
-    // b58eb3ca6ee46427 on RX 7000 and RX 9000 cards, and ran with the file of the first moved out.
-    "0873f80dd84a3c5c.compute",
-    "32ed072b9f845048.compute",
-    "3592426e3e9142d8.compute",
-    "36f04a4ed0ad1d9b.compute",
-    "b58eb3ca6ee46427.compute",
-    "f22a76fcb967ee59.compute",
-    "f607780aa8e502d0.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.

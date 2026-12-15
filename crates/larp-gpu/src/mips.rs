@@ -2018,6 +2018,12 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
+        // Fast-path under sustained VRAM pressure: if this frame already
+        // confirmed limit == 0, drop immediately instead of churning `kept`.
+        if self.looked == Some(crate::frame::current()) && self.limit == 0 {
+            self.by_name.remove(&name);
+            return;
+        }
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
@@ -2251,8 +2257,10 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// The move itself always rechecks the live handles and the allocator.
 fn check_compaction(frame: u64) {
     static LAST_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+    static COMPACT_INTERVAL: AtomicU64 = AtomicU64::new(COMPACT_EVERY_FRAMES);
     let last = LAST_COMPACT_FRAME.load(Relaxed);
-    if frame.saturating_sub(last) < COMPACT_EVERY_FRAMES {
+    let interval = COMPACT_INTERVAL.load(Relaxed);
+    if frame.saturating_sub(last) < interval {
         return;
     }
     LAST_COMPACT_FRAME.store(frame, Relaxed);
@@ -2277,7 +2285,12 @@ fn check_compaction(frame: u64) {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        if compact(m, &sparse) {
+            COMPACT_INTERVAL.store(COMPACT_EVERY_FRAMES, Relaxed);
+        } else {
+            let next = (interval.saturating_mul(2)).min(64);
+            COMPACT_INTERVAL.store(next, Relaxed);
+        }
     }
 }
 
@@ -2289,8 +2302,8 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64]) -> bool {
+    let Some(host) = crate::host::host() else { return true };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2371,6 +2384,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    moved > 0 || refused < COMPACT_MOST_REFUSED
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):

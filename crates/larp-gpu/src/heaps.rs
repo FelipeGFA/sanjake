@@ -433,10 +433,14 @@ fn release(kind: usize, h: Heap) {
 /// Once a second: releases each kind's spare heap that has stayed empty for
 /// [`spare_secs`] (module comment, "Heaps go back").
 pub(crate) fn second() {
-    let secs = spare_secs();
-    if secs == 0 {
+    let base_secs = spare_secs();
+    if base_secs == 0 {
         return;
     }
+    // Under VRAM pressure (vodka-rdna #1905), trim empty spare heaps after 1 s
+    // instead of waiting 30 s so card memory returns to the driver promptly.
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let secs = if over_target { base_secs.min(1) } else { base_secs };
     let mut released = Vec::new();
     {
         let mut pools = pools();

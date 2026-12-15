@@ -722,7 +722,7 @@ fn keep_pages() -> u32 {
         let mb: u64 = std::env::var("LARP_ARENA_KEEP")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
+            .unwrap_or(64);
         let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
         if pages > 0 {
             tracing::info!(

@@ -581,10 +581,13 @@ fn role(index: usize, workers: usize, background: usize, after_drawn: bool) -> R
     if !after_drawn || workers < 2 {
         return Role::Any;
     }
-    match index {
-        0 => Role::Foreground,
-        i if i <= background => Role::Any,
-        _ => Role::Leave,
+    let fg = if workers >= 4 { 2 } else { 1 };
+    if index < fg {
+        Role::Foreground
+    } else if index < fg + background {
+        Role::Any
+    } else {
+        Role::Leave
     }
 }
 
@@ -1887,6 +1890,8 @@ fn progress() {
                 // The sample is whole only now; what it finds lost is made in the background too.
                 if probe_verdict() {
                     background = Some((Instant::now(), FINISHED.load(Ordering::Relaxed)));
+                } else {
+                    crate::pipeline::shed_dxil();
                 }
             }
             let waiting = counted.load(Ordering::Relaxed);
@@ -1920,6 +1925,7 @@ fn progress() {
                             "pipelines: those drawn and dispatched before are made, the title gets its input \
                              (LARP_PIPELINE_HOLD=drawn)"
                         );
+                        crate::pipeline::shed_dxil();
                     } else {
                         tracing::info!(
                             made,
@@ -2803,12 +2809,13 @@ mod tests {
         for i in 0..12 {
             assert_eq!(role(i, 12, 2, false), Role::Any);
         }
-        // After a `drawn` hold: one for what the title waits for, two for
-        // the rest as well, the others end.
+        // After a `drawn` hold: two for what the title waits for (when workers >= 4),
+        // two for the rest as well, the others end.
         assert_eq!(role(0, 12, 2, true), Role::Foreground);
-        assert_eq!(role(1, 12, 2, true), Role::Any);
+        assert_eq!(role(1, 12, 2, true), Role::Foreground);
         assert_eq!(role(2, 12, 2, true), Role::Any);
-        assert_eq!(role(3, 12, 2, true), Role::Leave);
+        assert_eq!(role(3, 12, 2, true), Role::Any);
+        assert_eq!(role(4, 12, 2, true), Role::Leave);
         assert_eq!(role(11, 12, 2, true), Role::Leave);
         // A single worker makes anything; more asked than there are, all stay.
         assert_eq!(role(0, 1, 2, true), Role::Any);

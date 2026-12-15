@@ -117,9 +117,10 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f) if f.budget >= 10 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
             BLOCK_STREAMING
         }
+        Some(f) if f.budget >= 6 << 30 => BLOCK,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }

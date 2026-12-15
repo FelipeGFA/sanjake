@@ -776,14 +776,54 @@ impl Module {
             self.dedup_barriers();
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
-            if passes & REUSE != 0 && self.blocks.len() >= 2 {
-                self.sink_stage_inputs();
+            if passes & REUSE != 0 {
+                for b in 0..self.blocks.len() {
+                    if self.blocks[b].body.len() >= 12 {
+                        self.schedule_reads(b);
+                    }
+                }
+                if self.blocks.len() >= 2 {
+                    self.sink_stage_inputs();
+                }
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+    }
+
+    /// Hoists independent `rawBufferLoad` / `textureLoad` calls up to 12 ALU
+    /// instructions earlier within a basic block to hide memory latency on RDNA2.
+    fn schedule_reads(&mut self, b: usize) {
+        let mut body = std::mem::take(&mut self.blocks[b].body);
+        let mut floor = 0;
+        for end in 1..body.len() {
+            let id = body[end];
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                continue;
+            };
+            let name = &self.funcs[*f as usize].name;
+            if !name.starts_with("dx.op.rawBufferLoad.") && !name.starts_with("dx.op.textureLoad.") {
+                continue;
+            }
+            let mut begin = end;
+            while begin > floor.max(end.saturating_sub(12)) {
+                let prior = body[begin - 1];
+                if args.contains(&V::Inst(prior))
+                    || !matches!(
+                        self.insts[prior as usize].op,
+                        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+                    )
+                {
+                    break;
+                }
+                begin -= 1;
+            }
+            body[begin..=end].rotate_right(1);
+            floor = end + 1;
+        }
+        self.blocks[b].body = body;
     }
 
     fn loop_depths(&self, tree: &Tree) -> Vec<u32> {

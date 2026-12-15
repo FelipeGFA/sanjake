@@ -3292,6 +3292,17 @@ unsafe fn tight_from_upload(
     row_bytes: u32,
 ) -> Vec<u8> {
     #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
+                && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is available and every row starts on a 32-byte boundary.
+        return unsafe { tight_from_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("sse4.1") {
         let (rows, row_bytes) = (rows as usize, row_bytes as usize);
         let total = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
@@ -3309,6 +3320,47 @@ unsafe fn tight_from_upload(
     }
     // SAFETY: caller's.
     unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_from_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let capacity = parts
+        .iter()
+        .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
+        .sum();
+    let mut out = Vec::with_capacity(capacity);
+
+    // SAFETY: MFENCE drains pending write-combined stores before MOVNTDQA reads them.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let src = base.add(f.Offset as usize + row * pitch);
+                let end = row_bytes - row_bytes % 32;
+                let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                for at in (0..end).step_by(32) {
+                    _mm256_storeu_si256(
+                        dst.add(at).cast(),
+                        _mm256_stream_load_si256(src.add(at).cast()),
+                    );
+                }
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
+    out
 }
 
 /// Copies `len` bytes from write-combined `from` to `to` using SSE4.1 `movntdqa`.

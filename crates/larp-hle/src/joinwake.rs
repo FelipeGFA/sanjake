@@ -91,7 +91,8 @@ fn requested() -> Mode {
         .as_deref()
         .map(str::trim)
     {
-        None | Some("") | Some("0") => Mode::Off,
+        None => Mode::Queued,
+        Some("") | Some("0") => Mode::Off,
         Some("report") => Mode::Report,
         Some("1") => Mode::Queued,
         Some("all") => Mode::All,

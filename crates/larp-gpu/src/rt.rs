@@ -4152,13 +4152,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    // Collect distinct title-scratch buffers (from `COPIES`) so inter-build and
+    // post-build UAV barriers stay scoped to exact resources instead of global
+    // `pResource = NULL` full-GPU drains on RDNA 2.
+    let mut title_scratch_resources: Vec<ID3D12Resource> = Vec::new();
+    COPIES.with(|c| {
+        for (copy, _, _) in c.borrow().iter() {
+            collect_build_resource(&mut title_scratch_resources, &copy.buffer);
+        }
+    });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
     if !passes {
         // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
+        // layer's / title's scratch); global only if none is known.
+        before.extend(uav_barriers_or_global(
+            build_resources.iter().chain(scratch.iter()).chain(&title_scratch_resources),
+        ));
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -4180,9 +4191,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Whether any build's scratch is the title's (its resource is not
-        // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        // Whether any build's scratch is the title's and we have no resource for it.
+        let unknown_title_scratch =
+            build_memory.iter().any(|(at, ..)| at.is_ok()) && title_scratch_resources.is_empty();
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -4198,7 +4209,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                let barriers = if unknown_title_scratch {
+                    vec![uav_barrier()]
+                } else {
+                    uav_barriers_or_global(
+                        build_resources.iter().chain(scratch.iter()).chain(&title_scratch_resources),
+                    )
+                };
+                l4.ResourceBarrier(&barriers);
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4206,9 +4224,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // Scoped to the built structures (and the layer's scratch, when ours):
+        // Scoped to the built structures and scratch:
         // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        let mut after = uav_barriers_or_global(
+            build_resources.iter().chain(scratch.iter()).chain(&title_scratch_resources),
+        );
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }

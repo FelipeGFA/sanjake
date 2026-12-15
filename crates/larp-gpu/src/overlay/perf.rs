@@ -73,7 +73,7 @@ fn toggles() -> u32 {
         "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
         "medium" | "med" => Size::Medium,
-        _ => Size::Full,
+        _ => Size::Small,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start.presses(), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)

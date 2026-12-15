@@ -765,11 +765,185 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
             self.dedup_barriers();
+            // Last, so that no pass after it finds a value moved from
+            // where it merged or folded it.
+            if passes & REUSE != 0 && self.blocks.len() >= 2 {
+                self.sink_stage_inputs();
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+    }
+
+    fn loop_depths(&self, tree: &Tree) -> Vec<u32> {
+        let nb = self.blocks.len();
+        let mut depth = vec![0u32; nb];
+        let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &h in &tree.order {
+            for &p in &tree.preds[h] {
+                if Self::dominates(&tree.idom, h, p) {
+                    headers.entry(h).or_default().push(p);
+                }
+            }
+        }
+        let mut in_loop = vec![false; nb];
+        let mut work = Vec::new();
+        for (h, tails) in headers {
+            in_loop.fill(false);
+            in_loop[h] = true;
+            work.clear();
+            for t in tails {
+                if !in_loop[t] {
+                    in_loop[t] = true;
+                    work.push(t);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if p < nb && !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            for b in 0..nb {
+                if in_loop[b] {
+                    depth[b] += 1;
+                }
+            }
+        }
+        depth
+    }
+
+    fn lane_local_use(&self, i: u32) -> bool {
+        let op = &self.insts[i as usize].op;
+        match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                self.propagates_demand(op)
+                    || self.funcs[*f as usize]
+                        .name
+                        .starts_with("dx.op.storeOutput.")
+            }
+            _ => false,
+        }
+    }
+
+    fn sink_stage_inputs(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let is_input: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| f.name.starts_with("dx.op.loadInput."))
+            .collect();
+        if !is_input.iter().any(|&r| r) {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let loop_depth = self.loop_depths(&tree);
+        let reached = |b: usize| b == 0 || tree.idom.get(b).is_some_and(|&d| d != usize::MAX);
+        let mut changed = false;
+        for round in 0..2 {
+            let ni = self.insts.len();
+            let input_call = |m: &Self, v: V| {
+                matches!(m.op_of(v), Some(Op::Call(f, _)) if is_input[*f as usize])
+            };
+            let movable = |m: &Self, id: u32| match &m.insts[id as usize].op {
+                Op::Call(f, _) => round == 1 && is_input[*f as usize],
+                &Op::Cast(Cast::Bitcast | Cast::ZExt, src) => round == 0 && input_call(m, src),
+                _ => false,
+            };
+            let mut lca = vec![usize::MAX; ni];
+            let mut pinned = vec![false; ni];
+            let add_use = |lca: &mut [usize], v: V, at: usize| {
+                if let V::Inst(u) = v {
+                    let cur = lca[u as usize];
+                    lca[u as usize] = if cur == usize::MAX {
+                        at
+                    } else {
+                        tree.common(cur, at)
+                    };
+                }
+            };
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                        for &(v, from) in incoming {
+                            if reached(from) {
+                                add_use(&mut lca, v, from);
+                            } else if let V::Inst(u) = v {
+                                pinned[u as usize] = true;
+                            }
+                        }
+                    }
+                }
+                for &id in &self.blocks[b].body {
+                    let local = self.lane_local_use(id);
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        add_use(&mut lca, v, b);
+                        if !local
+                            && let V::Inst(u) = v
+                        {
+                            pinned[u as usize] = true;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(v, _, _)) = self.blocks[b].term {
+                    add_use(&mut lca, v, b);
+                }
+            }
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if reached(b) {
+                    continue;
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            pinned[u as usize] = true;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                    pinned[u as usize] = true;
+                }
+            }
+            let mut moved = vec![false; ni];
+            let mut prefix: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
+            for &b in &tree.order {
+                for &id in &self.blocks[b].body {
+                    if pinned[id as usize] || lca[id as usize] == usize::MAX || !movable(self, id) {
+                        continue;
+                    }
+                    let mut dst = lca[id as usize];
+                    while dst != b && loop_depth[dst] > loop_depth[b] {
+                        dst = tree.idom[dst];
+                    }
+                    if dst == b || !Self::dominates(&tree.idom, b, dst) {
+                        continue;
+                    }
+                    moved[id as usize] = true;
+                    prefix[dst].push(id);
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            for &b in &tree.order {
+                let mut body = std::mem::take(&mut prefix[b]);
+                for id in self.blocks[b].body.drain(..) {
+                    if !moved[id as usize] {
+                        body.push(id);
+                    }
+                }
+                self.blocks[b].body = body;
+            }
+        }
+        changed
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {

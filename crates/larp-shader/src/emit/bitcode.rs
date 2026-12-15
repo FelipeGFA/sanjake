@@ -697,7 +697,34 @@ impl Module {
     ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
     ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
     ///   poisoned by LLVM `ninf`/`nnan`.
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // The walk uses the strict bit as its visited marker. Setting it for
+        // local guards first would stop the walk before their operands.
+        let mut strict = self.strict_fp_cone();
+        // Even outside the cone, keep expected infinities such as 1.0 / 0.0
+        // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                strict[i as usize] = match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
+                    }
+                    _ => false,
+                };
+            }
+        }
+        strict
+    }
+
+    fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
@@ -714,18 +741,6 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 match &inst.op {
                     Op::Store(..) => has_stores = true,
-                    Op::Bin(Bin::SDiv, _, _)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
-                    {
-                        strict[i as usize] = true;
-                    }
-                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
-                    {
-                        strict[i as usize] = true;
-                    }
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
                         mark(*a, &mut strict, &mut work);
                         mark(*b, &mut strict, &mut work);

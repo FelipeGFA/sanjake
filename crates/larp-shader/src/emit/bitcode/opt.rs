@@ -742,6 +742,10 @@ impl Module {
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
             }
+            self.simplify_nextgen_idioms();
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+            self.fold_scaled_integer_guards();
         }
         if self.fast_fp
             && self.allow_fmad_contract
@@ -5994,6 +5998,201 @@ impl Module {
     /// a finite constant) into `dx.op.tertiary.f32(FMad)` ONLY for instructions
     /// outside [`Module::strict_fp_insts`], preserving 100% bit-exact `SV_Position`
     /// and `SV_Depth` invariance.
+    fn simplify_nextgen_idioms(&mut self) -> bool {
+        let reached = self.reached();
+        let protected = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            vec![true; self.insts.len()]
+        };
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any = false;
+        let mut mutated = false;
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[pos];
+                let op = self.insts[id as usize].op.clone();
+                match op {
+                    Op::Select(_, a, b) if a == b => {
+                        repl[id as usize] = Some(a);
+                        any = true;
+                    }
+                    Op::Cmp(pred::NE, x, y) => {
+                        let sel = if self.int_k(y).is_some_and(|(_, k)| k == 0) {
+                            Some(x)
+                        } else if self.int_k(x).is_some_and(|(_, k)| k == 0) {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(s) = sel
+                            && let Some(&Op::Select(c, t, f)) = self.op_of(s)
+                            && self.int_k(t).is_some_and(|(_, k)| k != 0)
+                            && self.int_k(f).is_some_and(|(_, k)| k == 0)
+                        {
+                            repl[id as usize] = Some(c);
+                            any = true;
+                        }
+                    }
+                    Op::Cmp(pred::EQ, x, y) => {
+                        let sel = if self.int_k(y).is_some_and(|(_, k)| k == 0) {
+                            Some(x)
+                        } else if self.int_k(x).is_some_and(|(_, k)| k == 0) {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(s) = sel
+                            && let Some(&Op::Select(c, t, f)) = self.op_of(s)
+                            && self.int_k(t).is_some_and(|(_, k)| k == 0)
+                            && self.int_k(f).is_some_and(|(_, k)| k != 0)
+                        {
+                            repl[id as usize] = Some(c);
+                            any = true;
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[f as usize].name.as_str();
+                        let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, k)| k);
+                        match (name, code, args.as_slice()) {
+                            ("dx.op.unary.f32", Some(7), [_, inner]) => {
+                                if self.unary_arg(*inner, "dx.op.unary.f32", 7).is_some() {
+                                    repl[id as usize] = Some(*inner);
+                                    any = true;
+                                }
+                            }
+                            ("dx.op.unary.f32", Some(6), [_, inner]) => {
+                                if self.unary_arg(*inner, "dx.op.unary.f32", 6).is_some()
+                                    || self.unary_arg(*inner, "dx.op.unary.f32", 7).is_some()
+                                {
+                                    repl[id as usize] = Some(*inner);
+                                    any = true;
+                                }
+                            }
+                            ("dx.op.binary.f32", Some(35 | 36), [_, a, b]) if a == b => {
+                                repl[id as usize] = Some(*a);
+                                any = true;
+                            }
+                            ("dx.op.binary.i32", Some(op_k @ (39 | 40)), [_, a, b]) => {
+                                let pair = if let Some((32, c2)) = self.int_k(*b) {
+                                    Some((*a, c2 as u32))
+                                } else if let Some((32, c2)) = self.int_k(*a) {
+                                    Some((*b, c2 as u32))
+                                } else {
+                                    None
+                                };
+                                if let Some((inner, c2)) = pair
+                                    && let Some((ia, ib)) =
+                                        self.op_of(inner).and_then(|o| self.binary_i32_operands(o, op_k as i64))
+                                {
+                                    let inner_pair = if let Some((32, c1)) = self.int_k(ib) {
+                                        Some((ia, c1 as u32))
+                                    } else if let Some((32, c1)) = self.int_k(ia) {
+                                        Some((ib, c1 as u32))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((x, c1)) = inner_pair {
+                                        let combined = if op_k == 40 { c1.min(c2) } else { c1.max(c2) };
+                                        if combined == c1 {
+                                            repl[id as usize] = Some(inner);
+                                            any = true;
+                                        } else {
+                                            let c_val = self.i32(combined);
+                                            if let Op::Call(_, ref mut cargs) = self.insts[id as usize].op {
+                                                cargs[1] = x;
+                                                cargs[2] = c_val;
+                                                mutated = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ("dx.op.tertiary.f32", Some(46), [_, a, b, c])
+                                if self.fast_fp && !protected[id as usize] =>
+                            {
+                                let a_zero = self.f32_value(*a).map(f32::to_bits) == Some(0);
+                                let b_zero = self.f32_value(*b).map(f32::to_bits) == Some(0);
+                                if (a_zero && self.bounded(*b, 6).is_some())
+                                    || (b_zero && self.bounded(*a, 6).is_some())
+                                {
+                                    repl[id as usize] = Some(*c);
+                                    any = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if any {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        any || mutated
+    }
+
+    /// Eliminates legacy zero guards (`x == 0.0 ? 0.0 : x * scale`) when `x`
+    /// comes from `uitofp`/`sitofp` and `scale` is a positive normal constant.
+    fn fold_scaled_integer_guards(&mut self) {
+        let mut replacements = None;
+        for block in &self.blocks {
+            for &id in &block.body {
+                let Op::Select(V::Inst(test), zero, V::Inst(product)) = self.insts[id as usize].op
+                else {
+                    continue;
+                };
+                if self.f32_value(zero).map(f32::to_bits) != Some(0) {
+                    continue;
+                }
+                let Op::Cmp(pred::OEQ, lhs, rhs) = self.insts[test as usize].op else {
+                    continue;
+                };
+                let x = if rhs == zero {
+                    lhs
+                } else if lhs == zero {
+                    rhs
+                } else {
+                    continue;
+                };
+                let V::Inst(convert) = x else { continue };
+                if !matches!(
+                    self.insts[convert as usize].op,
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _)
+                ) {
+                    continue;
+                }
+                let Op::Bin(Bin::Mul, a, b) = self.insts[product as usize].op else {
+                    continue;
+                };
+                let scale = if a == x {
+                    b
+                } else if b == x {
+                    a
+                } else {
+                    continue;
+                };
+                if self
+                    .float_k(scale)
+                    .is_some_and(|k| k > 0.0 && k.is_normal())
+                {
+                    let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
+                    repl[id as usize] = Some(V::Inst(product));
+                }
+            }
+        }
+        if let Some(repl) = replacements {
+            self.rewrite_values(&repl);
+        }
+    }
+
     fn contract_non_strict_fmad(&mut self) {
         let strict_fp = self.strict_fp_insts();
         let reached = self.reached();

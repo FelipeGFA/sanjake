@@ -2304,7 +2304,8 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
 
 fn compact(m: &mut Mips, sparse: &[u64]) -> bool {
     let Some(host) = crate::host::host() else { return true };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let sparse_rank: HashMap<u64, usize> = sparse.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+    let rank = |heap: u64| sparse_rank.get(&heap).copied();
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());

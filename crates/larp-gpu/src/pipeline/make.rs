@@ -50,6 +50,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    queued_at: AtomicU64,
+    family_queued: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -86,6 +88,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at: AtomicU64::new(0),
+            family_queued: AtomicBool::new(false),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -106,6 +110,8 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at: AtomicU64::new(0),
+            family_queued: AtomicBool::new(false),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -171,7 +177,30 @@ impl Pending {
         let kept_compute = self.computes() && keep_compute(&self.key);
         let warming = !drawn && !kept_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let pass = warming && pass_over(self);
-        let (mut made, passed) = super::blobs::unless_on_disk(pass, host);
+        let expected = (pass && !self.computes()).then(|| super::manifest::expected(&self.key)).flatten();
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            pass && !self.computes(),
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        let _ = super::blobs::take_last_name();
+        let _ = super::samplers::take_run_own();
+        let (mut made, passed) = if decision == super::manifest::Warm::Skip {
+            super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+            (None, true)
+        } else {
+            let result = super::blobs::unless_on_disk(pass, host);
+            let actual = super::blobs::take_last_name();
+            let run_own = super::samplers::take_run_own();
+            if decision == super::manifest::Warm::Verify
+                && !super::manifest::verified(&self.key, expected.as_deref().unwrap(), actual.as_deref())
+            {
+                super::manifest::forget(&self.key);
+            }
+            super::manifest::note(&self.key, actual, run_own);
+            result
+        };
         if warming && !pass && !self.computes() {
             probe_note(super::blobs::take_last());
         }
@@ -192,6 +221,7 @@ impl Pending {
                 return;
             }
             made = host();
+            super::manifest::note(&self.key, super::blobs::take_last_name(), super::samplers::take_run_own());
         }
         let compute = made.is_some() && kept_compute;
         if drawn && made.is_some() {
@@ -618,6 +648,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first_ask {
+        if p.family_queued.load(Ordering::Relaxed) && crate::cardzones::times() {
+            FAMILY_USED.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -990,6 +1023,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
+                depth_only = p.graphics.as_ref().is_some_and(|g| g.depth_only()),
+                key = %p.key,
+                frame,
                 shaders = ?p.shaders,
                 nth,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
@@ -1200,6 +1236,7 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    note_acquired(p);
     true
 }
 
@@ -1209,7 +1246,9 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let began = Instant::now();
     p.make();
+    note_service(p, began.elapsed());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished(p);
@@ -1539,6 +1578,39 @@ fn probe_verdict() -> bool {
 
 /// Families asked for ([`ask_family`]) and their pipelines asked ahead.
 static FAMILIES_ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FAMILY_USED: AtomicU64 = AtomicU64::new(0);
+static FAMILY_PREDICTED: AtomicU64 = AtomicU64::new(0);
+static QUEUE_METRICS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn queue_clock() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_micros()).unwrap_or(u64::MAX - 1) + 1
+}
+
+fn note_acquired(p: &Pending) {
+    if crate::cardzones::times() {
+        let queued = p.queued_at.swap(0, Ordering::Relaxed);
+        if queued != 0 {
+            let us = queue_clock().saturating_sub(queued);
+            QUEUE_METRICS[0].fetch_add(1, Ordering::Relaxed);
+            QUEUE_METRICS[1].fetch_add(us, Ordering::Relaxed);
+            if us >= 250_000 && p.asked.load(Ordering::Relaxed) != u64::MAX {
+                tracing::info!(key = %p.key, queue_ms = us / 1000, "pipeline: acquired after queueing");
+            }
+        }
+    }
+}
+
+fn note_service(p: &Pending, elapsed: Duration) {
+    if crate::cardzones::times() {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        QUEUE_METRICS[2].fetch_add(1, Ordering::Relaxed);
+        QUEUE_METRICS[3].fetch_add(us, Ordering::Relaxed);
+        if us >= 250_000 && p.asked.load(Ordering::Relaxed) != u64::MAX {
+            tracing::info!(key = %p.key, service_ms = us / 1000, "pipeline: creation completed");
+        }
+    }
+}
 
 /// A draw in play first asked for `p`, not made: the other pipelines of its
 /// vertex or mesh shader not made yet are asked for too, so the workers
@@ -1577,7 +1649,7 @@ fn ask_family(p: &Arc<Pending>) {
         return;
     }
     for k in &kin {
-        start(k, REQUESTED);
+        start(k, FAMILY_REQUESTED);
     }
     let n = FAMILIES_ASKED[0].fetch_add(1, Ordering::Relaxed) + 1;
     FAMILIES_ASKED[1].fetch_add(kin.len() as u64, Ordering::Relaxed);
@@ -1639,6 +1711,7 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
+        super::manifest::load();
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
@@ -1847,7 +1920,7 @@ fn progress() {
                 let (lanes, first_compiles) = {
                     let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     (
-                        [q.requested.len(), q.first.len(), q.first_compute.len(), q.queued.len(), q.queued_compute.len()],
+                        [q.requested.len(), q.family.len(), q.first.len(), q.first_compute.len(), q.queued.len(), q.queued_compute.len()],
                         q.compiling.len(),
                     )
                 };
@@ -1856,7 +1929,7 @@ fn progress() {
                     s = HOLD_STUCK.as_secs(),
                     workers_busy = BUSY.load(Ordering::Relaxed),
                     title_threads_making = HERE_NOW.load(Ordering::Relaxed),
-                    queued_requested_first_firstcompute_rest_restcompute = ?lanes,
+                    queued_requested_family_first_firstcompute_rest_restcompute = ?lanes,
                     first_compiles_in_flight = first_compiles,
                     held = HOLD.load(Ordering::Relaxed),
                     "pipelines: none was made for this long with these still waiting; the title is held for them no \
@@ -1865,7 +1938,8 @@ fn progress() {
                 STUCK.store(true, Ordering::Relaxed);
                 if HOLD.swap(false, Ordering::Relaxed) && drawn {
                     // As at the end of a `drawn` hold, below.
-                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.promote_depth();
                     DRAWN_RELEASED.store(true, Ordering::Relaxed);
                     AVAILABLE.notify_all();
                 }
@@ -1912,7 +1986,8 @@ fn progress() {
                         {
                             // Under the queue's lock, then every worker
                             // looks at its role again ([`next`]).
-                            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.promote_depth();
                             DRAWN_RELEASED.store(true, Ordering::Relaxed);
                             AVAILABLE.notify_all();
                         }
@@ -2072,8 +2147,9 @@ const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const FAMILY_REQUESTED: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into a lane [`Queue::pop`] looks for a graphics pipeline none of whose
 /// shaders another worker has the driver compile just now: a material's variants run to
@@ -2099,6 +2175,7 @@ struct Queue {
     first_compute: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     queued_compute: VecDeque<Arc<Pending>>,
+    family: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader of every pipeline taken so far ([`Pending::programs`]): the first
     /// pipeline with one has the driver compile it.
@@ -2139,10 +2216,25 @@ impl Queue {
             first_compute: VecDeque::new(),
             queued: VecDeque::new(),
             queued_compute: VecDeque::new(),
+            family: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
+    }
+
+    fn promote_depth(&mut self) {
+        let mut rest = VecDeque::new();
+        while let Some(p) = self.queued.pop_front() {
+            if p.queue_state.load(Ordering::Relaxed) == QUEUED
+                && p.graphics.as_ref().is_some_and(|g| g.depth_only())
+            {
+                self.first.push_back(p);
+            } else {
+                rest.push_back(p);
+            }
+        }
+        self.queued = rest;
     }
 
     /// Queues a pipeline (in the first lane if `first`, and counted in it
@@ -2157,6 +2249,13 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == FAMILY_REQUESTED {
+            if crate::cardzones::times() && p.asked.load(Ordering::Relaxed) == u64::MAX
+                && !p.family_queued.swap(true, Ordering::Relaxed)
+            {
+                FAMILY_PREDICTED.fetch_add(1, Ordering::Relaxed);
+            }
+            self.family.push_back(p.clone());
         } else if first {
             p.first.store(true, Ordering::Relaxed);
             if p.computes() { &mut self.first_compute } else { &mut self.first }.push_back(p.clone());
@@ -2179,6 +2278,8 @@ impl Queue {
             (p, false)
         } else if let Some(p) = take_apart(&mut self.first, &self.compiling) {
             (p, false)
+        } else if let Some(p) = take_at(&mut self.family, FAMILY_REQUESTED) {
+            (p, false)
         } else if !rest {
             return None;
         } else if let Some(p) = take_at(&mut self.queued_compute, QUEUED) {
@@ -2192,6 +2293,7 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        note_acquired(&p);
         Some((p, of_rest))
     }
 }
@@ -2213,10 +2315,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let first = priority == QUEUED && hold_drawn() && (p.first_lane() || VERIFY_FIRST.load(Ordering::Relaxed));
+    let first = priority == QUEUED
+        && ((hold_drawn() && (p.first_lane() || VERIFY_FIRST.load(Ordering::Relaxed)))
+            || (DRAWN_RELEASED.load(Ordering::Relaxed)
+                && p.graphics.as_ref().is_some_and(|g| g.depth_only())));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority, first) {
         if new {
+            if crate::cardzones::times() {
+                p.queued_at.store(queue_clock(), Ordering::Relaxed);
+            }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             if p.first.load(Ordering::Relaxed) {
                 FIRST_WAITING.fetch_add(1, Ordering::Relaxed);
@@ -2419,6 +2527,7 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        note_service(&p, began.elapsed());
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         p.maker.store(0, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -2450,6 +2559,17 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
+    if crate::cardzones::times() {
+        tracing::info!(
+            acquisitions = QUEUE_METRICS[0].load(Ordering::Relaxed),
+            queue_us = QUEUE_METRICS[1].load(Ordering::Relaxed),
+            services = QUEUE_METRICS[2].load(Ordering::Relaxed),
+            service_us = QUEUE_METRICS[3].load(Ordering::Relaxed),
+            family_predicted = FAMILY_PREDICTED.load(Ordering::Relaxed),
+            family_first_asked = FAMILY_USED.load(Ordering::Relaxed),
+            "pipeline: cumulative queue and service diagnostics (thread times overlap)"
+        );
+    }
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
@@ -2769,7 +2889,10 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -2876,6 +2999,17 @@ mod tests {
         assert_eq!(drained(&mut queue, false), named(&[("r2", false), ("f1", false), ("f2", false)]));
         assert_eq!(drained(&mut queue, true), named(&[("r1", true)]));
         assert_eq!(r1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn real_requests_precede_and_promote_family_without_duplicate_claims() {
+        let mut queue = Queue::new();
+        let [family, promoted, actual] = [pending("vertex", "family"), pending("vertex", "promoted"), pending("vertex", "actual")];
+        assert_eq!(queue.push(&family, FAMILY_REQUESTED, false), Some(true));
+        assert_eq!(queue.push(&promoted, FAMILY_REQUESTED, false), Some(true));
+        assert_eq!(queue.push(&actual, REQUESTED, false), Some(true));
+        assert_eq!(queue.push(&promoted, REQUESTED, false), Some(false));
+        assert_eq!(drained(&mut queue, true), named(&[("actual", false), ("promoted", false), ("family", false)]));
     }
 
     #[test]

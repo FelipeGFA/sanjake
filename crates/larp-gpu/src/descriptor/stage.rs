@@ -2409,8 +2409,17 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
+    static CURSORS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+    for (ti, (table, ranged, let_go)) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)]
+        .into_iter()
+        .enumerate()
+    {
+        let total = table.0.len();
+        let stride = (total / 4).max(1);
+        let start = CURSORS[ti].fetch_add(stride, Relaxed) % total;
+        for step in 0..stride {
+            let p = (start + step) % total;
+            let page = &table.0[p];
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;

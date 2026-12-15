@@ -7727,10 +7727,28 @@ impl Host {
                         } else {
                             D3D12_RESOURCE_STATE_GENERIC_READ
                         };
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        // Scope UAV barriers to the actual source shadow buffers
+                        // read by these fills instead of a global pResource=NULL stall.
+                        let mut seen_srcs: FastSet<usize> = FastSet::default();
+                        let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = fills
+                            .iter()
+                            .filter(|(_, _, shadow, _, _)| seen_srcs.insert(shadow.buffer.as_raw() as usize))
+                            .map(|(_, _, shadow, _, _)| D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                    }),
+                                },
+                            })
+                            .collect();
+                        if !uav_barriers.is_empty() {
+                            list.ResourceBarrier(&uav_barriers);
+                            for b in &mut uav_barriers {
+                                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                            }
+                        }
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -7831,11 +7849,28 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote, first — scoped to
+                // the destination buffers actually overwritten here.
+                let mut seen_dsts: FastSet<usize> = FastSet::default();
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = owned
+                    .iter()
+                    .filter(|send| seen_dsts.insert(send.copy.buffer.as_raw() as usize))
+                    .map(|send| D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(send.copy.buffer.clone())),
+                            }),
+                        },
+                    })
+                    .collect();
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                    for b in &mut uav_barriers {
+                        std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                    }
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);

@@ -550,6 +550,12 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    /// Last host vertex/index buffer views bound on `list.id()` so redundant
+    /// `IASetVertexBuffers` / `IASetIndexBuffer` calls are skipped when
+    /// `InputKey` misses (e.g. `stage::seq()` or `refresh_key()` bumped) but
+    /// the resolved host views are unchanged.
+    host_vertex_views: (u64, usize, [D3D12_VERTEX_BUFFER_VIEW; 32]),
+    host_index_view: (u64, Option<D3D12_INDEX_BUFFER_VIEW>),
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -1103,6 +1109,8 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.host_vertex_views.0 = 0;
+        self.host_index_view = (0, None);
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -2970,6 +2978,8 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            host_vertex_views,
+            host_index_view,
             input_copies,
             rect_indirect_cache,
             fed_held,
@@ -3056,6 +3066,8 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        host_vertex_views.0 = 0;
+        *host_index_view = (0, None);
         input_copies.clear();
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
@@ -3390,35 +3402,25 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        let depth_view = crate::descriptor::dsv_record(depth);
+        let next_depth = crate::descriptor::dsv_record(depth);
         // The targets that are set on this list already (the title sets its targets anew
         // before many of its draws): their host views are made and set, and stand as long
         // as the views name the same resources with the same host textures behind them,
-        // and no pass of ours left the list with targets of its own. (After vodka a6ec222,
-        // which compares the views alone.)
-        let same = self.targets_set
-            && !list.pass_state_is_left()
-            && depth_view == self.depth_view
-            && handles.len() == self.target_views.len()
-            && handles.iter().zip(&self.target_views).all(|(&h, set)| crate::descriptor::rtv_record(h).as_ref() == Some(set))
-            && self.targets_hosts == hosts_key(&self.target_views, self.depth_view.as_ref());
-        let next_depth = crate::descriptor::dsv_record(depth);
+        // and no pass of ours left the list with targets of its own.
         let mut same = self.targets_set
+            && !list.pass_state_is_left()
             && next_depth == self.depth_view
             && self.targets.len() == self.target_views.len()
-            && (self.depth_view.is_none() || self.depth != 0);
+            && (self.depth_view.is_none() || self.depth != 0)
+            && handles.len() == self.target_views.len();
         if same {
-            let mut idx = 0usize;
-            for &h in handles {
-                match crate::descriptor::rtv_record(h) {
-                    Some(record) if self.target_views.get(idx) == Some(&record) => idx += 1,
-                    _ => {
-                        same = false;
-                        break;
-                    }
+            for (&h, set) in handles.iter().zip(&self.target_views) {
+                if crate::descriptor::rtv_record(h).as_ref() != Some(set) {
+                    same = false;
+                    break;
                 }
             }
-            if idx != self.target_views.len() {
+            if same && self.targets_hosts != hosts_key(&self.target_views, self.depth_view.as_ref()) {
                 same = false;
             }
         }
@@ -3637,6 +3639,8 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_vertex_views.0 = 0;
+        self.host_index_view = (0, None);
         self.host_topology = None;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
@@ -3929,11 +3933,19 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
+            let list_id = list.id();
+            let same_host_views = !list.pass_state_is_left()
+                && self.host_vertex_views.0 == list_id
+                && self.host_vertex_views.1 == count
+                && self.host_vertex_views.2[..count] == views[..count];
+            if count > 0 && !same_host_views {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
+                self.host_vertex_views.0 = list_id;
+                self.host_vertex_views.1 = count;
+                self.host_vertex_views.2[..count].copy_from_slice(&views[..count]);
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -3952,8 +3964,15 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            let list_id = list.id();
+            let same_host_index = !list.pass_state_is_left()
+                && self.host_index_view.0 == list_id
+                && self.host_index_view.1 == Some(view);
+            if !same_host_index {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_index_view = (list_id, Some(view));
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }

@@ -743,6 +743,11 @@ impl Module {
                 self.fold_quad_derivatives();
             }
             self.simplify_nextgen_idioms();
+            for _ in 0..2 {
+                if !self.simplify_legacy_muls() {
+                    break;
+                }
+            }
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.fold_scaled_integer_guards();
@@ -5998,6 +6003,89 @@ impl Module {
     /// a finite constant) into `dx.op.tertiary.f32(FMad)` ONLY for instructions
     /// outside [`Module::strict_fp_insts`], preserving 100% bit-exact `SV_Position`
     /// and `SV_Depth` invariance.
+    /// Eliminates legacy zero guards (`(a == 0 || b == 0) ? 0 : a * b` and
+    /// `x == 0 ? 0 : x * y`) when the operands are provably finite, exposing
+    /// plain `fmul` / `FMad` instructions on RDNA 2.
+    fn simplify_legacy_muls(&mut self) -> bool {
+        let reached = self.reached();
+        let protected = self.strict_fp_insts();
+        let match_oeq_zero = |m: &Module, v: V| -> Option<V> {
+            let &Op::Cmp(pred::OEQ, x, y) = m.op_of(v)? else {
+                return None;
+            };
+            if m.f32_value(y).map(f32::to_bits) == Some(0) {
+                Some(x)
+            } else if m.f32_value(x).map(f32::to_bits) == Some(0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        let mut any_repl = false;
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
+                if protected[i as usize] {
+                    continue;
+                }
+                let Op::Select(cond, zero, prod) = self.insts[i as usize].op else {
+                    continue;
+                };
+                if self.f32_value(zero).map(f32::to_bits) != Some(0) {
+                    continue;
+                }
+                let Some(&Op::Bin(Bin::Mul, a, b_op)) = self.op_of(prod) else {
+                    continue;
+                };
+                let a_fin = self.bounded(a, 8).is_some() || !self.may_be_non_finite(a, 4);
+                let b_fin = self.bounded(b_op, 8).is_some() || !self.may_be_non_finite(b_op, 4);
+
+                if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
+                    && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
+                    && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                {
+                    let (c_a, c_b) = if x1 == a { (c1, c2) } else { (c2, c1) };
+                    if a == b_op || (a_fin && b_fin) {
+                        repl[i as usize] = Some(prod);
+                        any_repl = true;
+                        changed = true;
+                    } else if a_fin {
+                        self.insts[i as usize].op = Op::Select(c_a, zero, prod);
+                        changed = true;
+                    } else if b_fin {
+                        self.insts[i as usize].op = Op::Select(c_b, zero, prod);
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                if let Some(x) = match_oeq_zero(self, cond)
+                    && (x == a || x == b_op)
+                {
+                    let other_fin = if x == a { b_fin } else { a_fin };
+                    if a == b_op || other_fin {
+                        repl[i as usize] = Some(prod);
+                        any_repl = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if any_repl {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        changed
+    }
+
     fn simplify_nextgen_idioms(&mut self) -> bool {
         let reached = self.reached();
         let protected = if self.fast_fp {

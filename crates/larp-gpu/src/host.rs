@@ -7701,9 +7701,7 @@ impl Host {
                 PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
-                    for batch in batches {
-                        batch.record(list7);
-                    }
+                    crate::barriers::Batch::record_merged(batches, list7);
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order

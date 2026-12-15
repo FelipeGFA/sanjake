@@ -1691,6 +1691,44 @@ impl Batch {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.textures);
     }
+
+    /// Merges adjacent queued `TitleBarriers` batches (which have no draws or
+    /// copies between them) into fewer `ID3D12GraphicsCommandList7::Barrier`
+    /// calls, deduplicating global barriers across batches and splitting only
+    /// when the same texture resource appears in two consecutive batches.
+    pub(crate) fn record_merged(batches: Vec<Self>, list: &ID3D12GraphicsCommandList7) {
+        if batches.len() <= 1 {
+            if let Some(batch) = batches.first() {
+                batch.record(list);
+            }
+            return;
+        }
+        let mut globals: Vec<Global> = Vec::new();
+        let mut textures: Vec<Texture> = Vec::new();
+        let mut seen_tex: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        for batch in batches {
+            let conflict = batch
+                .textures
+                .iter()
+                .any(|t| seen_tex.contains(&(t.resource as usize)));
+            if conflict && (!globals.is_empty() || !textures.is_empty()) {
+                dedup_globals(&mut globals);
+                record(list, &globals, &textures);
+                globals.clear();
+                textures.clear();
+                seen_tex.clear();
+            }
+            globals.extend_from_slice(&batch.globals);
+            for t in batch.textures {
+                seen_tex.insert(t.resource as usize);
+                textures.push(t);
+            }
+        }
+        if !globals.is_empty() || !textures.is_empty() {
+            dedup_globals(&mut globals);
+            record(list, &globals, &textures);
+        }
+    }
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one

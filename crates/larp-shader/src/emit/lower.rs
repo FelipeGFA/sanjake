@@ -871,13 +871,6 @@ struct ViewShift {
     maximum: u32,
 }
 
-/// Split the reciprocal into an exact binary scale and its small remainder.
-pub(super) fn norm_scales(w: u32) -> (f32, f32) {
-    let n = 1u32 << w;
-    let high = 1.0 / f64::from(n);
-    (high as f32, (high / f64::from(n - 1)) as f32)
-}
-
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -1129,6 +1122,7 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    uav_fence_from: Option<Vec<usize>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3700,6 +3694,45 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+fn writes_uav(inst: &Inst) -> bool {
+    let name = inst.name();
+    (matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. })
+        || (matches!(inst.fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_")))
+        && (name.contains("store") || name.contains("atomic"))
+}
+
+// A write reaching a block over any edge (including a back edge) requires
+// fencing from its first instruction. Never assume distinct views cannot alias.
+fn uav_fence_starts<'a>(mut first: Vec<usize>, preds: impl Fn(usize) -> &'a [usize]) -> Vec<usize> {
+    let mut successors = vec![Vec::new(); first.len()];
+    let mut stack = Vec::new();
+    for (b, &start) in first.iter().enumerate() {
+        if start != usize::MAX {
+            stack.push(b);
+        }
+        for &from in preds(b) {
+            successors[from].push(b);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for &next in &successors[b] {
+            if first[next] == usize::MAX {
+                stack.push(next);
+            }
+            first[next] = 0;
+        }
+    }
+    first
+}
+
+#[test]
+fn uav_fences_follow_writes_across_joins_and_loops() {
+    let never = usize::MAX;
+    let preds = [vec![], vec![0], vec![0], vec![1, 2], vec![3, 4], vec![5]];
+    let first = vec![never, 3, never, never, never, 7];
+    assert_eq!(uav_fence_starts(first, |b| &preds[b]), [never, 3, never, 0, 0, 0]);
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3737,10 +3770,17 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(writes_uav);
+        let uav_fence_from = (writes_uavs
+            && matches!(x.native.stage, HwStage::Cs)
+            && insts().any(|i| i.name() == "s_barrier")
+            && std::env::var("LARP_BARRIER_FENCE").as_deref() == Ok("precise"))
+            .then(|| {
+                let first = p.blocks.iter().map(|block| {
+                    block.insts.iter().position(writes_uav).map_or(usize::MAX, |i| i + 1)
+                }).collect();
+                uav_fence_starts(first, |b| &p.blocks[b].preds)
+            });
         // A compute program whose threads hand each other data through memory across its group
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
@@ -4151,6 +4191,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_fence_from,
             src0: None,
             console_lanes,
             split_lds,
@@ -9032,7 +9073,8 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let fence = self.writes_uavs && self.uav_fence_from.as_ref().is_none_or(|first| i >= first[b]);
+                let mode = if fence { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10642,20 +10684,39 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// Convert a normalized code to the nearest float without a division.
-    /// Split 1/(2^w - 1) into 2^-w and a small remainder. The first
-    /// product is exact. Contracting either product into the final add
-    /// gives the same answer for all codes up to 16 bits (buffer_tests).
+    /// a/(2^w-1) repeats the w-bit code forever in binary. The exact f32
+    /// conversion of a gives the leading copy and exponent. Repeat its
+    /// significand through bit 25, then round up on a set guard bit (an odd
+    /// denominator cannot give a halfway case). Keep the arithmetic integer
+    /// so the driver cannot fold the split reciprocal into a single multiply.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        debug_assert!((1..=16).contains(&w));
         let c = self.cur;
-        let (high, low) = norm_scales(w);
         let x = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
-        let hi = self.s.m.f32(high.to_bits());
-        let lo = self.s.m.f32(low.to_bits());
-        let whole = self.s.m.bin(c, Bin::Mul, x, hi);
-        let tail = self.s.m.bin(c, Bin::Mul, x, lo);
-        let q = self.s.m.bin(c, Bin::Add, whole, tail);
-        self.as_int(q)
+        let bits = self.as_int(x);
+        let mask = self.s.m.i32(0x007f_ffff);
+        let hidden = self.s.m.i32(1 << 23);
+        let frac = self.s.m.bin(c, Bin::And, bits, mask);
+        let sig = self.s.m.bin(c, Bin::Or, frac, hidden);
+        let one = self.s.m.i32(1);
+        let mut repeated = self.s.m.bin(c, Bin::Shl, sig, one);
+        let mut shift = w;
+        while shift < 25 {
+            let k = self.s.m.i32(shift);
+            let next = self.s.m.bin(c, Bin::LShr, repeated, k);
+            repeated = self.s.m.bin(c, Bin::Or, repeated, next);
+            shift *= 2;
+        }
+        let rounded = self.s.m.bin(c, Bin::Add, repeated, one);
+        let rounded = self.s.m.bin(c, Bin::LShr, rounded, one);
+        let exponent_mask = self.s.m.i32(0x7f80_0000);
+        let exponent = self.s.m.bin(c, Bin::And, bits, exponent_mask);
+        let bias = self.s.m.i32((w + 1) << 23);
+        let base = self.s.m.bin(c, Bin::Sub, exponent, bias);
+        let result = self.s.m.bin(c, Bin::Add, base, rounded);
+        let zero = self.s.m.i32(0);
+        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
+        self.s.m.select(c, is_zero, zero, result)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -11962,6 +12023,55 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
+    /// The result of `v_dot4_i32_i8` or `v_dot4c_i32_i8` `inst`: the signed
+    /// byte products of src0 and src1 added to src2 (VOP3P) or to the
+    /// destination's old value (the VOP2 accumulating form).
+    fn dot4_i8(&mut self, inst: &Inst) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.clamp || v.neg != 0 || v.neg_hi != 0 {
+            return Err("modifiers on an integer dot product");
+        }
+        let c = self.cur;
+        let (a, b, mut acc) = if inst.name() == "v_dot4_i32_i8" {
+            // Each 16-bit half of src0 and src1 is the one op_sel (low) and
+            // op_sel_hi (high) pick, as for the other packed instructions.
+            let mut whole = [None; 2];
+            for (k, w) in whole.iter_mut().enumerate() {
+                let lo = self.packed_src(inst, k, false, false)?;
+                let hi = self.packed_src(inst, k, true, false)?;
+                let k16 = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                *w = Some(self.s.m.bin(c, Bin::Or, lo, hi));
+            }
+            let [Some(a), Some(b)] = whole else {
+                unreachable!()
+            };
+            (a, b, self.src(inst, 2)?)
+        } else {
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("an accumulator");
+            };
+            let old = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+            let acc = self.i32_of(old)?;
+            (self.src(inst, 0)?, self.src(inst, 1)?, acc)
+        };
+        // Signed products fit in i32. The accumulator wraps on overflow.
+        let down = self.s.m.i32(24);
+        for shift in [24, 16, 8, 0] {
+            let up = self.s.m.i32(shift);
+            let mut byte = |word| {
+                let high = self.s.m.bin(c, Bin::Shl, word, up);
+                self.s.m.bin(c, Bin::AShr, high, down)
+            };
+            let (x, y) = (byte(a), byte(b));
+            let product = self.s.m.bin(c, Bin::Mul, x, y);
+            acc = self.s.m.bin(c, Bin::Add, acc, product);
+        }
+        Ok(acc)
+    }
+
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -11979,6 +12089,10 @@ impl<'a> Lower<'a> {
             return self.packed16(inst, op, guard);
         }
         match name {
+            "v_dot4_i32_i8" | "v_dot4c_i32_i8" => {
+                let result = self.dot4_i8(inst)?;
+                int(self, result)
+            }
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.

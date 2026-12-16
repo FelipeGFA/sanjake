@@ -959,6 +959,8 @@ struct Structure {
     geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
+    // The building list owns this snapshot until reset. Readers may outlive it.
+    previous: std::sync::Weak<PreviousTop>,
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
@@ -1445,6 +1447,41 @@ unsafe impl Send for Holds {}
 // SAFETY: as above.
 unsafe impl Sync for Holds {}
 
+struct PreviousTop {
+    _holds: Option<Arc<Holds>>,
+    _span: Option<Arc<Span>>,
+    _range: Option<Arc<Range>>,
+    _ranges: Option<Arc<Vec<Arc<Range>>>>,
+}
+
+fn keep_top(list: &HostList, s: &Structure) {
+    keep_span(list, &s.span);
+    if let Some(holds) = &s.holds {
+        keep_holds(list, holds);
+    }
+    if let Some(old) = s.previous.upgrade()
+        && list.first(Arc::as_ptr(&old) as usize)
+    {
+        list.hold(Box::new(old));
+    }
+}
+
+#[test]
+fn previous_top_lives_through_the_last_reader() {
+    let holds = Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() });
+    let probe = Arc::downgrade(&holds);
+    let builder = Arc::new(PreviousTop {
+        _holds: Some(holds), _span: None, _range: None, _ranges: None,
+    });
+    let previous = Arc::downgrade(&builder);
+    let reader = previous.upgrade().unwrap();
+    drop(builder);
+    assert!(probe.upgrade().is_some());
+    drop(reader);
+    assert!(previous.upgrade().is_none());
+    assert!(probe.upgrade().is_none());
+}
+
 /// What a top level holds, held by a list as one thing.
 struct Held(#[allow(dead_code)] Arc<Holds>);
 // SAFETY: D3D12 objects are free-threaded.
@@ -1563,10 +1600,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
-        keep_span(list, &s.span);
-        if let Some(holds) = &s.holds {
-            keep_holds(list, holds);
-        }
+        keep_top(list, s);
         if let Some(r) = &s.ranges {
             list.hold(Box::new(r.clone()));
         }
@@ -2166,10 +2200,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// Publish new backing references only after this build has run, even in place.
 fn shown_built(
     l: &HostList,
     dest: u64,
@@ -2178,38 +2209,18 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
-        }
-    }
+    let in_place = heap_slots().as_ref().is_some_and(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu));
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
+        crate::host::retire(Remake { dest, shown: Some(shown.clone()), in_place });
     });
 }
 
 /// Dropped when the submission that builds a top level has finished: the slots of `dest` show it.
 struct Remake {
     dest: u64,
+    in_place: bool,
     shown: Option<Shown>,
 }
 
@@ -2218,9 +2229,25 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
-            let mut s = heap_slots();
-            let s = s.get_or_insert_with(Slots::default);
+            let mut guard = heap_slots();
+            let s = guard.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
+            if self.in_place {
+                // A released or relocated destination must not be resurrected.
+                if !s.built.get(&self.dest).is_some_and(|b| b.gpu == gpu) {
+                    return;
+                }
+                let mut retired = Vec::new();
+                for (title, slot) in s.by_handle.values_mut() {
+                    if *title == self.dest && let Some(now) = slot && now.gpu == gpu {
+                        retired.push(std::mem::replace(now, shown.clone()));
+                    }
+                }
+                retired.extend(s.built.insert(self.dest, shown));
+                drop(guard);
+                crate::host::retire(retired);
+                return;
+            }
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
@@ -2306,10 +2333,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
                 list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
-                }
+                keep_top(list, s);
             }
         }
     }
@@ -2804,6 +2828,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         }
+        if top {
+            keep_top(l, from);
+        }
         for held in from.lease.iter().chain(lease.iter()) {
             l.hold(Box::new(held.clone()));
         }
@@ -2871,7 +2898,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         l.keep(&from_resource);
         l.keep(&resource);
-        keep_span(l, &from_span);
+        if !top {
+            keep_span(l, &from_span);
+        }
         keep_span(l, &span);
         put(
             m,
@@ -2887,6 +2916,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 build_flags,
                 geom_sig,
                 holds,
+                previous: Default::default(),
                 range,
                 ranges,
                 compactable,
@@ -3691,6 +3721,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
+    // Raw GPU addresses can read earlier title UAV writes on resources not
+    // represented by the decoder outputs or the instance pool.
+    if decoded > 0 && (call.is_some() || own.is_some()) {
+        // SAFETY: an open command list, before any decoder dispatch.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
     if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
         ready.decode.bind(l);
         passes = true;
@@ -3801,11 +3837,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             match synchronize {
                 InstanceWait::None => {}
-                // Scoped to this dispatch's writes: the pool instance array, the
-                // instances buffer, and (bound on the first dispatch) the counts.
-                InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
-                }
+                // source is a title GPU address, not necessarily one of the bound outputs.
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
@@ -4041,6 +4074,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             } else {
                 (slot, None, false)
             };
+            // The old TLAS can still be read until the in-place build executes.
+            // Its own list, not a later generation at the same address, owns the snapshot.
+            let mut previous = std::sync::Weak::new();
+            if job.top && let Some(old) = m.get(&job.dest).filter(|s| s.top && s.gpu == gpu) {
+                let snapshot = Arc::new(PreviousTop {
+                    _holds: old.holds.clone(),
+                    _span: old.span.clone(),
+                    _range: old.range.clone(),
+                    _ranges: old.ranges.clone(),
+                });
+                previous = Arc::downgrade(&snapshot);
+                l.hold(Box::new(snapshot));
+            }
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
             put(
                 m,
@@ -4056,6 +4102,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
+                    previous,
                     range,
                     ranges,
                     compactable: stored_compactable,

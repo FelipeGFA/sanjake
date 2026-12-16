@@ -59,6 +59,7 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_BARRIER_FENCE",
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",

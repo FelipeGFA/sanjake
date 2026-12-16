@@ -727,11 +727,33 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+// Native table loads already use SLOT_TABLES here. Do not let a replacement
+// silently omit the table used by the depth pass or the tile classifier.
+fn sun_tile(stage: &str, hash: &str) -> bool {
+    stage == "compute" && matches!(hash, "2f03a2df10503cef" | "9991e29feaa26e3e")
+}
+
+fn binds_table(bindings: &[Binding]) -> bool {
+    let slot = u32::from(SLOT_TABLES);
+    bindings.iter().any(|b| {
+        b.kind == 4 && !b.structure && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&slot)
+    })
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let guarded = sun_tile(stage, hash) && host.root_srvs.contains(&SLOT_TABLES);
+    if guarded {
+        tracing::info!(hash, "sun tiles: retaining native descriptor table");
+    }
     let file = file(hash, stage)?;
+    if guarded && !binds_table(&file.bindings) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(hash, "sun tiles: replacement omits the descriptor table, using translation");
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -971,6 +993,23 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{ReplacementHash, key, retired};
+
+    #[test]
+    fn sun_tile_requires_the_native_raw_table() {
+        use super::{Binding, ROOT_CBV_SPACE, SLOT_TABLES, binds_table, sun_tile};
+        for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+            assert!(sun_tile("compute", hash));
+            assert!(!sun_tile("pixel", hash));
+        }
+        assert!(!sun_tile("compute", "9991e29feaa26e30"));
+        let slot = u32::from(SLOT_TABLES);
+        let table = Binding { kind: 4, lower: slot, upper: slot, space: ROOT_CBV_SPACE, structure: false };
+        assert!(binds_table(&[table]));
+        assert!(!binds_table(&[]));
+        assert!(!binds_table(&[Binding { structure: true, ..table }]));
+        assert!(!binds_table(&[Binding { space: ROOT_CBV_SPACE + 1, ..table }]));
+        assert!(!binds_table(&[Binding { kind: 7, ..table }]));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

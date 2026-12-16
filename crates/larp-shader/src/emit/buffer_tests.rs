@@ -4,8 +4,7 @@
 //! - Normalized buffer codes load as the float nearest their quotient
 //!   (`lower.rs` `norm_quotient`; VIctory da82e444). The
 //!   method itself is checked for every code of every width it takes, on
-//!   the CPU, against an independent integer division oracle (including
-//!   both orders of contraction).
+//!   the CPU, against an independent integer division oracle.
 //! - d16 data through a typed view of an integer format the program picks
 //!   from the view heap keeps its 16 bits (`lower.rs` `integer_view`,
 //!   `shader.rs` `VIEW_INTEGER`; VIctory 4243a96a).
@@ -26,20 +25,23 @@ fn nearest(a: u32, d: u32) -> u32 {
     ((127 - shift) << 23) + (significand as u32 + u32::from(up) - (1 << 23))
 }
 
-/// The high product is an exact binary scaling. Check every possible code,
-/// including both endpoints and widths 11 and 12, against an integer oracle.
+/// Model the emitted bit operations against an independent division oracle.
 #[test]
 fn normalized_quotients_are_nearest_for_every_code() {
     for w in 1..=16 {
         let n = 1u32 << w;
-        let (hi, lo) = super::lower::norm_scales(w);
         for a in 0..n {
-            let x = a as f32;
-            let want = nearest(a, n - 1);
-            let separated = x * hi + x * lo;
-            assert_eq!(separated.to_bits(), want, "{w}-bit code {a}");
-            assert_eq!(x.mul_add(lo, x * hi).to_bits(), want);
-            assert_eq!(x.mul_add(hi, x * lo).to_bits(), want);
+            let bits = (a as f32).to_bits();
+            let mut repeated = ((bits & 0x007f_ffff) | (1 << 23)) << 1;
+            let mut shift = w;
+            while shift < 25 {
+                repeated |= repeated >> shift;
+                shift *= 2;
+            }
+            let got = if a == 0 { 0 } else {
+                (bits & 0x7f80_0000) - ((w + 1) << 23) + ((repeated + 1) >> 1)
+            };
+            assert_eq!(got, nearest(a, n - 1), "{w}-bit code {a}");
         }
     }
 }
@@ -676,6 +678,66 @@ pub(super) mod gpu {
         }
         let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF];
         (0..=0xFFFF).step_by(257).chain(edges).collect()
+    }
+
+    #[test]
+    fn uav_barriers_before_and_after_a_store() {
+        let barrier = 0xbf8a_0000;
+        let [store, addr] = buffer_store_dword(0, 8, 0);
+        let body = [vop1(1, 0, vgpr(1)), barrier, store, addr, barrier];
+        run_cases(&build_valu_cs(&body), &[[0xbeef_cafe, 0, 0, 0]], |backend, input, got| {
+            assert_eq!(got, input[0], "{backend}");
+        });
+    }
+
+    /// The console's dot product of four signed bytes: `acc` plus the
+    /// products of the matching bytes of `a` and `b`, wrapping at 32 bits.
+    fn dot4_i8_model(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |sum, i| sum.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    /// `v_dot4c_i32_i8` (VOP2, accumulating into its destination) and
+    /// `v_dot4_i32_i8` (VOP3P, with the halves `op_sel`/`op_sel_hi` pick) on
+    /// the hardware adapter and WARP, against [`dot4_i8_model`]: signed bytes
+    /// at both ends, the largest sum (4 x 128 x 128 =
+    /// 2^16), and accumulators that wrap.
+    #[test]
+    fn signed_byte_dot4_matches_the_console() {
+        // v_mov_b32 v0, v3; v_dot4c_i32_i8 v0, v1, v2 (VOP2 opcode 0x0D)
+        let dot4c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), 0x0D << 25 | 2 << 9 | vgpr(1) as u32]);
+        // v_dot4_i32_i8 v0, v1, v2, v3 (VOP3P opcode 0x16), op_sel_hi:[1,1,1]
+        let dot4 = build_valu_cs(&[0xCC16_4000, 0x1C0E_0501]);
+        // op_sel:[0,1,0] op_sel_hi:[1,0,1]: src1's halves swapped
+        let swapped = build_valu_cs(&[0xCC16_5000, 0x0C0E_0501]);
+        // op_sel_hi:[1,0,1]: src1's low half in both
+        let low_twice = build_valu_cs(&[0xCC16_4000, 0x0C0E_0501]);
+        // (v1, v2, v3 = accumulator, unused)
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
+            ("v_dot4c_i32_i8", &dot4c, |b| b),
+            ("v_dot4_i32_i8", &dot4, |b| b),
+            ("v_dot4_i32_i8 src1 halves swapped", &swapped, |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 src1 low half twice", &low_twice, |b| b & 0xFFFF | b << 16),
+        ];
+        for (what, shader, src1) in shaders {
+            run_cases(shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_model(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {what}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
     }
 
     /// A normalized format's ends load as exactly 1.0 and -1.0, the signed

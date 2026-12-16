@@ -293,6 +293,7 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let refs = std::mem::take(&mut self.refs);
+        recording.remaining_words.fetch_add(words.len() as u64, Relaxed);
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -495,6 +496,8 @@ pub(crate) struct Recording {
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
     abandoned: AtomicBool,
+    // Scheduling hint only. Completion still uses chunk counts and done.
+    remaining_words: AtomicU64,
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
@@ -527,6 +530,7 @@ impl Recording {
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            remaining_words: AtomicU64::new(0),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
         }
@@ -601,6 +605,7 @@ impl Recording {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
+                    self.remaining_words.fetch_sub(done_chunk.len() as u64, Relaxed);
                     inner.kept.push(done_chunk);
                     self.translated.fetch_add(1, Release);
                     let wake = self.waiters.load(Acquire) != 0;
@@ -921,6 +926,65 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+// Snapshot each moving key once, outside READY. Only the work queue is reordered.
+fn promote_pending(
+    pending: &mut [Arc<Recording>],
+    queue: &Mutex<ReadyQueue>,
+    largest: bool,
+) -> (Option<Arc<Recording>>, usize, usize) {
+    if largest && pending.len() > 1 {
+        pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_words.load(Relaxed)));
+    }
+    let mut ready = held(queue);
+    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    for rec in pending {
+        if ready.queue.is_empty() {
+            break;
+        }
+        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+            && let Some(rec) = ready.queue.remove(pos)
+        {
+            promoted.push(rec);
+        }
+    }
+    let count = promoted.len();
+    let mut ordered = promoted.into_iter();
+    let first = ordered.next();
+    let wake = ordered.len().min(ready.idle);
+    for rec in ordered.rev() {
+        ready.queue.push_front(rec);
+    }
+    (first, wake, count)
+}
+
+#[test]
+fn promotion_preserves_duplicates_in_submission_only() {
+    let make = |words| {
+        let rec = Arc::new(Recording::new(0));
+        rec.remaining_words.store(words, Relaxed);
+        rec
+    };
+    let (a, b, c, other) = (make(1), make(9), make(9), make(20));
+    let slots = [a.clone(), b.clone(), a.clone(), c.clone()];
+    for largest in [false, true] {
+        let mut pending = slots.clone();
+        let queue = Mutex::new(ReadyQueue {
+            queue: [other.clone(), c.clone(), a.clone(), b.clone()].into(),
+            idle: 1,
+        });
+        let (first, wake, count) = promote_pending(&mut pending, &queue, largest);
+        assert_eq!((wake, count), (1, 3));
+        let expected = if largest { [&b, &c, &a] } else { [&a, &b, &c] };
+        assert!(Arc::ptr_eq(&first.unwrap(), expected[0]));
+        let ready = held(&queue);
+        assert_eq!(ready.queue.len(), 3);
+        assert!(Arc::ptr_eq(&ready.queue[0], expected[1]));
+        assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
+        assert!(Arc::ptr_eq(&ready.queue[2], &other));
+        assert!(Arc::ptr_eq(&slots[0], &slots[2]));
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -930,10 +994,29 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    let early = *EARLY.get_or_init(|| std::env::var("LARP_THIN_EARLY").as_deref() == Ok("1"));
+    let trace = *TRACE.get_or_init(|| std::env::var("LARP_THIN_LOG").as_deref() == Ok("1"));
     let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut submitting = None;
+    let mut marked = 0;
+    if early {
+        // close() can wake a worker before the rest of the batch is closed.
+        for &l in lists {
+            if is_front(l)
+                && let Some(rec) = &front(l).recording
+                && !rec.done()
+            {
+                submitting.get_or_insert_with(SubmissionGuard::enter);
+                rec.required.store(true, Release);
+                marked += 1;
+            }
+        }
+    }
     for &l in lists {
         if !is_front(l) {
             out.push(l);
@@ -951,33 +1034,24 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             slots.push(Some(recording));
         }
     }
+    let incomplete = pending.len();
+    let mut queued = 0;
+    let mut reordered = false;
+    let mut sleep_us = 0;
     if !pending.is_empty() {
-        let _submitting = SubmissionGuard::enter();
-        for rec in &pending {
-            rec.required.store(true, Release);
+        submitting.get_or_insert_with(SubmissionGuard::enter);
+        if !early {
+            for rec in &pending {
+                rec.required.store(true, Release);
+            }
         }
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
-        {
-            let mut ready = held(&READY);
-            if !ready.queue.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.queue.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.queue.push_front(r.clone());
-                    }
-                }
+        let before = trace.then(|| Arc::as_ptr(&pending[0]));
+        let (first_claimed, wake, count) = promote_pending(&mut pending, &READY, early);
+        queued = count;
+        reordered = before.is_some_and(|p| p != Arc::as_ptr(&pending[0]));
+        if early {
+            for _ in 0..wake {
+                WORK.notify_one();
             }
         }
         if let Some(rec) = first_claimed {
@@ -1011,11 +1085,22 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 target.waiters.fetch_add(1, AcqRel);
+                let start = trace.then(std::time::Instant::now);
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
                 target.waiters.fetch_sub(1, Release);
                 drop(res);
+                if let Some(start) = start {
+                    sleep_us += start.elapsed().as_micros() as u64;
+                }
             }
         }
+    }
+    drop(submitting);
+    if trace && (marked != 0 || incomplete != 0 || lists.len() > 1) {
+        tracing::info!(
+            "thin-batch early={} lists={} marked={marked} pending={incomplete} queued={queued} changed={} sleep_us={sleep_us} drain_us={}",
+            u8::from(early), lists.len(), u8::from(reordered), thin_t0.elapsed().as_micros()
+        );
     }
     let mut final_out = Vec::with_capacity(out.len());
     for (i, slot) in slots.into_iter().enumerate() {

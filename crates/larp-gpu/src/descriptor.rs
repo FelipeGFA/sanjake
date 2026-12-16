@@ -88,8 +88,12 @@ impl Heap {
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_arc().map(Arc::as_ref)
+    }
+
+    pub(crate) fn host_arc(&self) -> Option<&Arc<host::HostHeap>> {
         if let Some(h) = self.host.get() {
-            return h.as_deref();
+            return h.as_ref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -113,13 +117,21 @@ impl Heap {
                 }
                 Some(h)
             })
-            .as_deref()
+            .as_ref()
     }
 
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        self.handles()(index)
+    }
+
+    /// Copy only the addressing metadata for the heap-pass worker.
+    pub(crate) fn handles(&self) -> impl Fn(u32) -> Option<u64> + Copy + use<> {
+        let (start, count, step) = (self.start, self.desc.count, increment(self.desc.kind));
+        move |index| {
+            let step = u64::from(step?);
+            (index < count).then(|| start + u64::from(index) * step)
+        }
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.

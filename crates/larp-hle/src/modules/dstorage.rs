@@ -680,6 +680,41 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// `LARP_DSTORAGE_YIELD_MS=N` (default 4 on AMD, 0 elsewhere): after each read,
+/// a decompression worker waits in 0.25 ms steps, at most N ms (20 at most),
+/// while a submission waits for its list translators, so workers do not share
+/// processors with the threads the frame is waiting for. Reads are only
+/// delayed, never dropped or reordered.
+fn yield_ms_for(asked: Option<&str>, amd: bool) -> u64 {
+    match asked {
+        Some(v) => v.trim().parse::<u64>().ok().unwrap_or(0),
+        None if amd => 4,
+        None => 0,
+    }
+    .min(20)
+}
+
+fn yield_cap_ms() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = yield_ms_for(
+            std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref(),
+            larp_gpu::host_is_amd(),
+        );
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: workers yield to the list translators while a submission waits");
+        }
+        ms
+    })
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
+    while larp_gpu::list::thin_submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
@@ -730,6 +765,11 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        if yield_cap_ms() != 0 && larp_gpu::list::thin_submitting() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
     }
 }
 
@@ -2102,6 +2142,16 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn worker_yield_defaults_to_4ms_on_amd_and_honors_override() {
+        assert_eq!(yield_ms_for(None, true), 4);
+        assert_eq!(yield_ms_for(None, false), 0);
+        assert_eq!(yield_ms_for(Some("0"), true), 0);
+        assert_eq!(yield_ms_for(Some("12"), true), 12);
+        assert_eq!(yield_ms_for(Some("99"), true), 20);
+        assert_eq!(yield_ms_for(Some("bad"), true), 0);
     }
 
     #[test]

@@ -160,6 +160,10 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_report, on_window_input, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
+/// Whether the selected host adapter is AMD.
+pub fn host_is_amd() -> bool {
+    host::host().is_some_and(|h| h.is_amd())
+}
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

@@ -476,6 +476,11 @@ impl Drop for SubmissionGuard {
     }
 }
 
+/// Whether an active blocking submission is waiting on thin-list translation.
+pub(crate) fn submitting() -> bool {
+    SUBMITTING.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 

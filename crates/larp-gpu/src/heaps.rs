@@ -422,12 +422,48 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 /// thread gave the last piece back — in `second`, the thread that presents —
 /// and dropping a 64 MiB `ID3D12Heap` there is a `D3DKMTDestroyAllocation`
 /// that stalls the frame it lands in.
+/// The most card-heap bytes that may wait for the release thread.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+/// Card-heap bytes waiting for the release thread or inside its driver call.
+static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Charges `bytes` to `pending` if a release may wait: not at or past the
+/// card's target, and not beyond [`MAX_DEFERRED_BYTES`] in all.
+fn defer_card(bytes: u64, pending: &std::sync::atomic::AtomicU64, card: Option<crate::cardmem::Figures>) -> bool {
+    if card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return false;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .is_ok()
+}
+
+/// A card heap waiting for the release thread, charging its bytes until gone.
+struct DeferredHeap {
+    heap: Option<Heap>,
+    bytes: u64,
+}
+
+impl Drop for DeferredHeap {
+    fn drop(&mut self) {
+        drop(self.heap.take());
+        DEFERRED.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 fn release(kind: usize, h: Heap) {
     crate::hostmem::heap_of_pieces_gone(KIND_OF[kind].place(), h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
-    // No byte weight: the reaper's budget is the PC's memory of the buffers it
-    // holds, and a heap is a driver object, not RAM.
-    crate::host::reap_now(0, h);
+    let size = h.size;
+    if KIND_OF[kind].place() == crate::hostmem::Place::Card
+        && defer_card(size, &DEFERRED, crate::cardmem::figures())
+    {
+        crate::host::reap_now(0, DeferredHeap { heap: Some(h), bytes: size });
+        return;
+    }
+    drop(h);
 }
 
 /// Once a second: releases each kind's spare heap that has stayed empty for
@@ -750,6 +786,25 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn deferred_card_releases_stop_at_256_mib_and_under_pressure() {
+        let pending = AtomicU64::new(0);
+        let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
+        assert!(defer_card(128 << 20, &pending, Some(f)));
+        assert!(defer_card(128 << 20, &pending, None));
+        assert!(!defer_card(1, &pending, Some(f)));
+        assert!(!defer_card(u64::MAX, &pending, None));
+        pending.store(0, Ordering::Relaxed);
+        assert!(!defer_card(1, &pending, Some(Figures { used: f.target(), ..f })));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

@@ -5028,6 +5028,7 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        super::mesh_prune::leave_out(&mut self.s).map_err(|why| unsupported(0, why))?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -7824,9 +7825,16 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let prune = super::mesh_prune::pruned_outputs();
+        let kept = |list: &[SigElement]| -> Vec<SigElement> {
+            list.iter()
+                .filter(|e| prune.as_ref().is_none_or(|p| !p.drops(e)))
+                .cloned()
+                .collect()
+        };
+        let (outputs, prims) = (kept(&self.s.outputs), kept(&self.s.prims));
         let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
+            mesh_output_bytes(&outputs, &prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);

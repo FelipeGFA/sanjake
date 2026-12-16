@@ -23,7 +23,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::key::Manifest;
@@ -414,9 +414,38 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// A translation with mesh outputs left out (`larp_shader::emit::OutputPrune`),
+/// from the cache when there is one: an entry of its own, keyed by the set of
+/// outputs, beside the program's translation.
+pub(crate) fn host_shader_pruned(
+    container: &[u8],
+    quad_masked: bool,
+    prune: &Arc<larp_shader::emit::OutputPrune>,
+) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| {
+        if quad_masked {
+            larp_shader::emit::translate_quad_masked(c)
+        } else {
+            larp_shader::emit::translate(c)
+        }
+        .map_err(|e| e.to_string())
+    };
+    let id = if quad_masked { "shader-quad-mask-pruned.dxil" } else { "shader-pruned.dxil" };
+    translation_keyed(container, id, Some(prune), translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    translation_keyed(container, id, None, translate)
+}
+
+fn translation_keyed(
+    container: &[u8],
+    id: &'static str,
+    prune: Option<&Arc<larp_shader::emit::OutputPrune>>,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
@@ -425,7 +454,24 @@ fn translation(
     // of earlier runs' pipelines, a title thread) translates with them; and part of the key
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let prune = prune.cloned();
+    let p = prune.clone();
+    let translate = move |c: &[u8]| {
+        larp_shader::emit::with_postfx_strips(strips, || match &p {
+            Some(p) => larp_shader::emit::with_pruned_outputs(p.clone(), || translate(c)),
+            None => translate(c),
+        })
+    };
+    let rules = postfx_key(larp_shader::emit::rules_for(container), strips);
+    let rules = match &prune {
+        Some(p) => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&rules);
+            hash.update(&p.key());
+            *hash.finalize().as_bytes()
+        }
+        None => rules,
+    };
     let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -433,7 +479,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
+            &rules,
             container,
             translate,
         ),

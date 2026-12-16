@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
+    /// Mesh outputs left out of this derived translation (`mesh_prune`).
+    pub(crate) prune: Option<Arc<larp_shader::emit::OutputPrune>>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
@@ -174,6 +176,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
+                prune: None,
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -298,7 +301,7 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done = translate(&self.container, false, spill_cell, self.prune.as_ref());
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -447,7 +450,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, spill_cell, self.prune.as_ref());
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -496,7 +499,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, None, self.prune.as_ref());
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -618,6 +621,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
+        prune: None,
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),
@@ -652,6 +656,7 @@ fn translate(
     container: &[u8],
     quad_masked: bool,
     builder_spilled: Option<&OnceLock<bool>>,
+    prune: Option<&Arc<larp_shader::emit::OutputPrune>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -664,10 +669,10 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match prune {
+        Some(prune) => crate::shader_cache::host_shader_pruned(container, quad_masked, prune)?,
+        None if quad_masked => crate::shader_cache::host_shader_quad_masked(container)?,
+        None => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }
@@ -1449,7 +1454,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), prune: None, builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

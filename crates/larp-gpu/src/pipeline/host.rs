@@ -19,6 +19,8 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use crate::host::host;
 
+mod mesh_prune;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -831,6 +833,21 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        if let (Some(ms), Some(ps)) = (
+            shaders.iter().find(|s| s.stage == "mesh"),
+            shaders.iter().find(|s| s.stage == "pixel"),
+        ) && let Some(pair) = mesh_prune::pair(ms, ps)
+        {
+            let pruned: Vec<Arc<Shader>> = shaders
+                .iter()
+                .map(|s| match s {
+                    s if Arc::ptr_eq(s, ms) => pair[0].clone(),
+                    s if Arc::ptr_eq(s, ps) => pair[1].clone(),
+                    s => s.clone(),
+                })
+                .collect();
+            return Self::new(&pruned, g, quad);
+        }
         Self::build(shaders, g, quad, false)
     }
 

@@ -120,6 +120,11 @@ mod lower;
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
 mod made;
+mod mesh_prune;
+pub use mesh_prune::{
+    MESH_OUTPUT_PRUNE, OutputPrune, inputs_unlinked, mesh_output_limit, mesh_output_prune, mesh_output_size, rows_differ,
+    unread_outputs, with_pruned_outputs,
+};
 mod meshexact;
 mod own_bits;
 mod postfx;

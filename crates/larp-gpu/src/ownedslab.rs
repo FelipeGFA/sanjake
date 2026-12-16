@@ -206,7 +206,11 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         drop(p.gone);
         p.placed?
     } else {
-        place(size)?
+        // Only a new heap consumes additional VRAM. GPU-owned copies still use place().
+        let p = SLABS.lock().unwrap_or_else(|e| e.into_inner())
+            .place_with_gone(size, || crate::cardmem::try_upload(HEAP, || make(false)));
+        drop(p.gone);
+        p.placed?
     };
     let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold_plain(&buffer, &heap) {

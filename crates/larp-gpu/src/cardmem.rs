@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`try_place`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+mod placement;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -155,10 +156,12 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
-    placed: u64,
+    placed: placement::Placement,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0, at: None, figures: None, heaps: 0, placed: placement::Placement::new(),
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -181,7 +184,7 @@ fn refresh_look(l: &mut Look) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.placed = 0;
+    l.placed.refresh();
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -431,7 +434,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        let room = if f.used >= f.budget { 0 } else { texture_heap_room() };
+        crate::pager::elastic_tick(frame, f.used, room, f.target());
     }
 }
 
@@ -483,6 +487,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         no_room,
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
+        budget_refusals_total = crate::pager::budget_refusals(),
+        demand_steps = crate::pager::demand_steps(),
         refused,
         level,
         // (Each host pipeline's code lies in the card's memory in no pool:
@@ -516,9 +522,14 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (f, at_look, copies) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        refresh_look(&mut l);
+        let Some(f) = l.figures else { return true };
+        (f, l.heaps, l.placed.bytes)
+    };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    bytes <= f.target().saturating_sub(f.used).saturating_sub(grown).saturating_sub(copies)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -528,15 +539,26 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
+pub(crate) fn try_place<T>(bytes: u64, create: impl FnOnce() -> Option<T>) -> Option<T> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
-        return false;
+    let Some(f) = look.figures else {
+        drop(look);
+        return create();
+    };
+    let room = placement_room_since(f, look.placed.bytes, upscaler_on());
+    if !look.placed.reserve(bytes, room) {
+        return None;
     }
-    look.placed += bytes;
-    true
+    drop(look);
+    let result = create();
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).placed.finish(bytes, result.is_some());
+    result
+}
+
+/// Uploaded objects may spill only on constrained cards.
+pub(crate) fn try_upload<T>(bytes: u64, create: impl FnOnce() -> Option<T>) -> Option<T> {
+    if tight_budget() { try_place(bytes, create) } else { create() }
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
@@ -564,13 +586,13 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 /// Whether Ray Reconstruction or frame generation is on, so takes card
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::rr::ready() || crate::dlssfg::generated_each() > 0 || crate::xefg::presents()
 }
 
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed.bytes, upscaler_on()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -692,28 +714,6 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
-#[cfg(test)]
-mod placement_budget_tests {
-    use super::*;
-
-    #[test]
-    fn only_one_racing_request_can_take_the_last_bytes() {
-        let placed = AtomicU64::new(0);
-        let barrier = std::sync::Barrier::new(8);
-        let winners = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
-                barrier.wait();
-                reserve_placement(&placed, 16, 24, 8)
-            })).collect();
-            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
-        });
-        assert_eq!(winners, 1);
-        assert_eq!(placed.load(Relaxed), 8);
-        assert!(!reserve_placement(&placed, 25, 24, 0));
-        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
-        assert_eq!(placed.load(Relaxed), 8);
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -754,8 +754,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false, card_over_budget: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false, card_over_budget: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -782,7 +782,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false, card_over_budget: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -793,12 +793,12 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false, card_over_budget: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false }, RAISE_FRAMES), [1]);
     }
 
     #[test]
@@ -814,13 +814,13 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true, card_over_budget: false };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));

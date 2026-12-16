@@ -523,6 +523,10 @@ impl Locked<'_> {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
+    fn set_budget(&self, bytes: u64) {
+        // SAFETY: the title's pool budget, written under its pager lock.
+        unsafe { (self.0.budget as *mut u64).write_volatile(bytes) };
+    }
     /// Whether `extra` more bytes pass the pool's budget. While the title is on a pause menu, the map or a
     /// front-end screen (a load that pauses it too: the two set the same flags) and the budget is one
     /// [`lower_budget`] lowered, up to [`PAUSE_LOAN`] past it (and never
@@ -558,8 +562,20 @@ impl Locked<'_> {
     /// Checks additional committed bytes, not space reused in a small page.
     fn allows(&self, bytes: u64) -> bool {
         // The budget's check with the pause's loan ([`Self::refuses`]).
-        if self.used().checked_add(bytes).is_some() && !self.refuses(bytes) {
-            return true;
+        if let Some(needed) = self.used().checked_add(bytes) {
+            if !self.refuses(bytes) {
+                return true;
+            }
+            // Spend the frame's unused step before making the title retry.
+            let frame = crate::frame::current();
+            if READY_FRAME.load(Relaxed) == frame && !paused_now()
+                && let Some(next) = take_step(&READY_FRAME, frame, self.budget(), needed, ELASTIC_MOST.load(Relaxed))
+            {
+                self.set_budget(next);
+                ELASTIC_CALM_FRAMES.store(0, Relaxed);
+                DEMAND_STEPS.fetch_add(1, Relaxed);
+                return true;
+            }
         }
         self.starve();
         add(REFUSED_BUDGET, 1);
@@ -1689,6 +1705,10 @@ static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// [`REFUSED_TOTAL`]).
 static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn budget_refusals() -> u64 {
+    REFUSED_FOR_BUDGET.load(Relaxed)
+}
+
 /// A hand-out refused: counted in the total.
 fn refused_any() {
     REFUSED_TOTAL.fetch_add(1, Relaxed);
@@ -1738,7 +1758,8 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
 // The card's use counts the free space in the texture heaps
 // (`crate::texheap`), which the pool's next textures are placed in before
 // any heap is made. That room, less the allocator's one spare heap, counts
-// as room under the target.
+// as room under the target. During a burst keep one step available if
+// it fits, so draining a few pages doesn't immediately force retries.
 
 /// The title's own pool budget, and the most the elastic one rises to (the
 /// arena's size where it is larger); 0: the arena is not open, nothing moves.
@@ -1747,6 +1768,21 @@ static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
 /// Refusals for the budget at the last step, and frames since one.
 static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
+static READY_FRAME: AtomicU64 = AtomicU64::new(0);
+static DEMAND_STEPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn demand_steps() -> u64 {
+    DEMAND_STEPS.load(Relaxed)
+}
+
+fn take_step(ready: &AtomicU64, frame: u64, budget: u64, needed: u64, most: u64) -> Option<u64> {
+    let next = budget.saturating_add(ELASTIC_STEP).min(most);
+    if frame == 0 || needed <= budget || needed > next {
+        return None;
+    }
+    ready.compare_exchange(frame, 0, Relaxed, Relaxed).ok().map(|_| next)
+}
+
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
 
@@ -1777,12 +1813,17 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
-        return (budget + ELASTIC_STEP).min(most);
+    let fits = card.saturating_sub(room).checked_add(ELASTIC_STEP).is_some_and(|v| v <= target);
+    let active = budget > base && calm < ELASTIC_CALM;
+    let spare = budget.saturating_sub(used);
+    // Only pre-grow an already active loan, with real headroom even without heap reuse.
+    let refill = active && spare < ELASTIC_STEP / 2 && target.saturating_sub(card) >= ELASTIC_STEP;
+    if (refused > 0 || refill) && fits && budget < most {
+        return budget.saturating_add(ELASTIC_STEP).min(most);
     }
     if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
-        // Never under the pool's use, rounded up to a step.
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        let reserve = if active && fits { ELASTIC_STEP } else { 0 };
+        let floor = used.saturating_add(reserve).checked_next_multiple_of(ELASTIC_STEP).unwrap_or(u64::MAX).max(base);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
@@ -1791,12 +1832,12 @@ fn elastic_next(
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
+pub(crate) fn elastic_tick(frame: u64, card: u64, room: u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
     }
-    let total = REFUSED_FOR_BUDGET.load(Relaxed);
+    let total = budget_refusals();
     let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
@@ -1805,15 +1846,26 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
+    let most = ELASTIC_MOST.load(Relaxed);
+    let decide = |used| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let next = decide(used);
     if next == budget {
+        // No heap-free estimate here. Only grant a step backed by actual headroom.
+        if budget < most && target.saturating_sub(card) >= ELASTIC_STEP {
+            READY_FRAME.store(frame, Relaxed);
+        }
         return None;
     }
     let l = Locked::take();
-    // SAFETY: the title's pool budget, eight bytes in its image, written
-    // under its lock as its pager reads it.
-    unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    // A hand-out or a different budget writer may have won the lock first.
+    if l.budget() != budget || decide(l.used()) != next {
+        return None;
+    }
+    l.set_budget(next);
     drop(l);
+    if next > budget {
+        notify_freed(true, FreedSlots::default());
+    }
     Some(next)
 }
 
@@ -2027,6 +2079,36 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    #[test]
+    fn demand_step_is_bounded_and_expires_with_the_frame() {
+        let ready = AtomicU64::new(7);
+        let base = 2000 << 20;
+        let most = base + ELASTIC_STEP * 2;
+        assert_eq!(take_step(&ready, 8, base, base + 1, most), None);
+        assert_eq!(take_step(&ready, 7, base, base + ELASTIC_STEP + 1, most), None);
+        assert_eq!(take_step(&ready, 7, base, base, most), None);
+        assert_eq!(take_step(&ready, 7, base, base + 1, most), Some(base + ELASTIC_STEP));
+        assert_eq!(take_step(&ready, 7, base, base + 1, most), None);
+        assert_eq!(take_step(&ready, 0, base, base + 1, most), None);
+        ready.store(9, Relaxed);
+        assert_eq!(take_step(&ready, 9, most - 1, most + 1, most), None);
+        assert_eq!(take_step(&ready, 9, most - 1, most, most), Some(most));
+    }
+
+    #[test]
+    fn elastic_loan_keeps_a_step_during_a_burst_but_yields_to_pressure() {
+        let step = ELASTIC_STEP;
+        let (base, raised, most, target) = (60 * step, 70 * step, 80 * step, 200 * step);
+        let next = |used, calm, card, room| elastic_next(raised, base, most, used, 0, calm, card, room, target);
+        assert_eq!(next(raised - 1, 1, target - step, 0), raised + step);
+        assert_eq!(next(raised - step, 1, target - step, 0), raised);
+        assert_eq!(next(raised - step, 1, target + step, 2 * step), raised);
+        assert_eq!(next(raised - step, 1, target + step, 0), raised - step);
+        assert_eq!(next(raised - step, ELASTIC_CALM, target, 0), raised - step);
+        assert_eq!(next(raised + 1, 1, target + step, 0), raised);
+        assert_eq!(elastic_next(base, base, most, base, 0, 1, 0, 0, target), base);
     }
 
     #[test]

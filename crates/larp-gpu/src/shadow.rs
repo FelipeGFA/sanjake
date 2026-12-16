@@ -300,7 +300,7 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
-const CARD_MOST_TIGHT: u64 = 512 << 20;
+const CARD_MOST_TIGHT: u64 = 256 << 20;
 
 fn card_most() -> u64 {
     if crate::cardmem::tight_budget() { CARD_MOST_TIGHT } else { CARD_MOST }
@@ -367,19 +367,14 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !crate::host::host_ram_ok() {
         return None;
     }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        *spilled = true;
-        return None;
-    }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         *spilled = true;
         return None;
     }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    let buffer = crate::cardmem::try_place(size, || host.uav_buffer(crate::hostmem::Pool::Copies, size));
     if buffer.is_none() {
+        *spilled = true;
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
@@ -470,18 +465,15 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
-        return None;
-    }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    let made = if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size <= WINDOW_MAPPED_MOST {
+        crate::cardmem::try_place(size, || host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))
+    } else {
+        None
+    };
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
@@ -2803,27 +2795,30 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// A zeroed buffer object copy, backed by system memory under pressure.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
+        let host = host()?;
+        let pool = crate::hostmem::Pool::Copies;
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+            crate::cardmem::try_upload(size, || host.card_mapped_buffer_as(pool, size, true))
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+        let (buffer, object_direct, slab) = if let Some((buffer, map)) = direct {
+            (buffer, Some(Box::new(objdirect::Direct::new(map))), None)
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            (buffer, None, Some(placed))
+        } else if let Some(buffer) = crate::cardmem::try_upload(size, || host.uav_buffer(pool, size)) {
+            (buffer, None, None)
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, true) {
+            (buffer, None, Some(placed))
+        } else {
+            (host.shared_buffer(pool, size)?.0, None, None)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.

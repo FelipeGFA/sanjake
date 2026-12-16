@@ -137,6 +137,32 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.guarded(|| self.make_unguarded());
+    }
+
+    /// Runs the making of this pipeline, catching a panic so the worker thread
+    /// and every thread waiting on it continue.
+    fn guarded(&self, make: impl FnOnce()) {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+            self.panicked(panic.as_ref());
+        }
+    }
+
+    fn panicked(&self, panic: &(dyn std::any::Any + Send)) {
+        let why = match panic.downcast_ref::<&str>() {
+            Some(s) => (*s).to_owned(),
+            None => panic.downcast_ref::<String>().cloned().unwrap_or_else(|| "unknown panic".to_owned()),
+        };
+        let _ = super::blobs::take_last_name();
+        let _ = super::samplers::take_run_own();
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let answered_now = self.made.set(None).is_ok();
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, shaders = ?self.shaders, answered_now, why, "pipeline: making it panicked; it stands as not made");
+    }
+
+    fn make_unguarded(&self) {
         if self.made.get().is_some() {
             return;
         }

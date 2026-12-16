@@ -846,6 +846,31 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+pub(crate) fn device_lost(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// A creation's error as the caller sees it: a lost device can fail with a
+/// plain code, so its removal reason replaces the error when it names a loss.
+pub(crate) fn creation_error(
+    error: windows::core::Error,
+    removed: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed() {
+        Err(reason) if device_lost(reason.code()) => reason,
+        _ => error,
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned once made; queuing waits
@@ -886,6 +911,7 @@ pub(crate) fn pipeline(
                     });
                     return Ok(pso);
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     invalidate_indexed(name);
                     let first = {

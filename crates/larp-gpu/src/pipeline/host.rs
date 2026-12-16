@@ -818,6 +818,14 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Whether a pipeline the host refused is made again with its programs' own
+/// translations in place of their replacements: only on a refusal, with a
+/// replaced program, and while the device is still present (a lost device
+/// refuses every pipeline).
+fn retry_unreplaced(refused: bool, replaced: bool, device_healthy: bool) -> bool {
+    refused && replaced && device_healthy
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -886,8 +894,10 @@ impl HostPipeline {
                 s.translated()
             }
         }
-        let can_fallback =
-            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
+        let can_fallback = !fallback
+            && stages.iter().any(|&(s, _, q)| {
+                !q && s.translated().is_some_and(|t| t.replaced) && s.unreplaced_translated().is_some()
+            });
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
@@ -900,6 +910,7 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        let device_healthy = || unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
         static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
@@ -1132,7 +1143,7 @@ impl HostPipeline {
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
-            Err(e) if can_fallback => {
+            Err(e) if retry_unreplaced(true, can_fallback, device_healthy() && !super::blobs::device_lost(e.code())) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -1182,13 +1193,13 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::ComputePipeline); unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                } },
+                }.map_err(|e| super::blobs::creation_error(e, || unsafe { host.device.GetDeviceRemovedReason() })) },
             );
             let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if can_fallback => {
+                Err(e) if retry_unreplaced(true, can_fallback, device_healthy() && !super::blobs::device_lost(e.code())) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1416,7 +1427,7 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::GraphicsPipeline); unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                } },
+                }.map_err(|e| super::blobs::creation_error(e, || unsafe { host.device.GetDeviceRemovedReason() })) },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1427,7 +1438,10 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
+        if let Err(e) = &made
+            && rect_gs.is_some()
+            && !super::blobs::device_lost(e.code())
+        {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
@@ -1435,9 +1449,12 @@ impl HostPipeline {
             rect_gs = None;
             made = make(&desc, &name(None));
         }
+        if made.is_err() && super::blobs::passed_over() {
+            return None;
+        }
         let pso = match made {
             Ok(pso) => pso,
-            Err(e) if can_fallback => {
+            Err(e) if retry_unreplaced(true, can_fallback, device_healthy() && !super::blobs::device_lost(e.code())) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -2076,6 +2093,14 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_unreplaced_requires_refusal_replacement_and_healthy_device() {
+        assert!(retry_unreplaced(true, true, true));
+        assert!(!retry_unreplaced(false, true, true));
+        assert!(!retry_unreplaced(true, false, true));
+        assert!(!retry_unreplaced(true, true, false));
+    }
 
     #[test]
     fn root_flags_deny_unused_stages() {

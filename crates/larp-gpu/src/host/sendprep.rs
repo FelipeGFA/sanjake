@@ -299,6 +299,22 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
+#[derive(Default)]
+struct PlanScratch {
+    seen: super::FastSet<This>,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+impl PlanScratch {
+    fn clear(&mut self) {
+        use super::Reuse;
+        self.seen.reuse();
+        self.written.reuse();
+        self.by_copy.reuse();
+    }
+}
+
 /// Fast zero-allocation lower-bound weight estimate for `lists` so small
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
@@ -335,20 +351,31 @@ fn plan(lists: &[This]) -> Plan {
 }
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
+    thread_local! {
+        static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+    }
+    let mut scratch = SCRATCH.take();
+    let plan = plan_in(lists, threshold, &mut scratch);
+    scratch.clear();
+    SCRATCH.set(scratch);
+    plan
+}
+
+fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     let n = lists.len();
-    let mut seen = super::FastSet::<This>::default();
-    if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+    if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !scratch.seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    let (written, by_copy) = {
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+        scratch.written.extend_from_slice(&line.written);
+        scratch.by_copy.extend_from_slice(&line.by_copy);
+    }
     let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+        let mut summary = summary(hosts, Some((&scratch.written, &scratch.by_copy)));
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -725,6 +752,20 @@ mod tests {
         lists[0].weight += 1;
         assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 3]);
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
+    }
+
+    #[test]
+    fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
+        let mut scratch = PlanScratch::default();
+        let list: This = std::ptr::dangling();
+        assert_eq!(plan_in(&[list, list], 512, &mut scratch).bounds, [0, 2]);
+        scratch.written.push((10, 20));
+        scratch.by_copy.push((1, 10, 20));
+        let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
+        scratch.clear();
+        assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
+        assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
+        assert!(scratch.seen.insert(list));
     }
 
     #[test]

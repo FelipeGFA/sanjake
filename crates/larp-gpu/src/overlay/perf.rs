@@ -63,18 +63,24 @@ impl Size {
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
+/// The panel's start size from `LARP_PERF_OVERLAY`.
+fn start_size(value: &str) -> Size {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Size::Off,
+        "mini" | "small" => Size::Small,
+        "1" | "medium" | "med" => Size::Medium,
+        "full" | "large" | "3" => Size::Full,
+        _ => Size::Small,
+    }
+}
+
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
     let t = TOGGLES.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "0" | "off" => Size::Off,
-        "mini" | "small" => Size::Small,
-        "medium" | "med" => Size::Medium,
-        _ => Size::Small,
-    };
+    let start = start_size(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
     let _ = TOGGLES.compare_exchange(UNREAD, start.presses(), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -252,6 +258,20 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
         assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overlay_start_size_names_all_four_sizes() {
+    assert_eq!(start_size("0"), Size::Off);
+    assert_eq!(start_size("off"), Size::Off);
+    assert_eq!(start_size("mini"), Size::Small);
+    assert_eq!(start_size("small"), Size::Small);
+    assert_eq!(start_size("1"), Size::Medium);
+    assert_eq!(start_size("medium"), Size::Medium);
+    assert_eq!(start_size("full"), Size::Full);
+    assert_eq!(start_size("3"), Size::Full);
+    assert_eq!(start_size(""), Size::Small);
 }
 
 mod sampler {

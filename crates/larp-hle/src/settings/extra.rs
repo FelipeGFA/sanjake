@@ -124,14 +124,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("full", "menu.choice.full")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("full", "menu.choice.full")],
         first: None,
     },
     Start {
@@ -712,6 +712,17 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    #[test]
+    fn panel_rows_cover_every_f9_size() {
+        for key in ["perf_overlay", "panel_shown"] {
+            let o = &STARTS[start(key).expect(key)];
+            for n in 0..=3u32 {
+                assert_eq!(larp_gpu::overlay::perf::Size::of(n) as usize, n as usize);
+                assert!((n as usize) < o.values.len(), "{key} lacks a row for size {n}");
+            }
+        }
     }
 
     #[test]

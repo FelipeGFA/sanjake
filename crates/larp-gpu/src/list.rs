@@ -1054,62 +1054,96 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+/// What one resource of a legacy barrier is on the host, and what keeps it.
+enum LegacyBarrierHost<T, H> {
+    /// A title texture: no resource, which is every resource.
+    Null,
+    /// A texture of the layer's own.
+    Owned(This, H),
+    /// A depth texture's colour twin.
+    Twin(This, T),
+}
+
+/// Resolves an aliasing (`kind == 1`) or UAV (`kind == 2`) legacy barrier to
+/// host resources, and holds them (`hold_twin`, `hold_owned`) only if every
+/// non-null resource on the barrier resolves.
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut hold_twin: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
+                hold_twin(twin);
+                ptr
+            }
+        }
+    };
+    match b.kind {
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, std::ptr::null()) as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            Some(Barrier { first: commit(first, b.first), ..*b })
+        }
+        _ => None,
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
+        }
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+        }
+        return None;
+    }
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
-    match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
+    // resource on the host. A texture of the layer's own (an object at a
+    // loaded handle) or a depth texture's colour twin is named as it is, and
+    // held until the list is reset, whatever the title releases.
+    let resolve = |r: This, prefer_twin: bool| {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(r);
+            return Some(LegacyBarrierHost::Twin(twin.colour.texture.as_raw().cast_const().cast(), twin));
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
-    }
+        Some(if copy.rest().is_some() {
+            LegacyBarrierHost::Owned(copy.texture.as_raw().cast_const().cast(), copy)
+        } else {
+            LegacyBarrierHost::Null
+        })
+    };
+    resolve_legacy_barrier(b, resolve, |twin| list.holds_twin(&twin), |copy| list.hold(Box::new(copy)))
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -3171,6 +3205,40 @@ mod list_guard_tests {
         assert_eq!(indirect_address(0x1000, 64, 48, 32), None);
         assert_eq!(indirect_address(u64::MAX - 8, 64, 16, 16), None);
         assert_eq!(indirect_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_uav_barrier_holds_the_twin_and_an_unresolved_one_holds_nothing() {
+        let twin = Arc::new(1u32);
+        let (title, host) = (0x1000usize as This, 0x2000usize as This);
+        let uav = Barrier { kind: 2, flags: 0, first: title, second: 0, last: 0 };
+        let mut held = Vec::new();
+        let out = resolve_legacy_barrier(
+            &uav,
+            |_, prefer_twin| {
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Twin(host, twin.clone()))
+            },
+            |t| held.push(t),
+            |_| panic!("no owned texture"),
+        )
+        .expect("resolved");
+        assert_eq!((out.first, held.len()), (host, 1));
+
+        let aliasing = Barrier { kind: 1, flags: 0, first: title, second: host as u64, last: 0 };
+        let out = resolve_legacy_barrier(
+            &aliasing,
+            |r, _| (r == title).then(|| LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Owned(host, twin.clone())),
+            |_| panic!("no twin"),
+            |_| panic!("held although the barrier was dropped"),
+        );
+        assert!(out.is_none());
     }
 }
 

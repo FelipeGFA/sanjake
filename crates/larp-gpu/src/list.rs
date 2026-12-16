@@ -1899,6 +1899,9 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(planes) = depth_clear_planes(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -1936,9 +1939,15 @@ extern "system" fn clear_dsv(
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+        list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(planes), depth, stencil, rects)
     };
+}
+
+/// The planes a depth-stencil clear's flags name (1 depth, 2 stencil);
+/// `None` when they name neither: D3D12 rejects a clear of no plane.
+fn depth_clear_planes(flags: u32) -> Option<i32> {
+    let planes = (flags & 3) as i32;
+    (planes != 0).then_some(planes)
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -2113,7 +2122,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !results_fit(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2133,7 +2142,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !results_fit(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2145,6 +2154,13 @@ extern "system" fn resolve_queries(
             defer_write(this, at as u64, what, 8);
         }
     }
+}
+
+/// Whether `count` results of `each` bytes from `offset` fit in a buffer of
+/// `size` bytes, the offset 8-byte aligned, without the sum wrapping.
+fn results_fit(offset: u64, count: u64, each: u64, size: u64) -> bool {
+    offset % 8 == 0
+        && count.checked_mul(each).and_then(|bytes| bytes.checked_add(offset)).is_some_and(|end| end <= size)
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2542,12 +2558,23 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    // No record to run: D3D12 does nothing.
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    // The records and the count must lie inside their own buffers: an offset
+    // past the end (or one that wraps the address) made the host read memory
+    // the buffer does not own.
+    let address = indirect_span(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_address(p as u64, width, count_offset, 4));
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2596,6 +2623,38 @@ extern "system" fn execute_indirect(
             "indirect execution: dropped (said once per signature)"
         );
     }
+}
+
+/// The bytes from the arguments offset that `max` records `stride` apart of
+/// a one-argument signature span, up to the end of the last record's
+/// argument; `None` for a stride too short for the argument or not 4-byte
+/// aligned, an argument kind the layer does not run, or no record at all.
+fn indirect_span(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let argument: u32 = match *kind {
+        0 => 16,            // draw
+        1 => 20,            // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh dispatch, single-pass dispatch
+        _ => return None,
+    };
+    if max == 0 || stride < argument || stride % 4 != 0 {
+        return None;
+    }
+    Some(u64::from(stride) * u64::from(max - 1) + u64::from(argument))
+}
+
+/// The title address `offset` bytes into a buffer at `base` of `width`
+/// bytes, if `bytes` from there lie inside it, the offset 4-byte aligned and
+/// nothing wraps.
+fn indirect_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || offset % 4 != 0 || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
 }
 
 /// Indirect executions dropped since the last call.
@@ -3051,6 +3110,63 @@ pub(crate) fn table_writing(i: u32) {
 /// keyed by the list until its submission, `crate::dlssfg`).
 pub(crate) fn submitted_as(this: This) -> This {
     if thin::on() { thin::submitted_as(this) } else { this }
+}
+
+#[cfg(test)]
+mod list_guard_tests {
+    use super::*;
+
+    #[test]
+    fn depth_clear_of_no_plane_clears_nothing() {
+        assert_eq!(depth_clear_planes(0), None);
+        assert_eq!(depth_clear_planes(0x8000_0000), None);
+        assert_eq!(depth_clear_planes(1), Some(1));
+        assert_eq!(depth_clear_planes(2), Some(2));
+        assert_eq!(depth_clear_planes(3), Some(3));
+        assert_eq!(depth_clear_planes(u32::MAX), Some(3));
+    }
+
+    #[test]
+    fn resolved_results_fit_aligned_without_wrapping() {
+        assert!(results_fit(0, 4, 8, 32));
+        assert!(results_fit(16, 2, 8, 32));
+        assert!(results_fit(0, 1, 88, 88));
+        assert!(results_fit(8, 0, 8, 8));
+        assert!(!results_fit(4, 1, 8, 32));
+        assert!(!results_fit(7, 1, 8, 32));
+        assert!(!results_fit(24, 2, 8, 32));
+        assert!(!results_fit(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!results_fit(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_records_need_fitting_stride_and_record() {
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 24, 2), Some(40));
+        assert_eq!(indirect_span(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_span(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_span(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_span(&[[105, 0, 0, 0]], 16, 1), Some(12));
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_span(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_span(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_span(&[], 16, 1), None);
+        assert_eq!(indirect_span(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_span(&[[99, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], u32::MAX - 3, u32::MAX).map(|b| b > 0), Some(true));
+    }
+
+    #[test]
+    fn indirect_buffers_are_read_inside_their_width() {
+        assert_eq!(indirect_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_address(0x1000, 64, u64::MAX, 4), None);
+    }
 }
 
 #[cfg(test)]

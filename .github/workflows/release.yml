@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build Windows package
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target
+
+      - name: Locate dxc
+        shell: pwsh
+        run: |
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $dxc) {
+            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $dxc = Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dxc) { throw 'dxc.exe not found (install the Windows SDK)' }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using DXC: $dxc"
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "invalid release tag: $tag" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Build engine
+        run: cargo build --locked --release -p sanjake
+
+      - name: Build launcher
+        shell: pwsh
+        run: |
+          $env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
+          Push-Location launcher/src-tauri
+          try {
+            cargo build --locked --release
+          } finally {
+            Pop-Location
+          }
+          Copy-Item launcher/src-tauri/target/release/sanjake-launcher.exe SANJAKE.exe -Force
+          $loader = 'launcher/src-tauri/target/release/WebView2Loader.dll'
+          if (Test-Path $loader) { Copy-Item $loader WebView2Loader.dll -Force }
+
+      - name: Package Windows release
+        shell: pwsh
+        run: |
+          .\tools\package.ps1 -Out dist\SANJAKE -Version $env:RELEASE_TAG -FetchDeps
+          $zip = "dist\SANJAKE-$env:RELEASE_TAG-windows.zip"
+          Compress-Archive -Path dist\SANJAKE\* -DestinationPath $zip -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $name = Split-Path -Leaf $zip
+          Set-Content -LiteralPath "$zip.sha256" -Value "$hash  $name" -Encoding ascii
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanjake-windows
+          if-no-files-found: error
+          path: |
+            dist/SANJAKE-*-windows.zip
+            dist/SANJAKE-*-windows.zip.sha256
+
+  linux:
+    name: Build Linux/Proton package
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanjake-windows
+          path: dist
+
+      - name: Resolve release version
+        run: |
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
+          if ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "::error::invalid release tag: $tag"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Build Linux package from Windows zip
+        run: |
+          python3 -I tools/package_linux.py \
+            "dist/SANJAKE-${RELEASE_TAG}-windows.zip" . HEAD \
+            "dist/SANJAKE-${RELEASE_TAG}-linux.zip"
+          ls -lh dist/
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanjake-linux
+          if-no-files-found: error
+          path: |
+            dist/SANJAKE-*-linux.zip
+            dist/SANJAKE-*-linux.zip.sha256
+
+  publish:
+    name: Publish GitHub release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sanjake-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
+          ls -lh dist/
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.zip dist/*.sha256 --clobber
+          else
+            gh release create "$tag" dist/*.zip dist/*.sha256 \
+              --title "SANJAKE $tag" \
+              --generate-notes \
+              --target "$GITHUB_SHA"
+          fi

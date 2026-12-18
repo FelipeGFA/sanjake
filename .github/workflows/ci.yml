@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "test/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target
+
+      - name: Locate dxc
+        shell: pwsh
+        run: |
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $dxc) {
+            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $dxc = Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dxc) { throw 'dxc.exe not found (install the Windows SDK)' }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using DXC: $dxc"
+
+      - name: Build engine
+        run: cargo build --locked --release -p sanjake
+
+      - name: Test core crate
+        run: cargo test --locked --release -p sanjake-core --lib
+
+      - name: Build and test launcher
+        shell: pwsh
+        run: |
+          $env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
+          Push-Location launcher/src-tauri
+          try {
+            cargo test --locked --release
+            cargo build --locked --release
+          } finally {
+            Pop-Location
+          }
+          Copy-Item launcher/src-tauri/target/release/sanjake-launcher.exe SANJAKE.exe -Force
+          $loader = 'launcher/src-tauri/target/release/WebView2Loader.dll'
+          if (Test-Path $loader) { Copy-Item $loader WebView2Loader.dll -Force }
+
+      - name: Package smoke test
+        shell: pwsh
+        run: .\tools\package.ps1 -Out dist\SANJAKE-smoke -Version smoke
+
+  linux:
+    name: Linux scripts and packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Linux scripts and line endings
+        run: |
+          bash -n linux/build.sh linux/common.sh linux/run.sh linux/setup.sh
+          if grep -n $'\r' linux/*.sh linux/config.example.env docs/linux.md; then
+            echo "::error::CRLF line endings found in Linux files"
+            exit 1
+          fi
+
+      - name: Validate Python and JavaScript
+        run: |
+          python3 -m py_compile tools/package_linux.py
+          node --check launcher/ui/app.js
+          python3 - <<'PY'
+          import json, pathlib
+          for p in pathlib.Path('locales').glob('*.json'):
+              json.loads(p.read_text(encoding='utf-8'))
+          print('locale catalogs are valid JSON')
+          PY
+
+      - name: Test Linux packaging from a synthetic Windows zip
+        run: |
+          mkdir -p dist
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('dist/test-windows.zip', 'w') as z:
+              z.writestr('bin/sanjake.exe', b'x')
+              z.writestr('bin/shader-replace/test.dxil', b'x')
+              z.writestr('LICENSE', b'license')
+              z.writestr('SANJAKE.exe', b'launcher')
+              z.writestr('README.md', b'readme')
+          PY
+          python3 -I tools/package_linux.py dist/test-windows.zip . HEAD dist/test-linux.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('dist/test-linux.zip') as z:
+              names = set(z.namelist())
+          for must in ('bin/sanjake.exe', 'linux/run.sh', 'linux/setup.sh', 'README-LINUX.md', 'LICENSE'):
+              assert must in names, must
+          assert 'SANJAKE.exe' not in names and 'README.md' not in names
+          info = zipfile.ZipFile('dist/test-linux.zip').getinfo('linux/run.sh')
+          assert (info.external_attr >> 16) & 0o111, 'linux/run.sh is not executable in the zip'
+          print('linux package layout ok')
+          PY

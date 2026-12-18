@@ -172,6 +172,12 @@ let benchDuration = 90;
 let benchSelectedRoute = null;
 let benchStateCache = null;
 let benchWasRunning = false;
+let updateVersion = '';
+let updatePackaged = false;
+let updateCheck = 'idle';
+let updateRelease = null;
+let updateError = '';
+let updateBusy = false;
 
 // ---------- DOM helpers ----------
 function tr(pt, en) { return locale === 'en' ? en : pt; }
@@ -941,6 +947,174 @@ function renderPage() {
   updateFooter();
 }
 
+function updateInstalledText() {
+  return tr('Instalada: v', 'Installed: v') + (updateVersion || state?.version || '?') + '. ';
+}
+
+function updateStatusText() {
+  switch (updateCheck) {
+    case 'checking':
+      return tr('Procurando uma versão mais nova...', 'Looking for a newer version...');
+    case 'latest':
+      return tr('Esta é a versão mais nova.', 'This is the newest version.');
+    case 'new':
+      if (!updateRelease) return '';
+      return tr('Saiu a v', 'v') + updateRelease.version + (updateRelease.isTest ? tr(' (versão de teste)', ' (test build)') : '')
+        + tr(': Atualizar baixa do GitHub, confere e instala por cima desta pasta (os saves, as configurações, o cache e as DLLs ficam).',
+          ': Update downloads it from GitHub, checks it and installs it over this folder (your saves, settings, cache and the DLLs stay).');
+    case 'failed':
+      return tr('Não foi possível acessar o GitHub (', 'Could not reach GitHub (') + updateError + ').';
+    default:
+      return '';
+  }
+}
+
+async function startUpdateCheck() {
+  if (updateCheck === 'checking' || updateBusy) return;
+  updateCheck = 'checking';
+  updateError = '';
+  if (currentPage === 'tools' || currentPage === 'overview') renderPage();
+  try {
+    const info = await invoke('check_update', { allowTests: pref('update_tests', 'off') === 'on' });
+    updateVersion = info.currentVersion || updateVersion;
+    updatePackaged = !!info.packaged;
+    state.version = updateVersion;
+    state.packaged = updatePackaged;
+    if (info.updateAvailable && info.latestTag) {
+      updateCheck = 'new';
+      updateRelease = {
+        tag: info.latestTag,
+        version: info.latestVersion || info.latestTag,
+        isTest: !!info.isTest,
+        notesUrl: info.notesUrl || '',
+      };
+    } else {
+      updateCheck = 'latest';
+      updateRelease = null;
+    }
+  } catch (e) {
+    updateCheck = 'failed';
+    updateError = typeof e === 'string' ? e : e.message || String(e);
+    updateRelease = null;
+  }
+  if (currentPage === 'tools' || currentPage === 'overview') renderPage();
+}
+
+function openUpdateNotes() {
+  if (!updateRelease || !updateRelease.notesUrl) return;
+  invoke('open_url', { url: updateRelease.notesUrl }).catch((e) => toast(typeof e === 'string' ? e : e.message || String(e), 'err'));
+}
+
+async function askUpdateInstall(rel) {
+  const target = rel || updateRelease;
+  if (!target) return;
+  if (!updatePackaged) {
+    await confirmModal({
+      title: tr('Instalação a partir do código-fonte', 'Running from source'),
+      message: tr('As atualizações se instalam numa pasta de release (do zip); esta roda a partir do código-fonte. Baixe o zip da release e jogue a partir dele para receber atualizações.',
+        'Updates install into a release folder (from the zip); this one runs from a source tree. Download the release zip and play from that folder to receive updates.'),
+      confirmLabel: 'OK',
+      cancelHidden: true,
+    });
+    return;
+  }
+  const message = tr('Atualizar o SANJAKE da v', 'Update SANJAKE from v') + (updateVersion || state?.version || '?')
+    + tr(' para a v', ' to v') + target.version
+    + tr('? O zip vem das Releases deste projeto no GitHub e é conferido pelo SHA-256 publicado antes de qualquer arquivo ser trocado. Os seus saves, configurações, cache de shaders e as DLLs do DirectX/FSR ficam.',
+      '? The zip comes from this project\'s GitHub Releases and is checked against its published SHA-256 before anything is replaced. Your saves, settings, shader cache and DirectX/FSR DLLs stay.');
+  const ok = await confirmModal({
+    title: tr('Atualizar o SANJAKE?', 'Update SANJAKE?'),
+    message,
+    confirmLabel: tr('Atualizar', 'Update'),
+    cancelLabel: tr('Cancelar', 'Cancel'),
+  });
+  if (ok) await installUpdateNow(target);
+}
+
+async function installUpdateNow(rel) {
+  if (updateBusy || !rel) return;
+  updateBusy = true;
+  if (currentPage === 'tools' || currentPage === 'overview') renderPage();
+  try {
+    const installed = await invoke('install_update', { tag: rel.tag });
+    updateVersion = installed;
+    updatePackaged = true;
+    updateBusy = false;
+    updateCheck = 'latest';
+    updateRelease = null;
+    state.version = installed;
+    state.packaged = true;
+    const restart = await confirmModal({
+      title: tr('Atualização instalada', 'Update installed'),
+      message: tr('O SANJAKE agora está na v', 'SANJAKE is now v') + installed
+        + tr('. O launcher vai abrir de novo para usar a nova versão.', '. The launcher will open again to use the new version.'),
+      confirmLabel: tr('Reiniciar agora', 'Restart now'),
+      cancelLabel: tr('Depois', 'Later'),
+    });
+    if (restart) {
+      try {
+        await invoke('relaunch_launcher');
+        setTimeout(() => { try { getWindow().close(); } catch {} }, 600);
+      } catch (e) {
+        toast(typeof e === 'string' ? e : e.message || String(e), 'err');
+      }
+    }
+  } catch (e) {
+    updateBusy = false;
+    updateCheck = 'new';
+    updateRelease = rel;
+    await confirmModal({
+      title: tr('A atualização não foi instalada', 'The update was not installed'),
+      message: typeof e === 'string' ? e : (e && e.message ? e.message : String(e)),
+      confirmLabel: 'OK',
+      cancelHidden: true,
+    });
+  } finally {
+    updateBusy = false;
+    if (currentPage === 'tools' || currentPage === 'overview') renderPage();
+  }
+}
+
+function updatesSection() {
+  const sec = h('section', { class: 'section' });
+  const isNew = updateCheck === 'new' && updateRelease;
+  const label = updateBusy
+    ? tr('Baixando...', 'Downloading...')
+    : isNew
+      ? tr('Atualizar para v', 'Update to v') + updateRelease.version
+      : tr('Procurar agora', 'Check now');
+  const actions = [h('button', {
+    type: 'button', class: 'btn' + (isNew ? ' primary' : ''),
+    disabled: updateBusy || updateCheck === 'checking',
+    onclick: () => { if (updateCheck === 'new' && updateRelease) askUpdateInstall(); else startUpdateCheck(); },
+  }, label)];
+  if (isNew && updateRelease.notesUrl) {
+    actions.push(h('button', { type: 'button', class: 'btn', onclick: openUpdateNotes }, tr('Ver notas da versão', 'Release notes')));
+  }
+  const card = h('div', { class: 'tool-card wide', style: 'margin-bottom:10px' },
+    h('div', { class: 'tool-title' }, tr('Atualizações', 'Updates')),
+    h('div', { class: 'tool-note' }, updateInstalledText() + updateStatusText()),
+  );
+  if (!updatePackaged) {
+    card.append(h('div', { class: 'tool-note' }, tr('As atualizações se instalam numa pasta de release (do zip); esta roda a partir do código-fonte.',
+      'Updates install into a release folder (from the zip); this one runs from a source tree.')));
+  }
+  if (updateBusy) card.append(h('div', { class: 'tool-note' }, tr('Baixando e instalando a atualização...', 'Downloading and installing the update...')));
+  card.append(h('div', { class: 'tool-actions' }, actions));
+  sec.append(card);
+  sec.append(customRow({
+    key: 'update_tests',
+    label: tr('Versões de teste', 'Test builds'),
+    hint: tr('Também oferece as versões de teste (pré-releases) como atualização, para experimentar correções antes de saírem. Podem ter problemas novos: conte o que viu numa issue. Desligado, espera a próxima versão normal.',
+      'Also offers test builds (pre-releases) as updates, to try fixes before they ship. They can have new problems: say what you see in an issue. Turning it off waits for the next release.'),
+    control: toggleControl(pref('update_tests', 'off') === 'on', (v) => {
+      mutate(() => setPrefRaw('update_tests', v ? 'on' : 'off'));
+      if (!updateBusy) startUpdateCheck();
+    }),
+  }));
+  return sec;
+}
+
 function renderOverview(content) {
   const ready = isReady();
   const missing = !state.status?.sanjakeExe;
@@ -960,6 +1134,17 @@ function renderOverview(content) {
     ? 'O arquivo do jogo está vazio. Verifique se a instalação terminou.'
     : t('Não encontrei o jogo em ') + state.gameDir + t('. Escolha a pasta que contém o executável.'), 'warn'));
   if (lastLaunchError) content.append(banner(lastLaunchError, 'warn'));
+  if (updateCheck === 'new' && updateRelease) {
+    content.append(h('div', { class: 'tool-card wide', style: 'margin-bottom:12px' },
+      h('div', { class: 'tool-title' }, tr('Nova versão disponível: v', 'New version available: v') + updateRelease.version),
+      h('div', { class: 'tool-note' }, tr('Atualizar baixa do GitHub, confere e instala por cima desta pasta; os saves, as configurações e o cache ficam.',
+        'Update downloads it from GitHub, checks it and installs it over this folder; your saves, settings and cache stay.')),
+      h('div', { class: 'tool-actions' },
+        h('button', { class: 'btn primary', onclick: () => askUpdateInstall() }, tr('Atualizar para v', 'Update to v') + updateRelease.version),
+        h('button', { class: 'btn', onclick: openUpdateNotes }, tr('Ver notas da versão', 'Release notes')),
+      ),
+    ));
+  }
   const shortcuts = [
     ['wand', 'Ajustar para este PC', 'Veja a sugestão antes de aplicar.', recommendNow],
     ['balance', 'Escolher um perfil', 'Priorize fluidez ou qualidade visual.', () => setPage('profiles')],
@@ -1765,6 +1950,7 @@ async function refreshBenchmarkState() {
 }
 
 function renderTools(content) {
+  content.append(updatesSection());
   const st = state.status || {};
   const live = benchStateCache || {};
   const benchBusy = !!live.running;
@@ -2314,6 +2500,9 @@ async function start() {
   try {
     const boot = await invoke('bootstrap');
     state = boot;
+    updateVersion = boot.version || '';
+    updatePackaged = !!boot.packaged;
+    updateCheck = 'idle';
     maps = {
       settingByKey: Object.fromEntries((boot.settingsDefs || []).map((d) => [d.key, d])),
       engineByKey: Object.fromEntries((boot.engineDefs || []).map((d) => [d.key, d])),
@@ -2331,6 +2520,7 @@ async function start() {
     bootDOM();
     setPage('overview');
     updatePlayButton();
+    if (pref('update_check', 'on') === 'on') startUpdateCheck();
     refreshGameRunning();
     refreshBenchmarkState();
     refreshBenchmarkList(false);

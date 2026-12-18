@@ -88,6 +88,17 @@ pub fn reveal_file(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Não foi possível abrir {}: {e}", path.display()))
 }
 
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://github.com/FelipeGFA/sanjake/") {
+        return Err("Endereço não permitido.".into());
+    }
+    hidden_command("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Não foi possível abrir o endereço: {e}"))
+}
+
 pub fn cache_size(path: &Path) -> u64 {
     fn walk(dir: &Path) -> u64 {
         let Ok(entries) = fs::read_dir(dir) else { return 0 };

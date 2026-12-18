@@ -131,4 +131,6 @@ commit: $commit
 built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 "@
 Set-Content -LiteralPath (Join-Path $Out 'BUILD.txt') -Value $build -Encoding utf8
+$verText = $Version -replace '^[vV]', ''
+Set-Content -LiteralPath (Join-Path $Out 'VERSION') -Value $verText -Encoding ascii
 Write-Host "Ready: $Out"

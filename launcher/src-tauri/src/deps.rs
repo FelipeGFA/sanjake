@@ -169,11 +169,24 @@ fn read_body(answer: &Answer, url: &str) -> Result<Vec<u8>> {
 }
 
 fn get_text(url: &str, headers: &str) -> Result<String> {
-    let answer = ask_with_headers(url, "GET", true, Some(headers))?;
+    let headers = (!headers.is_empty()).then_some(headers);
+    let answer = ask_with_headers(url, "GET", true, headers)?;
     if answer.status != 200 {
         bail!("{url} respondeu {}", answer.status);
     }
     String::from_utf8(read_body(&answer, url)?).context("resposta não é UTF-8")
+}
+
+pub(crate) fn fetch_text(url: &str) -> Result<String> {
+    get_text(url, "")
+}
+
+pub(crate) fn github_text(url: &str) -> Result<String> {
+    let headers = format!(
+        "User-Agent: SANJAKE/{}\r\nAccept: application/vnd.github+json\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    get_text(url, &headers)
 }
 
 fn number_header(request: &Handle, which: u32) -> Option<u32> {
@@ -187,7 +200,7 @@ fn number_header(request: &Handle, which: u32) -> Option<u32> {
 }
 
 /// `url` into `out` (made as `<out>.part`, renamed when complete).
-fn download(url: &str, out: &Path) -> Result<()> {
+pub(crate) fn download(url: &str, out: &Path) -> Result<()> {
     let answer = ask(url, "GET", true)?;
     if answer.status != 200 {
         bail!("{url} respondeu {}", answer.status);
@@ -215,7 +228,7 @@ fn download(url: &str, out: &Path) -> Result<()> {
 }
 
 /// The SHA-256 of `path`, as 64 upper-case hex digits.
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
     };
@@ -320,7 +333,7 @@ fn tar_exe() -> PathBuf {
 }
 
 /// The members of `archive` into `dir` with the system's `tar.exe`; its window hidden.
-fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
+pub(crate) fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::fs::create_dir_all(dir).with_context(|| format!("criando {}", dir.display()))?;
@@ -340,7 +353,7 @@ fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn archive_members(archive: &Path) -> Result<Vec<String>> {
+pub(crate) fn archive_members(archive: &Path) -> Result<Vec<String>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let tar = tar_exe();
@@ -543,11 +556,7 @@ fn release_by_tag(json: &str, tag: &str) -> Option<FsrModRelease> {
 
 fn fsr_mod_api_json() -> Result<String> {
     let api = format!("https://api.github.com/repos/{FSR_MOD_REPO}/releases?per_page=30");
-    let headers = format!(
-        "User-Agent: SANJAKE/{}\r\nAccept: application/vnd.github+json\r\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    get_text(&api, &headers)
+    github_text(&api)
 }
 
 fn fsr_mod_choices(json: &str, gpu: &str) -> Vec<FsrModChoice> {

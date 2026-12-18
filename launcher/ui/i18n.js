@@ -713,7 +713,10 @@ const english = {
   "Baixe em Ajustes → Imagem → Versão do FSR.": "Download it under Settings → Image → FSR version.",
   "Feche o jogo antes de baixar o FSR modificado.": "Close the game before downloading the modified FSR.",
   "O FSR modificado não está instalado. Baixe em Ajustes → Imagem ou escolha outra versão em Versão do FSR.": "The modified FSR is not installed. Download it under Settings → Image or pick another FSR version.",
-  "Não foi possível baixar o FSR modificado: bin\\fsr\\amd_fidelityfx_loader_dx12.dll não existe.": "Could not download the modified FSR: bin\\fsr\\amd_fidelityfx_loader_dx12.dll does not exist."
+  "Não foi possível baixar o FSR modificado: bin\\fsr\\amd_fidelityfx_loader_dx12.dll não existe.": "Could not download the modified FSR: bin\\fsr\\amd_fidelityfx_loader_dx12.dll does not exist.",
+  "Feche o jogo antes de atualizar.": "Close the game before updating.",
+  "Endereço não permitido.": "Address not allowed.",
+  "SANJAKE.exe não encontrado nesta pasta.": "SANJAKE.exe not found in this folder."
 };
 
 const portuguese = {
@@ -751,6 +754,8 @@ export function translateError(error) {
     .replace(/^Não foi possível baixar o Intel XeSS:/, 'Could not download Intel XeSS:')
     .replace(/^Não foi possível baixar o FSR modificado:/, 'Could not download the modified FSR:')
     .replace(/^Não foi possível consultar as versões do FSR modificado:/, 'Could not query modified FSR versions:')
+    .replace(/^Falha ao procurar atualização:/, 'Update check failed:')
+    .replace(/^Falha ao instalar a atualização:/, 'Could not install the update:')
     .replace(/^Pasta de origem não encontrada:/, 'Source folder not found:')
     .replace(/^Pasta desconhecida:/, 'Unknown folder:')
     .replace(/^Perfil desconhecido:/, 'Unknown profile:')

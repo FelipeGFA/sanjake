@@ -6,6 +6,7 @@ mod hw;
 mod ini;
 mod profiles;
 mod tools;
+mod update;
 mod util;
 
 use defs::{Def, PackDef};
@@ -122,6 +123,8 @@ impl BenchState {
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     root: String,
+    version: String,
+    packaged: bool,
     game_dir: String,
     console: String,
     options: BTreeMap<String, String>,
@@ -193,6 +196,8 @@ fn default_prefs() -> BTreeMap<String, String> {
     p.insert("memory_check".into(), "on".into());
     p.insert("save_backup".into(), "on".into());
     p.insert("quality_ultra".into(), "off".into());
+    p.insert("update_check".into(), "on".into());
+    p.insert("update_tests".into(), "off".into());
     p.insert("extra".into(), String::new());
     p.insert("data_dir".into(), String::new());
     p.insert("cache_dir".into(), String::new());
@@ -349,6 +354,8 @@ fn bootstrap_inner(launcher: &Launcher) -> Bootstrap {
     let mods = tools::list_mods(root);
     Bootstrap {
         root: root.display().to_string(),
+        version: update::installed_version(root),
+        packaged: update::is_packaged(root),
         game_dir,
         console,
         options,
@@ -370,7 +377,7 @@ fn bootstrap_inner(launcher: &Launcher) -> Bootstrap {
 fn normalize_prefs(mut prefs: BTreeMap<String, String>, root: &Path) -> Result<BTreeMap<String, String>, String> {
     for (k, v) in prefs.clone() {
         match k.as_str() {
-            "close_on_play" | "memory_check" | "save_backup" | "quality_ultra" => {
+            "close_on_play" | "memory_check" | "save_backup" | "quality_ultra" | "update_check" | "update_tests" => {
                 let lv = v.trim().to_ascii_lowercase();
                 if lv != "on" && lv != "off" {
                     return Err(format!("{k}: use on ou off"));
@@ -860,6 +867,44 @@ async fn install_fsr_modified(launcher: State<'_, Launcher>, tag: Option<String>
 }
 
 #[tauri::command]
+async fn check_update(launcher: State<'_, Launcher>, allow_tests: bool) -> Result<update::UpdateInfo, String> {
+    let root = launcher.root.clone();
+    tauri::async_runtime::spawn_blocking(move || update::check(&root, allow_tests))
+        .await
+        .map_err(|e| format!("Falha ao procurar atualização: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn install_update(launcher: State<'_, Launcher>, tag: String) -> Result<String, String> {
+    if tools::game_running() {
+        return Err("Feche o jogo antes de atualizar.".into());
+    }
+    let root = launcher.root.clone();
+    tauri::async_runtime::spawn_blocking(move || update::install(&root, &tag))
+        .await
+        .map_err(|e| format!("Falha ao instalar a atualização: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    tools::open_url(&url)
+}
+
+#[tauri::command]
+fn relaunch_launcher(launcher: State<'_, Launcher>) -> Result<(), String> {
+    let exe = launcher.root.join("SANJAKE.exe");
+    if !exe.is_file() {
+        return Err("SANJAKE.exe não encontrado nesta pasta.".into());
+    }
+    let mut cmd = util::hidden_command(&exe.display().to_string());
+    cmd.current_dir(&launcher.root);
+    cmd.spawn().map_err(|e| format!("Não foi possível reiniciar o launcher: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn list_mods(launcher: State<'_, Launcher>) -> Vec<ModInfo> {
     tools::list_mods(&launcher.root)
 }
@@ -875,6 +920,7 @@ fn toggle_mod(launcher: State<'_, Launcher>, name: String, on: bool) -> Result<V
 
 fn main() {
     let root = find_root();
+    update::tidy(&root);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Launcher { root, hardware: Mutex::new(None), bench: Mutex::new(None) })
@@ -899,6 +945,10 @@ fn main() {
             install_xess,
             list_fsr_modified,
             install_fsr_modified,
+            check_update,
+            install_update,
+            open_url,
+            relaunch_launcher,
             list_mods,
             toggle_mod
         ])

@@ -315,6 +315,7 @@ options: {}
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    sanjake_hle::modules::gameinput::bench::finish_on_exit();
     println!("title exited with {code}");
     Ok(())
 }

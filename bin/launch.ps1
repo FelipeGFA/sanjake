@@ -6,7 +6,14 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS)
+param(
+    [switch]$Intro,
+    [switch]$SeriesS,
+    [ValidateSet('', 'record', 'replay')][string]$BenchMode = '',
+    [int]$BenchSeconds = -1,
+    [int]$BenchRoute = 0,
+    [string]$FrameTimes = ''
+)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -271,6 +278,20 @@ foreach ($piece in ([string]$prefs.extra).Split(';')) {
     $name = $name.ToUpperInvariant()
     if ($name -notmatch '^SANJAKE_[A-Z0-9_]+$') { throw "launcher-ui.ini: variável extra inválida: $item" }
     Set-Item -Path ("env:" + $name) -Value $value
+}
+if ($BenchMode -eq 'record') {
+    if ($BenchSeconds -lt 0) { $BenchSeconds = 0 }
+    $env:SANJAKE_BENCH_AUTO_RECORD = '1'
+    $env:SANJAKE_BENCH_RECORD_SECONDS = "$BenchSeconds"
+} elseif ($BenchMode -eq 'replay') {
+    if ($BenchRoute -lt 1) { throw 'benchmark: rota inválida para reproduzir' }
+    $env:SANJAKE_BENCH_RUNS = '1'
+    $env:SANJAKE_BENCH_ROUTE = "$BenchRoute"
+}
+if ($FrameTimes) {
+    $parent = Split-Path -Parent $FrameTimes
+    if ($parent) { New-Item -ItemType Directory -Force $parent | Out-Null }
+    $env:RUST_FRAME_TIMES = $FrameTimes
 }
 
 $logs = Join-Path $here 'logs'

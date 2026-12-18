@@ -160,8 +160,15 @@ let lastProfile = null;
 let pageSearch = '';
 let lastLaunchError = '';
 let xessBusy = false;
+let benchLoaded = false;
+let benchList = [];
+let benchDuration = 90;
+let benchSelectedRoute = null;
+let benchStateCache = null;
+let benchWasRunning = false;
 
 // ---------- DOM helpers ----------
+function tr(pt, en) { return locale === 'en' ? en : pt; }
 function h(tag, props, ...children) {
   const node = document.createElement(tag);
   if (props) {
@@ -1400,31 +1407,232 @@ function renderControls(content) {
   content.append(keysSec);
 }
 
+function fmtRouteSeconds(sec) {
+  const s = Number(sec) || 0;
+  if (s >= 60) return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  return `${s.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`;
+}
+
+function currentPresetSummary() {
+  const res = getSetting('resolution', 'default');
+  const resLabel = res === 'default' ? tr('Padrão do jogo', 'Game default') : res.replace('x', ' × ');
+  const up = getUpscaler();
+  const upLabel = up === 'default' ? tr('Padrão', 'Default') : (SPECIAL_LABELS.upscaler[up] || up);
+  const mode = getUpscalerMode();
+  const modeLabel = mode === 'default' ? '' : t(labelFor('upscaler_mode', mode, []));
+  const fg = readFrameGen();
+  const fgLabel = fg === 'off' ? tr('sem geração', 'no frame generation') : (SPECIAL_LABELS.frame_gen_ui[fg] || fg);
+  const tex = labelFor('texture_detail', getSetting('texture_detail', 'default'), []);
+  const parts = [
+    consoleLabel(state.console), resLabel, `${getFrameRate()} FPS`,
+    `${upLabel}${modeLabel ? ' ' + modeLabel : ''}`, fgLabel, `${tr('Texturas', 'Textures')}: ${tex}`,
+  ];
+  return parts.join(' • ');
+}
+
+function benchReasonLabel(reason) {
+  const labels = {
+    RECORDED: ['Concluído', 'Completed'],
+    RUN_OK: ['Concluído', 'Completed'],
+    GAME_EXITED: ['Encerrado pelo jogador', 'Ended by player'],
+    STOPPED: ['Interrompido', 'Stopped'],
+    TOO_SHORT: ['Gravação curta demais', 'Recording too short'],
+    NOT_WRITTEN: ['Rota não foi salva', 'Route was not saved'],
+    TIMEOUT: ['Tempo esgotado', 'Timed out'],
+    NO_FRAMES: ['Poucos quadros para medir', 'Too few frames to measure'],
+    NO_CAMERA: ['Câmera do benchmark não apareceu', 'Benchmark camera did not show'],
+    NO_RUN: ['Nenhuma rota para reproduzir', 'No route to replay'],
+    NO_START: ['Benchmark não iniciou', 'Benchmark did not start'],
+    GPU_FAILURE: ['Falha na GPU', 'GPU failure'],
+    LAUNCH_FAILED: ['O jogo não iniciou', 'Game did not start'],
+    EXITED: ['Jogo encerrado', 'Game exited'],
+  };
+  const pair = labels[reason];
+  return pair ? tr(pair[0], pair[1]) : String(reason || '—');
+}
+
+function benchMemoryText(mem) {
+  if (!mem) return tr('Memória: sem amostras', 'Memory: no samples');
+  const n = (v) => (v == null ? '—' : Number(v).toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  return tr('Memória: RAM privada ', 'Memory: private RAM ')
+    + `${n(mem.privateAvgGb)} GB ${tr('(pico', '(peak')} ${n(mem.privatePeakGb)} GB)`
+    + ` • Working set ${n(mem.workingAvgGb)} GB (${tr('pico', 'peak')} ${n(mem.workingPeakGb)} GB)`
+    + ` • VRAM ${n(mem.gpuDedicatedAvgGb)} GB (${tr('pico', 'peak')} ${n(mem.gpuDedicatedPeakGb)} GB)`
+    + ` • ${tr('GPU compartilhada', 'Shared GPU memory')} ${n(mem.gpuSharedAvgGb)} GB (${tr('pico', 'peak')} ${n(mem.gpuSharedPeakGb)} GB)`
+    + ` • ${tr('threads', 'threads')} ${mem.threadsPeak ?? '—'}`;
+}
+
+function benchReportNode(report) {
+  const r = report || {};
+  const wrap = h('div', { class: 'bench-result' });
+  const ok = ['RECORDED', 'RUN_OK'].includes(r.reason);
+  const modeLabel = r.mode === 'replay'
+    ? tr(`Reprodução${r.route ? ' • rota #' + r.route : ''}`, `Replay${r.route ? ' • route #' + r.route : ''}`)
+    : tr(`Gravação${r.routeSaved && r.route ? ' • rota #' + r.route : ''}`, `Recording${r.routeSaved && r.route ? ' • route #' + r.route : ''}`);
+  wrap.append(h('div', { class: 'bench-result-head' },
+    h('strong', null, tr('Resultado do benchmark', 'Benchmark result')),
+    h('span', { class: 'bench-outcome ' + (ok ? 'ok' : 'warn') }, `${modeLabel} • ${benchReasonLabel(r.reason)}`),
+  ));
+  if (r.preset) wrap.append(h('div', { class: 'bench-result-line' }, tr('Preset: ', 'Preset: ') + r.preset));
+  const metrics = [];
+  if (r.averageFps != null) {
+    const f = (v) => Number(v).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const ms = (v) => Number(v).toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    metrics.push(tr('Média ', 'Average ') + `${f(r.averageFps)} fps • 1% low ${f(r.low1Fps)} • 0,1% low ${f(r.low01Fps)} fps`);
+    metrics.push(tr('Quadros: ', 'Frames: ') + `${r.frames ?? '—'} ${tr('em', 'in')} ${f(r.durationSeconds)} s • ${tr('frame mediano', 'median frame')} ${ms(r.medianMs)} ms • p99 ${ms(r.p99Ms)} ms • ${tr('pior', 'worst')} ${ms(r.worstMs)} ms`);
+  } else {
+    metrics.push(tr('Sem métricas de quadros suficientes.', 'Not enough frame metrics.'));
+  }
+  metrics.push(benchMemoryText(r.memory));
+  if (r.gpu && r.gpu.samples) {
+    metrics.push(tr('GPU: uso médio ', 'GPU: average use ') + `${Number(r.gpu.avgPct).toLocaleString(locale, { maximumFractionDigits: 1 })}% (${tr('pico', 'peak')} ${Number(r.gpu.peakPct).toLocaleString(locale, { maximumFractionDigits: 1 })}%)`);
+  }
+  if (r.routeFile) metrics.push(tr('Rota: ', 'Route: ') + r.routeFile + (r.routeSaved ? '' : tr(' (não salva)', ' (not saved)')));
+  for (const line of metrics) wrap.append(h('div', { class: 'bench-result-line' }, line));
+  if (r.error) wrap.append(h('div', { class: 'bench-result-line bench-outcome warn' }, String(r.error)));
+  return wrap;
+}
+
+function benchLiveContent(st) {
+  const box = h('div', { class: 'bench-live', 'data-bench-live': '1' });
+  if (st && st.running) {
+    const label = st.mode === 'replay'
+      ? tr(`Reproduzindo o benchmark${st.route ? ' (rota #' + st.route + ')' : ''}…`, `Replaying benchmark${st.route ? ' (route #' + st.route + ')' : ''}…`)
+      : tr('Gravando o benchmark… jogue normalmente; ao terminar, o resultado aparece aqui.', 'Recording benchmark… play normally; the result appears here when it ends.');
+    box.append(h('div', { class: 'bench-result-head' },
+      h('strong', null, label),
+      h('span', { class: 'bench-elapsed', 'data-bench-elapsed': '1' }, `${st.elapsedSeconds || 0} s`),
+    ));
+    if (st.mode === 'replay') box.append(h('div', { class: 'bench-result-line' }, tr('Feche o jogo (ou use Encerrar) se quiser interromper.', 'Close the game (or use Stop) to interrupt.')));
+  } else if (st && st.report) {
+    box.append(benchReportNode(st.report));
+  } else if (st && st.error) {
+    box.append(h('div', { class: 'bench-result-line bench-outcome warn' }, st.error));
+  }
+  return box;
+}
+
+function updateBenchLive(st) {
+  const el = document.querySelector('[data-bench-live]');
+  if (!el) return;
+  if (st && st.running) {
+    const counter = el.querySelector('[data-bench-elapsed]');
+    if (counter) counter.textContent = `${st.elapsedSeconds || 0} s`;
+    return;
+  }
+  const key = `${st?.tag || ''}|${st?.report?.reason || ''}|${st?.error || ''}|${st?.report ? 'report' : 'idle'}`;
+  if (el.dataset.benchKey === key) return;
+  const fresh = benchLiveContent(st);
+  fresh.dataset.benchKey = key;
+  el.replaceWith(fresh);
+}
+
+async function refreshBenchmarkList(render = true) {
+  try { benchList = await invoke('benchmark_list'); } catch { benchList = []; }
+  benchLoaded = true;
+  if (benchList.length && !benchList.some((r) => r.route === benchSelectedRoute)) benchSelectedRoute = benchList[0].route;
+  if (benchList.length === 0) benchSelectedRoute = null;
+  if (render && currentPage === 'tools') renderPage();
+}
+
+async function refreshBenchmarkState() {
+  try {
+    const st = await invoke('benchmark_state');
+    const wasRunning = benchWasRunning;
+    benchStateCache = st;
+    benchWasRunning = !!st.running;
+    updateBenchLive(st);
+    if (wasRunning && !st.running) {
+      await refreshBenchmarkList(false);
+      if (currentPage === 'tools') renderPage();
+      refreshGameRunning();
+      if (st.report) {
+        const rep = st.report;
+        const done = ['RECORDED', 'RUN_OK'].includes(rep.reason);
+        const msg = done
+          ? tr('Benchmark concluído.', 'Benchmark finished.')
+          : tr(`Benchmark encerrado (${benchReasonLabel(rep.reason)}).`, `Benchmark ended (${benchReasonLabel(rep.reason)}).`);
+        toast(msg, done ? 'ok' : 'warn');
+      } else if (st.error) toast(st.error, 'err');
+    }
+  } catch {}
+}
+
 function renderTools(content) {
   const st = state.status || {};
+  const live = benchStateCache || {};
+  const benchBusy = !!live.running;
+  const gameBusy = gameRunning;
   // Benchmark
   const bench = h('section', { class: 'section' });
-  bench.append(sectionTitle('Teste de desempenho e resultados', 'O jogo abre no modo Series S e mede o desempenho por 90 segundos após entrar no mundo.'));
-  const benchCard = h('div', { class: 'tool-card wide' },
-    h('div', { class: 'tool-title' }, 'Benchmark Series S  •  90 s  •  CardTimes'),
-    h('div', { class: 'tool-note' }, 'Salva os ajustes e inicia o teste automático. O resultado fica em logs\\auto-*.log.'),
-  );
-  if (st.benchmarkHistory && st.benchmarkHistory.length) {
-    const list = h('div', { class: 'bench-list' });
-    for (const e of st.benchmarkHistory) {
-      const outcome = e.reason === 'WORLD_OK' ? 'Concluído' : e.reason === 'EXITED' ? 'Encerrado' : e.reason === 'TIMEOUT' ? 'Tempo esgotado' : e.reason;
-      list.append(h('div', { class: 'bench-item' },
-        h('span', { class: 'when' }, e.name),
-        h('span', null, locale === 'en' ? `${e.world || "?"} s in world  /  ${e.elapsed || "?"} s total` : `${e.world || '?'} s no mundo  /  ${e.elapsed || '?'} s no total`),
-        h('span', { class: 'bench-outcome ' + (e.reason === 'WORLD_OK' ? 'ok' : 'warn') }, outcome),
-      ));
-    }
-    benchCard.append(list);
-  }
-  benchCard.append(h('div', { class: 'tool-actions' },
-    h('button', { class: 'btn primary', disabled: !st.benchmarkReady, onclick: runBenchmark }, icon('flame'), 'Salvar e executar'),
+  bench.append(sectionTitle(
+    tr('Teste de desempenho e resultados', 'Benchmark and results'),
+    tr('Comece gravando uma partida ou reproduza um benchmark já gravado. O jogo abre com o preset atual e o resultado aparece quando ele fecha.', 'Start recording a session or replay a saved benchmark. The game opens with the current preset and the result appears when it closes.'),
   ));
-  if (!st.benchmarkReady) benchCard.append(h('div', { class: 'tool-note' }, 'Indisponível: scripts\\run-rx6650xt-auto.ps1 não encontrado.'));
+  const benchCard = h('div', { class: 'tool-card wide' },
+    h('div', { class: 'tool-title' }, tr('Benchmark • gravar e reproduzir', 'Benchmark • record and replay')),
+    h('div', { class: 'tool-note' }, tr(
+      'Começar benchmark abre o jogo gravando a rota e medindo quadros e memória; ao sair (ou ao fim da duração), a rota e o resultado são salvos.',
+      'Start benchmark opens the game recording the route and measuring frames and memory; on exit (or when the duration ends), the route and result are saved.',
+    )),
+    h('div', { class: 'tool-note' }, tr('Preset atual: ', 'Current preset: ') + currentPresetSummary()),
+  );
+
+  if (!benchLoaded) {
+    refreshBenchmarkList();
+  } else {
+    const durationInput = h('input', {
+      class: 'input', type: 'number', min: '0', max: '86400', step: '1',
+      value: String(benchDuration), 'aria-label': tr('Duração da gravação em segundos', 'Recording duration in seconds'),
+      style: 'width:110px',
+    });
+    durationInput.addEventListener('change', () => {
+      const n = Math.max(0, Math.min(86400, Math.round(Number(durationInput.value) || 0)));
+      benchDuration = n;
+      durationInput.value = String(n);
+    });
+    const startBtn = h('button', {
+      class: 'btn primary', disabled: !st.benchmarkReady || benchBusy || gameBusy, onclick: startBenchmark,
+    }, icon('flame'), tr('Começar benchmark', 'Start benchmark'));
+
+    let selected = benchSelectedRoute;
+    if (benchList.length && !benchList.some((r) => r.route === selected)) selected = benchList[0].route;
+    if (!benchList.length) selected = null;
+    benchSelectedRoute = selected;
+    const routeSelect = h('select', {
+      'aria-label': tr('Benchmark para reproduzir', 'Benchmark to replay'),
+      disabled: !benchList.length || benchBusy || gameBusy,
+      onchange: (e) => { benchSelectedRoute = Number(e.target.value) || null; },
+    });
+    if (!benchList.length) {
+      routeSelect.append(h('option', { value: '', selected: true }, tr('Nenhum benchmark gravado ainda', 'No benchmark recorded yet')));
+    } else {
+      for (const r of benchList) {
+        routeSelect.append(h('option', { value: String(r.route), selected: r.route === selected },
+          `#${r.route} • ${fmtRouteSeconds(r.seconds)}${r.modifiedMs ? ' • ' + fmtDateTime(r.modifiedMs) : ''}`));
+      }
+    }
+    const replayBtn = h('button', {
+      class: 'btn', disabled: !st.benchmarkReady || !benchList.length || benchBusy || gameBusy, onclick: replayBenchmark,
+    }, icon('play'), tr('Reproduzir benchmark', 'Replay benchmark'));
+
+    benchCard.append(
+      h('div', { class: 'bench-controls', style: 'margin-top:10px' },
+        h('label', { class: 'bench-field' },
+          h('span', null, tr('Duração da gravação (segundos; 0 = sem limite)', 'Recording duration (seconds; 0 = unlimited)')),
+          durationInput,
+        ),
+        startBtn,
+        h('span', { class: 'bench-field' },
+          h('span', null, tr('Benchmark gravado para reproduzir', 'Saved benchmark to replay')),
+          h('span', { class: 'select-wrap' }, routeSelect),
+        ),
+        replayBtn,
+      ),
+    );
+    if (!st.benchmarkReady) benchCard.append(h('div', { class: 'tool-note' }, tr('Indisponível: scripts\\run-benchmark.ps1 ou scripts\\benchmark-report.ps1 não encontrado.', 'Unavailable: scripts\\run-benchmark.ps1 or scripts\\benchmark-report.ps1 not found.')));
+    benchCard.append(benchLiveContent(benchStateCache));
+  }
   bench.append(benchCard);
   renderStatus(content);
 
@@ -1745,7 +1953,7 @@ async function refreshGameRunning() {
     const running = await invoke('game_running');
     if (running !== gameRunning) {
       gameRunning = running;
-      if (currentPage === 'overview') renderPage();
+      if (currentPage === 'overview' || currentPage === 'tools') renderPage();
       updatePlayButton();
       updateFooter();
     }
@@ -1812,7 +2020,7 @@ async function playGame() {
   }
 }
 
-async function runBenchmark() {
+async function startBenchmark() {
   try {
     const saved = await saveNow(false);
     if (!saved) return;
@@ -1821,8 +2029,36 @@ async function runBenchmark() {
       setPage('game');
       return;
     }
-    const msg = await invoke('launch', { mode: 'benchmark' });
-    toast(msg, 'ok');
+    const n = Math.max(0, Math.min(86400, Math.round(Number(benchDuration) || 0)));
+    benchDuration = n;
+    const st = await invoke('benchmark_start', { durationSeconds: n, preset: currentPresetSummary() });
+    benchStateCache = st;
+    benchWasRunning = true;
+    renderPage();
+    toast(tr('Benchmark iniciado. O jogo vai abrir gravando.', 'Benchmark started. The game will open recording.'), 'ok');
+    refreshGameRunning();
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function replayBenchmark() {
+  try {
+    if (!benchSelectedRoute) {
+      toast(tr('Escolha um benchmark gravado para reproduzir.', 'Choose a saved benchmark to replay.'), 'warn');
+      return;
+    }
+    const saved = await saveNow(false);
+    if (!saved) return;
+    if (!state.gameDir || !state.status || state.status.gameExeState !== 'ok') {
+      toast(tr('Escolha a pasta do jogo antes do benchmark.', 'Choose the game folder before running the benchmark.'), 'warn');
+      setPage('game');
+      return;
+    }
+    const st = await invoke('benchmark_replay', { route: Number(benchSelectedRoute), preset: currentPresetSummary() });
+    benchStateCache = st;
+    benchWasRunning = true;
+    renderPage();
+    toast(tr('Reprodução do benchmark iniciada.', 'Benchmark replay started.'), 'ok');
+    refreshGameRunning();
   } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
 }
 
@@ -1890,7 +2126,10 @@ async function start() {
     setPage('overview');
     updatePlayButton();
     refreshGameRunning();
+    refreshBenchmarkState();
+    refreshBenchmarkList(false);
     setInterval(refreshGameRunning, 1000);
+    setInterval(refreshBenchmarkState, 1000);
     invoke('measure_cache').then((b) => { cacheBytes = b; updateCacheLabels(); }).catch(() => {});
   } catch (e) {
     app.innerHTML = '';

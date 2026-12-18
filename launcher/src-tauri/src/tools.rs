@@ -145,7 +145,20 @@ pub fn game_running() -> bool {
 }
 
 pub fn end_game() -> Result<(), String> {
-    for pid in game_pids() {
+    let pids = game_pids();
+    // Pedido educado primeiro: o título termina o laço principal e o benchmark grava a rota ao sair.
+    for pid in &pids {
+        let _ = hidden_command("taskkill.exe")
+            .args(["/PID", &pid.to_string()])
+            .output();
+    }
+    for _ in 0..35 {
+        if game_pids().is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    for pid in pids {
         let out = hidden_command("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/F"])
             .output()
@@ -438,55 +451,62 @@ pub fn export_logs_zip(root: &Path, data_root: &Path) -> Result<PathBuf, String>
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BenchEntry {
-    pub name: String,
-    pub reason: String,
-    pub elapsed: String,
-    pub world: String,
+pub struct BenchmarkItem {
+    pub route: u32,
+    pub seconds: f64,
+    pub modified_ms: u64,
 }
 
-pub fn benchmark_history(root: &Path) -> Vec<BenchEntry> {
-    let logs = root.join("logs");
-    let Ok(read) = fs::read_dir(&logs) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = read
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().is_some_and(|x| x.eq_ignore_ascii_case("log"))
-                && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("auto-"))
-        })
-        .collect();
-    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-    files.reverse();
-    files.truncate(4);
-    let mut out = Vec::new();
-    for f in files {
-        let text = crate::ini::read_text_or_empty(&f);
-        let tail: Vec<&str> = text.lines().rev().take(5).collect();
-        let reason_line = tail.iter().find(|l| l.trim_start().starts_with("REASON=")).copied();
-        let Some(line) = reason_line else { continue };
-        let mut reason = String::new();
-        let mut elapsed = String::new();
-        let mut world = String::new();
-        for tok in line.split_whitespace() {
-            if let Some(v) = tok.strip_prefix("REASON=") {
-                reason = v.to_string();
-            } else if let Some(v) = tok.strip_prefix("ELAPSED=") {
-                elapsed = v.trim_end_matches('s').to_string();
-            } else if let Some(v) = tok.strip_prefix("WORLD_SECONDS=") {
-                world = v.trim_end_matches('s').to_string();
+fn route_number(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let n = name.strip_prefix("route-")?.strip_suffix(".txt")?.parse::<u32>().ok()?;
+    (n >= 1).then_some(n)
+}
+
+pub fn route_seconds(path: &Path) -> f64 {
+    let text = crate::ini::read_text_or_empty(path);
+    text.lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("end ").and_then(|v| v.trim().parse::<u64>().ok()))
+        .map(|micros| micros as f64 / 1_000_000.0)
+        .unwrap_or(0.0)
+}
+
+/// As rotas gravadas ou fornecidas (data\benchmark e bin\benchmark), uma por número, a do
+/// data folder ganhando da fornecida; ordenadas da mais nova para a mais antiga.
+pub fn benchmark_routes(data_root: &Path, root: &Path) -> Vec<BenchmarkItem> {
+    use std::collections::BTreeMap;
+    let mut found: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for folder in [root.join("bin").join("benchmark"), data_root.join("benchmark")] {
+        let Ok(read) = fs::read_dir(&folder) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if let Some(n) = route_number(&path) {
+                found.insert(n, path);
             }
         }
-        if reason.is_empty() {
-            continue;
-        }
-        let name = f
-            .file_stem()
-            .map(|n| n.to_string_lossy().trim_start_matches("auto-").to_string())
-            .unwrap_or_default();
-        out.push(BenchEntry { name, reason, elapsed, world });
     }
+    let mut out: Vec<BenchmarkItem> = found
+        .into_iter()
+        .map(|(route, path)| {
+            let seconds = route_seconds(&path);
+            let modified_ms = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            BenchmarkItem { route, seconds, modified_ms }
+        })
+        .collect();
+    out.sort_by(|a, b| b.route.cmp(&a.route));
     out
+}
+
+pub fn benchmark_route_exists(data_root: &Path, root: &Path, route: u32) -> bool {
+    route >= 1
+        && (data_root.join("benchmark").join(format!("route-{route}.txt")).is_file()
+            || root.join("bin").join("benchmark").join(format!("route-{route}.txt")).is_file())
 }
 
 #[cfg(test)]
@@ -528,6 +548,44 @@ mod tests {
         toggle_mod(&dir, "foo.dll", true).unwrap();
         assert!(dir.join("mods").join("foo.dll").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_routes_list_data_over_package_newest_first() {
+        let d = std::env::temp_dir().join(format!("sanjake-bench-routes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let data = d.join("data");
+        let root = d.join("root");
+        fs::create_dir_all(data.join("benchmark")).unwrap();
+        fs::create_dir_all(root.join("bin").join("benchmark")).unwrap();
+        fs::write(
+            root.join("bin").join("benchmark").join("route-1.txt"),
+            "sanjake-benchmark-route 2\nshot 0 0 0 0 0 0 0 50 0 0 0\nshot 1 0 0 0 0 0 0 50 0 0 0\nend 4000000\n",
+        )
+        .unwrap();
+        fs::write(
+            data.join("benchmark").join("route-2.txt"),
+            "sanjake-benchmark-route 2\nshot 0 0 0 0 0 0 0 50 0 0 0\nshot 1 0 0 0 0 0 0 50 0 0 0\nend 12500000\n",
+        )
+        .unwrap();
+        let list = benchmark_routes(&data, &root);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].route, 2);
+        assert_eq!(list[0].seconds, 12.5);
+        assert_eq!(list[1].route, 1);
+        assert_eq!(list[1].seconds, 4.0);
+        assert!(benchmark_route_exists(&data, &root, 1));
+        assert!(benchmark_route_exists(&data, &root, 2));
+        assert!(!benchmark_route_exists(&data, &root, 3));
+        // A data-folder route wins over the package's one of the same number.
+        fs::write(
+            data.join("benchmark").join("route-1.txt"),
+            "sanjake-benchmark-route 2\nshot 0 0 0 0 0 0 0 50 0 0 0\nshot 1 0 0 0 0 0 0 50 0 0 0\nend 9000000\n",
+        )
+        .unwrap();
+        let list = benchmark_routes(&data, &root);
+        assert_eq!(list.iter().find(|r| r.route == 1).unwrap().seconds, 9.0);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

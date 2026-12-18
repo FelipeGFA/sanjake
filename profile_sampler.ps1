@@ -4,8 +4,9 @@
 # memmap-<seconds>.csv. Ends when sanjake.exe ends.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File profile_sampler.ps1 -Out <folder>
-param([string]$Out = '.', [string]$Name = 'sanjake', [switch]$Once, [int]$Every = 5, [int]$MapEvery = 60, [int]$WaitStart = 120)
+param([string]$Out = '.', [string]$Name = 'sanjake', [string]$Exe = '', [switch]$Once, [int]$Every = 5, [int]$MapEvery = 60, [int]$WaitStart = 120)
 $ErrorActionPreference = 'Stop'
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 Add-Type -TypeDefinition @'
 using System;
@@ -82,8 +83,13 @@ public static class SanjakeProbe {
 
 New-Item -ItemType Directory -Force $Out | Out-Null
 $proc = $null
+$wantedExe = if ($Exe) { [IO.Path]::GetFullPath($Exe) } else { '' }
 for ($i = 0; $i -lt $WaitStart -and -not $proc; $i++) {
-    $proc = Get-Process $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+    $proc = Get-Process $Name -ErrorAction SilentlyContinue | Where-Object {
+        if (-not $wantedExe) { $true } else {
+            try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq $wantedExe) } catch { $false }
+        }
+    } | Select-Object -First 1
     if (-not $proc) { Start-Sleep 1 }
 }
 if (-not $proc) { throw "$Name did not start" }
@@ -137,7 +143,7 @@ function Read-GpuUse([int]$procId, $t) {
         $v = $byType[$k]
         if ($v[1] -lt 0.5) { continue }
         $luid, $type = $k -split '\|', 2
-        '{0},{1},{2},{3:0.0},{4:0.0}' -f $t, $luid, $type, [math]::Min(100, $v[0]), [math]::Min(100, $v[1])
+        [string]::Format($inv, '{0},{1},{2},{3:0.0},{4:0.0}', $t, $luid, $type, [math]::Min(100, $v[0]), [math]::Min(100, $v[1]))
     }
 }
 
@@ -173,11 +179,11 @@ while (-not $proc.HasExited) {
         $before = if ($last.ContainsKey($id)) { $last[$id] } else { $cpu }
         $last[$id] = $cpu
         $d = [math]::Round($cpu - $before, 1)
-        if ($d -gt 0) { $bp = try { $th.BasePriority } catch { '' }; $rows.Add("$t,$id,$($names[$id]),$($starts[$id]),$d,$bp") }
+        if ($d -gt 0) { $bp = try { $th.BasePriority } catch { '' }; $rows.Add([string]::Format($inv, '{0},{1},{2},{3},{4},{5}', $t, $id, $names[$id], $starts[$id], $d, $bp)) }
     }
     if ($rows.Count) { Add-Content $threads $rows -Encoding ascii }
     $gm = Read-GpuMemory $proc.Id
-    Add-Content $memory ("{0},{1:0.000},{2:0.000},{3},{4:0.000},{5:0.000}" -f $t, ($proc.PrivateMemorySize64 / 1GB), ($proc.WorkingSet64 / 1GB), $proc.Threads.Count, $gm[0], $gm[1]) -Encoding ascii
+    Add-Content $memory ([string]::Format($inv, '{0},{1:0.000},{2:0.000},{3},{4:0.000},{5:0.000}', $t, ($proc.PrivateMemorySize64 / 1GB), ($proc.WorkingSet64 / 1GB), $proc.Threads.Count, $gm[0], $gm[1])) -Encoding ascii
     $gpuRows = @(Read-GpuUse $proc.Id $t)
     if ($gpuRows.Count) { Add-Content $gpu $gpuRows -Encoding ascii }
     if ($t -ge $nextMap) {
@@ -187,7 +193,7 @@ while (-not $proc.HasExited) {
         $lines = @('base,type,committed_mb,protect')
         foreach ($e in $map) {
             $type = switch ($e[1]) { 0x20000 { 'private' } 0x40000 { 'mapped' } 0x1000000 { 'image' } default { $e[1] } }
-            $lines += ('0x{0:x},{1},{2:0.0},0x{3:x}' -f $e[0], $type, ($e[2] / 1MB), $e[3])
+            $lines += [string]::Format($inv, '0x{0:x},{1},{2:0.0},0x{3:x}', $e[0], $type, ($e[2] / 1MB), $e[3])
         }
         $lines | Set-Content $file -Encoding ascii
     }

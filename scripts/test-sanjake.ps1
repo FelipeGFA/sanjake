@@ -6,8 +6,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'cargo test falhou' }
     $tokens = $null
     $errors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'bin\launch.ps1'), [ref]$tokens, [ref]$errors)
-    if ($errors.Count -gt 0) { throw ("bin\launch.ps1: " + $errors[0].Message) }
+    foreach ($ps in @('bin\launch.ps1', 'scripts\run-benchmark.ps1', 'scripts\benchmark-report.ps1', 'profile_sampler.ps1')) {
+        $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo $ps), [ref]$tokens, [ref]$errors)
+        if ($errors.Count -gt 0) { throw ("${ps}: " + $errors[0].Message) }
+    }
     node --check (Join-Path $repo 'launcher\ui\app.js')
     if ($LASTEXITCODE -ne 0) { throw 'app.js inválido' }
     node --check (Join-Path $repo 'launcher\ui\i18n.js')

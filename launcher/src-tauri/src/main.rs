@@ -16,13 +16,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::Mutex;
+use std::time::Instant;
 use tauri::State;
-use tools::{BenchEntry, ModInfo};
+use tools::{BenchmarkItem, ModInfo};
+
+struct BenchRun {
+    child: Option<Child>,
+    mode: String,
+    route: Option<u32>,
+    tag: String,
+    run_dir: PathBuf,
+    log_file: PathBuf,
+    started: Instant,
+    elapsed_seconds: u64,
+    report: Option<serde_json::Value>,
+    error: Option<String>,
+}
 
 struct Launcher {
     root: PathBuf,
     hardware: Mutex<Option<Hardware>>,
+    bench: Mutex<Option<BenchRun>>,
 }
 
 impl Launcher {
@@ -70,7 +86,34 @@ struct Status {
     benchmark_ready: bool,
     cache_exists: bool,
     settings_exists: bool,
-    benchmark_history: Vec<BenchEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BenchState {
+    running: bool,
+    mode: Option<String>,
+    route: Option<u32>,
+    tag: Option<String>,
+    elapsed_seconds: u64,
+    report: Option<serde_json::Value>,
+    error: Option<String>,
+    log_file: Option<String>,
+}
+
+impl BenchState {
+    fn idle() -> Self {
+        BenchState {
+            running: false,
+            mode: None,
+            route: None,
+            tag: None,
+            elapsed_seconds: 0,
+            report: None,
+            error: None,
+            log_file: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -264,10 +307,10 @@ fn make_status(root: &Path, game_dir: &str, prefs: &BTreeMap<String, String>) ->
         sdl: bin.join("SDL3.dll").is_file() || bin.join("sdl").join("SDL3.dll").is_file(),
         streamline: bin.join("streamline").join("sl.interposer.dll").is_file(),
         shader_count,
-        benchmark_ready: root.join("scripts").join("run-rx6650xt-auto.ps1").is_file(),
+        benchmark_ready: root.join("scripts").join("run-benchmark.ps1").is_file()
+            && root.join("scripts").join("benchmark-report.ps1").is_file(),
         cache_exists: cache_dir.is_dir(),
         settings_exists: data_dir.join("7952987A").join("settings.ini").is_file(),
-        benchmark_history: tools::benchmark_history(root),
     }
 }
 
@@ -422,6 +465,9 @@ fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String>
     if tools::game_running() {
         return Err("O SANJAKE já está em execução.".into());
     }
+    if mode != "normal" {
+        return Err("Modo de inicialização desconhecido.".into());
+    }
     let game_dir = read_game_dir(root);
     let exe = Path::new(game_dir.trim()).join("game_scarlett_master.exe");
     if game_dir.trim().is_empty() || !exe.is_file() {
@@ -431,29 +477,6 @@ fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String>
     if prefs.get("save_backup").map(|s| s.as_str()) == Some("on") {
         let data_dir = resolve_data_root(&prefs);
         let _ = tools::backup_saves(&data_dir, root);
-    }
-    if mode == "benchmark" {
-        let script = root.join("scripts").join("run-rx6650xt-auto.ps1");
-        if !script.is_file() {
-            return Err("scripts\\run-rx6650xt-auto.ps1 não encontrado.".into());
-        }
-        let tag = format!("sanjake-{}", util::stamp_now());
-        util::hidden_command("powershell.exe")
-            .current_dir(root)
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                &script.display().to_string(),
-                "-Tag",
-                &tag,
-                "-CardTimes",
-                "-NoCapture",
-            ])
-            .spawn()
-            .map_err(|e| format!("Não foi possível iniciar o benchmark: {e}"))?;
-        return Ok("Benchmark Series S iniciado (90 s no mundo, CardTimes, sem capturas).".into());
     }
     let script = root.join("bin").join("launch.ps1");
     if !script.is_file() {
@@ -468,6 +491,180 @@ fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String>
     }
     cmd.spawn().map_err(|e| format!("Não foi possível iniciar o jogo: {e}"))?;
     Ok("Jogo iniciado. Acompanhe em logs\\play.log.".into())
+}
+
+fn bench_error_text(e: &str) -> String {
+    let e = e.replace(['\r', '\n'], " ");
+    e.chars().take(300).collect()
+}
+
+fn start_benchmark_run(
+    launcher: &Launcher,
+    mode: &str,
+    route: Option<u32>,
+    duration_seconds: u32,
+    preset: &str,
+) -> Result<BenchState, String> {
+    let root = &launcher.root;
+    if tools::game_running() {
+        return Err("O SANJAKE já está em execução.".into());
+    }
+    let script = root.join("scripts").join("run-benchmark.ps1");
+    let report_script = root.join("scripts").join("benchmark-report.ps1");
+    if !script.is_file() || !report_script.is_file() {
+        return Err("scripts\\run-benchmark.ps1 ou scripts\\benchmark-report.ps1 não encontrado.".into());
+    }
+    let game_dir = read_game_dir(root);
+    let exe = Path::new(game_dir.trim()).join("game_scarlett_master.exe");
+    if game_dir.trim().is_empty() || !exe.is_file() {
+        return Err("Escolha a pasta do jogo com game_scarlett_master.exe antes do benchmark.".into());
+    }
+    let prefs = load_prefs(root);
+    let data_dir = resolve_data_root(&prefs);
+    if mode == "replay" {
+        let Some(route) = route.filter(|&r| tools::benchmark_route_exists(&data_dir, root, r)) else {
+            return Err("Escolha um benchmark gravado para reproduzir.".into());
+        };
+        if route < 1 {
+            return Err("Rota de benchmark inválida.".into());
+        }
+    }
+    let mut bench = launcher.bench.lock().unwrap_or_else(|e| e.into_inner());
+    if bench.as_ref().and_then(|b| b.child.as_ref()).is_some() {
+        return Err("Já existe um benchmark em andamento.".into());
+    }
+    if prefs.get("save_backup").map(|s| s.as_str()) == Some("on") {
+        let _ = tools::backup_saves(&data_dir, root);
+    }
+    let tag = format!("bench-{}", util::stamp_now());
+    let run_dir = root.join("logs").join("benchmark").join(&tag);
+    fs::create_dir_all(&run_dir).map_err(|e| format!("Não foi possível criar {}: {e}", run_dir.display()))?;
+    let report_file = run_dir.join("report.json");
+    // O preset/configuração em vigor fica arquivado junto do resultado.
+    for (name, path) in [
+        ("options.ini", root.join("options.ini")),
+        ("launcher.ini", root.join("launcher.ini")),
+        ("settings.ini", data_dir.join("7952987A").join("settings.ini")),
+    ] {
+        if path.is_file() {
+            let _ = fs::copy(&path, run_dir.join(name));
+        }
+    }
+    let preset_clean: String = preset.replace(['\r', '\n'], " ").chars().take(400).collect();
+    let console = read_console_or_x(root);
+    let script_arg = script.display().to_string();
+    let run_dir_arg = run_dir.display().to_string();
+    let report_arg = report_file.display().to_string();
+    let mut cmd = util::hidden_command("powershell.exe");
+    cmd.current_dir(root);
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &script_arg,
+        "-Mode",
+        mode,
+        "-Tag",
+        &tag,
+        "-Console",
+        &console,
+        "-Preset",
+        &preset_clean,
+        "-RunDir",
+        &run_dir_arg,
+        "-ReportFile",
+        &report_arg,
+    ]);
+    if mode == "record" {
+        let secs = duration_seconds.min(86_400);
+        cmd.args(["-RecordSeconds", &secs.to_string()]);
+    } else if let Some(route) = route {
+        cmd.args(["-Route", &route.to_string()]);
+    }
+    let child = cmd.spawn().map_err(|e| format!("Não foi possível iniciar o benchmark: {e}"))?;
+    let log_file = run_dir.join("report.txt");
+    *bench = Some(BenchRun {
+        child: Some(child),
+        mode: mode.to_string(),
+        route,
+        tag: tag.clone(),
+        run_dir,
+        log_file: log_file.clone(),
+        started: Instant::now(),
+        elapsed_seconds: 0,
+        report: None,
+        error: None,
+    });
+    Ok(BenchState {
+        running: true,
+        mode: Some(mode.to_string()),
+        route,
+        tag: Some(tag),
+        elapsed_seconds: 0,
+        report: None,
+        error: None,
+        log_file: Some(log_file.display().to_string()),
+    })
+}
+
+#[tauri::command]
+fn benchmark_start(launcher: State<'_, Launcher>, duration_seconds: u32, preset: String) -> Result<BenchState, String> {
+    start_benchmark_run(&launcher, "record", None, duration_seconds, &preset)
+}
+
+#[tauri::command]
+fn benchmark_replay(launcher: State<'_, Launcher>, route: u32, preset: String) -> Result<BenchState, String> {
+    start_benchmark_run(&launcher, "replay", Some(route), 0, &preset)
+}
+
+#[tauri::command]
+fn benchmark_list(launcher: State<'_, Launcher>) -> Vec<BenchmarkItem> {
+    let prefs = load_prefs(&launcher.root);
+    tools::benchmark_routes(&resolve_data_root(&prefs), &launcher.root)
+}
+
+#[tauri::command]
+fn benchmark_state(launcher: State<'_, Launcher>) -> BenchState {
+    let mut guard = launcher.bench.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(run) = guard.as_mut() else { return BenchState::idle() };
+    if let Some(child) = run.child.as_mut() {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                run.child = None;
+                run.elapsed_seconds = run.started.elapsed().as_secs();
+                let text = fs::read_to_string(run.run_dir.join("report.json")).ok();
+                match text.and_then(|t| {
+                    let t = t.trim_start_matches('\u{FEFF}');
+                    serde_json::from_str::<serde_json::Value>(t).ok()
+                }) {
+                    Some(report) => run.report = Some(report),
+                    None => {
+                        run.error = Some(format!(
+                            "O benchmark terminou sem gerar o relatório (código {}).",
+                            status.code().map_or_else(|| "?".to_string(), |c| c.to_string())
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {
+                run.elapsed_seconds = run.started.elapsed().as_secs();
+            }
+            Err(e) => {
+                run.error = Some(format!("Não foi possível acompanhar o benchmark: {}", bench_error_text(&e.to_string())));
+            }
+        }
+    }
+    BenchState {
+        running: run.child.is_some(),
+        mode: Some(run.mode.clone()),
+        route: run.route,
+        tag: Some(run.tag.clone()),
+        elapsed_seconds: run.elapsed_seconds,
+        report: run.report.clone(),
+        error: run.error.clone(),
+        log_file: Some(run.log_file.display().to_string()),
+    }
 }
 
 fn open_kind(root: &Path, kind: &str) -> Result<String, String> {
@@ -634,13 +831,17 @@ fn main() {
     let root = find_root();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Launcher { root, hardware: Mutex::new(None) })
+        .manage(Launcher { root, hardware: Mutex::new(None), bench: Mutex::new(None) })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             save_all,
             profile_changes,
             recommendation_changes,
             launch,
+            benchmark_start,
+            benchmark_replay,
+            benchmark_list,
+            benchmark_state,
             open_folder,
             export_logs_zip,
             change_data_dir,

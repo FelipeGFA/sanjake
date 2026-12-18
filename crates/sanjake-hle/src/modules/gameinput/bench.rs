@@ -41,6 +41,11 @@
 //! soon as the world is there (for measuring a build with no hand on the
 //! keys); the menu does not open with their results.
 //!
+//! `SANJAKE_BENCH_AUTO_RECORD=1` starts a recording by itself once the world is
+//! there, and `SANJAKE_BENCH_RECORD_SECONDS=<n>` ends it after n seconds
+//! (`0`: no limit). A recording still going when the title exits is saved on
+//! the way out ([`finish_on_exit`]).
+//!
 //! Which natives do the job, and with which arguments, is Kerosene's
 //! (teleport.cpp, weather.cpp, world.cpp, freecam.cpp: MIT, ACDevkit/Kerosene);
 //! their ids and argument lists are the GTA VI NativeDB's (CC BY 4.0).
@@ -255,24 +260,74 @@ fn runs_asked() -> u32 {
     *ASKED.get_or_init(|| std::env::var("SANJAKE_BENCH_RUNS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// `SANJAKE_BENCH_AUTO_RECORD=1`: start a recording once the world is there.
+fn auto_record_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("SANJAKE_BENCH_AUTO_RECORD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// `SANJAKE_BENCH_RECORD_SECONDS`: how long a recording runs; `0` leaves it with no limit,
+/// and without the variable the menu's own limit stays.
+fn record_limit_from(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim) {
+        None => Some(LONGEST),
+        Some("0") => None,
+        Some(text) => text.parse::<u64>().ok().map(Duration::from_secs).or(Some(LONGEST)),
+    }
+}
+
+fn record_limit() -> Option<Duration> {
+    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| record_limit_from(std::env::var("SANJAKE_BENCH_RECORD_SECONDS").ok().as_deref()))
+}
+
 /// The game frames in a row the world must be there (the player in it, the collision
 /// around him loaded, the picture not faded out) before a run starts by itself.
 const STEADY_FRAMES: u32 = 150;
 
-/// In the tick, with nothing going on: starts the next of the runs `SANJAKE_BENCH_RUNS` asks
-/// for, once the world has been there for [`STEADY_FRAMES`].
+fn world_is_there() -> bool {
+    natives::player().is_some_and(|player| {
+        call(HAS_COLLISION_LOADED_AROUND_ENTITY, &[player[0], player[1]]).is_some_and(|r| r[0] & 0xFF != 0)
+            && !call(IS_SCREEN_FADED_OUT, &[]).is_some_and(|r| r[0] & 0xFF != 0)
+    })
+}
+
+/// In the tick, with nothing going on: starts the auto recording (`SANJAKE_BENCH_AUTO_RECORD`) or
+/// the next of the runs `SANJAKE_BENCH_RUNS` asks for, once the world has been there for
+/// [`STEADY_FRAMES`].
 fn start_by_itself() {
+    if auto_record_asked() {
+        static DONE: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+        static STEADY: AtomicU32 = AtomicU32::new(0);
+        let done = DONE.get_or_init(|| AtomicBool::new(false));
+        if done.load(Relaxed) {
+            return;
+        }
+        if !world_is_there() {
+            STEADY.store(0, Relaxed);
+            return;
+        }
+        if STEADY.fetch_add(1, Relaxed) + 1 < STEADY_FRAMES {
+            return;
+        }
+        STEADY.store(0, Relaxed);
+        done.store(true, Relaxed);
+        match start_record() {
+            Ok(()) => tracing::info!("benchmark: a recording started by itself (SANJAKE_BENCH_AUTO_RECORD)"),
+            Err(why) => tracing::warn!(why, "benchmark: SANJAKE_BENCH_AUTO_RECORD, but no recording can start; none will"),
+        }
+        return;
+    }
     static LEFT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
     static STEADY: AtomicU32 = AtomicU32::new(0);
     let left = LEFT.get_or_init(|| AtomicU32::new(runs_asked()));
     if left.load(Relaxed) == 0 {
         return;
     }
-    let there = natives::player().is_some_and(|player| {
-        call(HAS_COLLISION_LOADED_AROUND_ENTITY, &[player[0], player[1]]).is_some_and(|r| r[0] & 0xFF != 0)
-            && !call(IS_SCREEN_FADED_OUT, &[]).is_some_and(|r| r[0] & 0xFF != 0)
-    });
-    if !there {
+    if !world_is_there() {
         STEADY.store(0, Relaxed);
         return;
     }
@@ -537,7 +592,7 @@ pub(super) fn watch(keys: &[KeyState]) -> bool {
         let note = if let Some(why) = b.failed.take() {
             Some(why)
         } else if mode == RECORDING {
-            (key(VK_STOP) || elapsed >= LONGEST).then(|| recorded(b, b.clock, elapsed))
+            (key(VK_STOP) || record_limit().is_some_and(|limit| elapsed >= limit)).then(|| recorded(b, b.clock, elapsed))
         } else if key(VK_STOP) || key(VK_ESCAPE) {
             tracing::info!(seconds = elapsed.as_secs_f32(), "benchmark: stopped");
             Some(sanjake_core::i18n::text("bench.note.stopped").to_owned())
@@ -594,7 +649,7 @@ pub(super) fn watch(keys: &[KeyState]) -> bool {
         *held(&LAST) = Some(note.clone());
         // Not under our lock: the menu has its own. (Not for runs that start by
         // themselves: the menu would stand in the next one's picture.)
-        if runs_asked() == 0 {
+        if runs_asked() == 0 && !auto_record_asked() {
             crate::settings::show_benchmark(note);
         }
     }
@@ -611,9 +666,11 @@ pub(super) fn pad(first: bool, pad: PadState) -> PadState {
     PadState { left_y: if first && NUDGE.load(Relaxed) { 1.0 } else { 0.0 }, ..PadState::default() }
 }
 
-/// After each present of the title's: the time since the one before, while a ride is shown.
+/// After each present of the title's: the time since the one before, while a ride is shown
+/// (and while a route is recorded, for its result).
 pub(super) fn presented() {
-    if MODE.load(Relaxed) != RUNNING {
+    let mode = MODE.load(Relaxed);
+    if mode != RUNNING && mode != RECORDING {
         return;
     }
     let now = Instant::now();
@@ -621,7 +678,7 @@ pub(super) fn presented() {
     let Some(b) = bench.as_mut() else { return };
     if let Some(before) = b.presented.replace(now) {
         // A route recorded from a standstill stands first: its frames are not the ride's.
-        if b.clock < b.moves_from {
+        if mode == RUNNING && b.clock < b.moves_from {
             return;
         }
         let ms = now.duration_since(before).as_secs_f32() * 1000.0;
@@ -988,6 +1045,24 @@ fn restore() {
     }
 }
 
+/// A run or recording's numbers, in one line a log reader can pick out.
+fn log_result(mode: &str, route: usize, r: &Result_, least: f32, most: f32) {
+    tracing::info!(
+        "BENCH_RESULT mode={} route={} seconds={:.1} frames={} average={:.1} low1={:.1} low01={:.1} least={:.1} most={:.1} median_ms={:.2} p99_ms={:.2}",
+        mode,
+        route,
+        r.seconds,
+        r.frames,
+        r.average,
+        r.low_1,
+        r.low_01,
+        least,
+        most,
+        r.median_ms,
+        r.p99_ms
+    );
+}
+
 /// The recording has ended after `length` of the game's clock (`wall` of the wall's): the
 /// route's file is written. What to say.
 fn recorded(b: &Bench, length: Duration, wall: Duration) -> String {
@@ -1007,6 +1082,9 @@ fn recorded(b: &Bench, length: Duration, wall: Duration) -> String {
     let _ = writeln!(text, "end {}", length.as_micros());
     let path = dir().join(route_name(b.route));
     let written = std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(&path, text));
+    if let Some(r) = result(&b.frames) {
+        log_result("record", b.route + 1, &r, r.least, r.most);
+    }
     match written {
         Ok(()) => {
             tracing::info!(
@@ -1023,6 +1101,26 @@ fn recorded(b: &Bench, length: Duration, wall: Duration) -> String {
             sanjake_core::i18n::format("bench.note.not_written", &[&path.display(), &e])
         }
     }
+}
+
+/// Called once the title's main thread has ended: a recording still going is written, so
+/// quitting the game normally keeps the route.
+pub fn finish_on_exit() {
+    if MODE.load(Relaxed) != RECORDING {
+        return;
+    }
+    let mut bench = held(&BENCH);
+    let Some(b) = bench.as_ref() else {
+        MODE.store(IDLE, Relaxed);
+        return;
+    };
+    let elapsed = b.started.elapsed();
+    tracing::info!(seconds = elapsed.as_secs_f32(), "benchmark: saving the recording as the title exits");
+    let note = recorded(b, b.clock, elapsed);
+    *held(&LAST) = Some(note);
+    *bench = None;
+    MODE.store(IDLE, Relaxed);
+    NUDGE.store(false, Relaxed);
 }
 
 /// A route's frames and its length: `sanjake-benchmark-route 2`, a line `shot <microseconds>
@@ -1201,6 +1299,11 @@ fn finished(b: &Bench) -> String {
         0 => "all".to_owned(),
         n => n.to_string(),
     };
+    let route_num = match RUN_OF.load(Relaxed) {
+        0 => b.route + 1,
+        n => n as usize,
+    };
+    log_result("run", route_num, &r, r.least, r.most);
     let line = format!(
         "{when},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{of}\r\n",
         r.seconds, r.frames, r.average, r.low_1, r.low_01, r.least, r.most, r.median_ms, r.p99_ms
@@ -1257,6 +1360,14 @@ mod curve_tests {
         let vars = [("PATH", "x"), ("SANJAKE_PERF_OVERLAY", "1"), ("SANJAKE_CACHE_DIR", "D:\\cache"), ("SANJAKE_DEFER_LISTS", "1")];
         let text = super::switches(vars.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())));
         assert_eq!(text, "SANJAKE_DEFER_LISTS = 1\r\nSANJAKE_PERF_OVERLAY = 1\r\n");
+    }
+
+    #[test]
+    fn a_record_limit_is_the_menu_default_zero_or_the_seconds_given() {
+        assert_eq!(super::record_limit_from(None), Some(super::LONGEST));
+        assert_eq!(super::record_limit_from(Some("0")), None);
+        assert_eq!(super::record_limit_from(Some("45")), Some(Duration::from_secs(45)));
+        assert_eq!(super::record_limit_from(Some("nonsense")), Some(super::LONGEST));
     }
 
     #[test]

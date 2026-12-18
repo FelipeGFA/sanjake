@@ -21,7 +21,7 @@ A página **Perfis** traz os perfis **Desempenho**, **Equilíbrio** e **Qualidad
 
 ## Suporte e ferramentas
 
-- **Benchmark Series S**: executa `scripts/run-rx6650xt-auto.ps1` com CardTimes, sem capturas e sem XeSS FG, e guarda o histórico dos quatro últimos logs `logs\auto-*.log`.
+- **Benchmark**: em **Suporte → Teste de desempenho e resultados**, **Começar benchmark** inicia o jogo com o preset/console atuais gravando a rota (`SANJAKE_BENCH_AUTO_RECORD`) e fechando ao fim da duração informada (0 = sem limite, até sair). **Reproduzir benchmark** escolhe uma rota gravada no menu suspenso e a reproduz no motor. `scripts\run-benchmark.ps1` usa o `bin\launch.ps1`, coleta quadros, memória e GPU e chama `scripts\benchmark-report.ps1`, que grava `logs\benchmark\<tag>\report.json` e `report.txt`; o resultado aparece no launcher assim que o jogo fecha. As rotas ficam em `%LOCALAPPDATA%\sanjake\data\benchmark\route-*.txt`.
 - **Logs**: abre a pasta `logs` e gera um ZIP de diagnóstico sem o nome de usuário do Windows.
 - **Cache de shaders**: mede o tamanho, abre a pasta e limpa o cache.
 - **Mods DLL/ASI**: liga/desliga o carregamento e mods individualmente na pasta `mods` (renomeando para `.off`).

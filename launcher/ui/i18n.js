@@ -228,6 +228,8 @@ const english = {
   "A mais nova tem o modelo transformer (preset M). A 3.7.20 é o modelo CNN, mais leve nas RTX 20 e 30. Requer a pasta bin\\dlss-<versão> para versões antigas.": "The latest uses a transformer model (preset M). Version 3.7.20 uses a lighter CNN model for RTX 20 and 30 cards. Older versions require bin\\dlss-<version>.",
   "Texturas mais nítidas à distância (AMD, 11 GB ou mais)": "Sharper distant textures (AMD, 11 GB or more)",
   "Ligada: distância das texturas em 1,5, mantendo detalhe mais longe com menos pop-in. Custa um pouco de desempenho.": "Sets texture distance to 1.5 to keep distant details visible and reduce pop-in. Slightly reduces performance.",
+  "Filtragem anisotrópica 16x": "Anisotropic filtering 16x",
+  "Desligada por padrão: a do próprio jogo (2x a 8x). Ligada: chão, ruas e paredes vistos de lado ficam nítidos mais longe. Custa um pouco de desempenho (cerca de 3 a 5% numa RX 7800 XT em 1440p)": "Off by default: the game's own (2x to 8x). On: ground, roads and walls seen at a slant stay sharp further away. Costs some performance (about 3 to 5% on an RX 7800 XT at 1440p)",
   "Estas opções vão para os ajustes do jogo: no jogo, o F10 ainda as muda; o F9 mostra o painel de desempenho.": "These settings also appear in the game. Press F10 to change them or F9 to view performance.",
   "Filtrar opções de qualidade...": "Filter quality settings...",
   "Ajustes experimentais. Alguns valores podem ser ignorados pelo jogo. Mude uma opção de cada vez e volte ao padrão se algo parecer errado.": "Experimental settings. The game may ignore some values. Change one at a time and reset to defaults if anything looks wrong.",

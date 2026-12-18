@@ -77,7 +77,7 @@ const SPECIAL_LABELS = {
     'fr-fr': 'Français', 'de-de': 'Deutsch', 'it-it': 'Italiano', 'pl-pl': 'Polski', 'ru-ru': 'Русский', 'ja-jp': '日本語',
     'ko-kr': '한국어', 'zh-cn': '中文 (简体)', 'zh-tw': '中文 (繁體)',
   },
-  anisotropy: { default: 'Padrão do jogo', '2': '2x', '4': '4x', '8': '8x', '16': '16x (Ligado)' },
+  anisotropy: { default: 'Padrão do jogo', '2': '2x', '4': '4x', '8': '8x', '16': 'Ligado' },
   ds_lightbar: { dynamic: 'Dinâmica', off: 'Desligada', blue: 'Azul', red: 'Vermelho', amber: 'Âmbar', magenta: 'Magenta', white: 'Branco' },
   ds_trigger_strength: { strong: 'Forte', medium: 'Médio', weak: 'Fraco', off: 'Desligado' },
   ds_touchpad: { off: 'Desligado', map: 'Mapa', auto: 'Automático', split: 'Dividido' },
@@ -380,6 +380,8 @@ function applyPipelinesAll(v) {
   setOptionRaw('pipelines_all', v);
   setOptionRaw('pipeline_hold', v === 'on' ? 'all' : 'drawn');
 }
+function getAnisotropy() { return opt('anisotropy', 'default') === '16'; }
+function applyAnisotropy(on) { setOptionRaw('anisotropy', on ? '16' : 'default'); }
 function getAmdTextureDistance() { return opt('amd_texture_distance', 'off') === 'on'; }
 function applyAmdTextureDistance(on) {
   setOptionRaw('amd_texture_distance', on ? 'on' : 'off');
@@ -1221,12 +1223,16 @@ function renderImage(content) {
   const sec = h('section', { class: 'section' });
   sec.append(sectionTitle('Imagem', 'Ajuste o brilho, as cores, os efeitos e o idioma do jogo.'));
   const imageSettingDefs = state.settingsDefs.filter((d) => d.section === 'Imagem');
-  const imageEngineDefs = state.engineDefs.filter((d) => d.section === 'Imagem');
+  const imageEngineDefs = state.engineDefs.filter((d) => d.section === 'Imagem' && d.key !== 'anisotropy');
   renderDefsSection(sec, imageSettingDefs, 'settings');
   // Versão do DLSS
   sec.append(customRow({
     key: 'dlss_version', label: 'Versão do DLSS', hint: 'A mais nova tem o modelo transformer (preset M). A 3.7.20 é o modelo CNN, mais leve nas RTX 20 e 30. Requer a pasta bin\\dlss-<versão> para versões antigas.',
     control: selectControl('dlss_version', ['newest', '310.5.3', '3.7.20'], opt('dlss_version', 'newest'), (v) => mutate(() => setOptionRaw('dlss_version', v))),
+  }));
+  sec.append(customRow({
+    key: 'anisotropy', label: 'Filtragem anisotrópica 16x', hint: 'Desligada por padrão: a do próprio jogo (2x a 8x). Ligada: chão, ruas e paredes vistos de lado ficam nítidos mais longe. Custa um pouco de desempenho (cerca de 3 a 5% numa RX 7800 XT em 1440p)',
+    control: toggleControl(getAnisotropy(), (v) => mutate(() => applyAnisotropy(v))),
   }));
   sec.append(customRow({
     key: 'amd_texture_distance', label: 'Texturas mais nítidas à distância (AMD, 11 GB ou mais)', hint: 'Ligada: distância das texturas em 1,5, mantendo detalhe mais longe com menos pop-in. Custa um pouco de desempenho.',

@@ -6,3 +6,7 @@ crates/sanjake-gpu/src/shader_cache.rs text eol=lf
 patches/*.patch -text
 # The patched sources tools/vendor-ffx-fg-sources.ps1 writes: kept as written.
 crates/sanjake-gpu/ffx/Kits/** -text
+# Linux scripts and documentation stay LF, with executable shell scripts.
+linux/*.sh text eol=lf
+linux/config.example.env text eol=lf
+docs/linux.md text eol=lf

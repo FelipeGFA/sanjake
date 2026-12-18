@@ -235,6 +235,10 @@ pub(crate) fn hide_corner() {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
+pub(crate) fn show_pipeline_progress(panel: Panel) {
+    put_content(Place::Top, Content::Painted(painted::progress(panel)));
+}
+
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
 }
@@ -1280,7 +1284,9 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2,
+                ((14 * height).div_ceil(941) + super::panels::below_small(height)).min(height - f.Height)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

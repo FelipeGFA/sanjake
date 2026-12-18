@@ -6,6 +6,22 @@
 mod canvas;
 mod paint;
 mod small;
+pub(super) use small::HEIGHT as SMALL_HEIGHT;
+mod dashboard;
+use dashboard::paint as dashboard_canvas;
+
+pub(super) fn dashboard(panel: &super::Panel) -> super::Painter {
+    let size = output();
+    let c = dashboard_canvas(panel, size, 324);
+    shows(Arc::new((c.w, c.h, straight(&c.px))), size)
+}
+
+pub(super) fn progress(panel: super::Panel) -> super::Painter {
+    Arc::new(move |w, h| {
+        let c = dashboard_canvas(&panel, (w, h), 416);
+        Some((c.w, c.h, straight(&c.px)))
+    })
+}
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,7 +121,6 @@ impl Recorder {
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
-        let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
@@ -124,10 +139,13 @@ impl Recorder {
             busy: super::perf::busy(),
             vram: crate::host::host()
                 .and_then(|h| h.video_memory_groups())
-                .map(|g| (g[0][1] as f64 / (1u64 << 30) as f64, g[0][0] as f64 / (1u64 << 30) as f64)),
+                .map(|g| {
+                    (
+                        g[0][1] as f64 / (1u64 << 30) as f64,
+                        g[0][0] as f64 / (1u64 << 30) as f64,
+                    )
+                }),
             ram: crate::host::private_resident() as f64 / (1u64 << 30) as f64,
-
-            height,
         }
     }
 }
@@ -160,55 +178,14 @@ fn paint_loop(from: Receiver<Snapshot>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        let mut canvas = small::paint(&s, s.height);
-        // The launcher's dark ground under it, whatever colour the menu's panels have.
-        ground(&mut canvas.px, paint::S_GROUND, 0.86);
+        let size = output();
+        let canvas = small::paint(&s, size.1);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
-        }
-    }
-}
-
-/// One colour under a premultiplied picture, at `strength` (0 to 1).
-fn ground(px: &mut [u8], colour: [f32; 3], strength: f32) {
-    for p in px.chunks_exact_mut(4) {
-        let a = f32::from(p[3]) / 255.0;
-        let under = strength * (1.0 - a);
-        for i in 0..3 {
-            p[i] = (f32::from(p[i]) + under * colour[i]).round().min(255.0) as u8;
-        }
-        p[3] = ((a + under) * 255.0).round() as u8;
-    }
-}
-
-/// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
-/// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
-    // bottom right).
-    let colour = super::panels::background();
-    let rows = px.len() / (w as usize * 4).max(1);
-    for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
-        let s = strength(y).clamp(0.0, 1.0);
-        if s <= 0.0 {
-            continue;
-        }
-        let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
-            let a = f32::from(p[3]) / 255.0;
-            let under = s * (1.0 - a);
-            for i in 0..3 {
-                let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
-            }
-            p[3] = ((a + under) * 255.0).round() as u8;
+            super::show_painted_in_corner(shows(strip, size));
         }
     }
 }
@@ -230,8 +207,7 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 }
 
 /// A painter for the overlay giving `strip`, if it was painted for that output.
-fn shows(strip: Strip) -> super::Painter {
-    let painted_for = output();
+fn shows(strip: Strip, painted_for: (u32, u32)) -> super::Painter {
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
@@ -292,12 +268,8 @@ mod tests {
                 busy: Some(93.0),
                 vram: Some((10.5, 15.0)),
                 ram: 14.2,
-                height: h,
             };
-            let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
+            let canvas = small::paint(&s, h);
             let shown = straight(&canvas.px);
             let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
             let (x0, y0) =

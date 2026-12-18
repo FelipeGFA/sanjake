@@ -306,6 +306,28 @@ pub(crate) fn active() -> bool {
     made().is_some()
 }
 
+/// Whether host ray tracing cannot run: `SANJAKE_RT=off` or a device below tier 1.1. The title's
+/// ray-traced options are then not asked of it (`sanjake-hle::settings`).
+pub(crate) fn unavailable() -> bool {
+    if off() {
+        return true;
+    }
+    static SUPPORT: OnceLock<bool> = OnceLock::new();
+    !*SUPPORT.get_or_init(|| {
+        let Some(host) = host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+    })
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = sanjake_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -818,9 +840,12 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 const C_UPDATE_RESIZED: usize = 52;
 /// Packed index buffers an update took from its structure's full build ([`Kept`]), not decoded.
 const C_DECODES_KEPT: usize = 53;
+/// Updates given no compacted size: their structure is not compacted again and the title asks
+/// none ([`takes_size`]).
+const C_UPDATE_UNSIZED: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 54;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -3943,7 +3968,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // An update leaves its structure as compactable as it was: a compacted one is not
+            // compacted again ([`copied`]).
+            let standing = mapped.as_ref().filter(|_| updating).map(|s| s.8);
+            let compactable = flags & ALLOW_COMPACTION != 0 && standing.unwrap_or(true);
+            let sizes = takes_size(flags, standing, !job.posts.is_empty()) && slots < sized;
+            if updating && !sizes && flags & ALLOW_COMPACTION != 0 {
+                C[C_UPDATE_UNSIZED].fetch_add(1, Ordering::Relaxed);
+            }
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt

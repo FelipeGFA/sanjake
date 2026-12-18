@@ -1,5 +1,5 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active; add-ons default to none unless listed in SANJAKE_OWNED. What
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,18 +141,30 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+fn durable_owned(ids: &str, id: &str) -> bool {
+    !id.is_empty() && ids.split(',').any(|item| item.trim().eq_ignore_ascii_case(id))
+}
+
+#[test]
+fn offline_durables_require_an_exact_nonempty_id() {
+    assert!(!durable_owned("", ""));
+    assert!(!durable_owned("", "ABC"));
+    assert!(!durable_owned("ABCD, DEF", "ABC"));
+    assert!(durable_owned("ABCD, DEF", "def"));
+}
+
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    static IDS: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::env::var("SANJAKE_OWNED").unwrap_or_default());
+    let store_id = text(store_id).unwrap_or_default();
+    let owned = durable_owned(&IDS, &store_id);
+    tracing::info!(%store_id, owned, "store: durable license queried");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

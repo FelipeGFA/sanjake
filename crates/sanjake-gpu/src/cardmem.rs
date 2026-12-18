@@ -334,12 +334,13 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        // The card past its target (but under the OS budget) raises only to
-        // CARD_OVER_MOST and holds there so near textures stay sharp. Once
-        // VRAM use actually exceeds the OS budget (`card_over_budget`), paging
-        // into system RAM causes multi-second hitches / 17 fps collapse, so
-        // allow stepping all the way to MOST_PRESSURE (vodka-rdna 9cd83d0).
-        let card_cap = if s.card_over_budget { MOST_PRESSURE } else { CARD_OVER_MOST };
+        // The card past its target (even past the OS budget) raises only to
+        // CARD_OVER_MOST and holds there so near textures stay sharp; only
+        // the title's pool actually refusing loads raises past it, because a
+        // starved stream pool leaves models and roads out (#3080). Paging is
+        // answered by the cache trims and the other pools' placement, not by
+        // coarsening every texture band.
+        let card_cap = CARD_OVER_MOST;
         let card_pressed = (s.card_over || s.card_over_budget) && self.level < card_cap;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
@@ -810,6 +811,19 @@ mod tests {
         assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    #[test]
+    fn the_card_past_its_budget_thins_far_bands_only_until_the_stream_refuses() {
+        const OVER_BUDGET: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: true };
+        let mut p = Pressure::default();
+        // Past the OS budget with the pool taking what it asks: far and middle bands only,
+        // the nearest band stays whole.
+        assert_eq!(run(&mut p, OVER_BUDGET, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+        // A pool that refuses loads raises it all the way to MOST_PRESSURE.
+        let refusing = Sample { refused: 5, ..OVER_BUDGET };
+        assert_eq!(run(&mut p, refusing, RAISE_FRAMES * (MOST_PRESSURE - CARD_OVER_MOST)), [3, 4]);
     }
 
     #[test]

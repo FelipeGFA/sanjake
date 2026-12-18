@@ -29,6 +29,7 @@ pub(crate) enum Face {
     Names,
     /// Segoe UI: the small performance panel's, as the launcher's window.
     Ui,
+    Brand,
 }
 
 impl Face {
@@ -37,7 +38,7 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
-            Face::Ui => "Segoe UI",
+            Face::Ui | Face::Brand => "Segoe UI",
         }
     }
 }
@@ -46,6 +47,7 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
 }
 
 impl Canvas {
@@ -72,6 +74,37 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    pub(super) fn rounded(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        radius: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let (x, y, w, h) = rect;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let radius = radius.min(w * 0.5).min(h * 0.5);
+        for py in (y.floor() as i32)..((y + h).ceil() as i32) {
+            for px in (x.floor() as i32)..((x + w).ceil() as i32) {
+                let dx = (px as f32 + 0.5 - x - w * 0.5).abs() - (w * 0.5 - radius);
+                let dy = (py as f32 + 0.5 - y - h * 0.5).abs() - (h * 0.5 - radius);
+                let distance = if dx > 0.0 && dy > 0.0 {
+                    dx.hypot(dy)
+                } else {
+                    dx.max(dy)
+                };
+                self.put(
+                    px,
+                    py,
+                    color,
+                    alpha * (0.5 + radius - distance).clamp(0.0, 1.0),
+                );
+            }
+        }
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
@@ -110,6 +143,7 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
@@ -274,8 +308,12 @@ impl Gdi {
                         0,
                         0,
                         0,
-                        weight,
-                        0,
+                        if self.face == Face::Brand {
+                            900
+                        } else {
+                            weight
+                        },
+                        u32::from(self.face == Face::Brand),
                         0,
                         0,
                         u32::from(DEFAULT_CHARSET),

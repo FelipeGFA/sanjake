@@ -152,8 +152,7 @@ pub(crate) fn below_small(height: u32) -> u32 {
     if super::perf::size() != super::perf::Size::Small {
         return 0;
     }
-    // The line's height (22 reference units of a screen 941 high) and a gap of 8.
-    (30.0 * (height as f32 / 941.0).max(0.5) * scale()).ceil() as u32
+    ((super::painted::SMALL_HEIGHT + 8.0) * (height as f32 / 941.0).max(0.5) * scale()).ceil() as u32
 }
 
 /// Where the corner's picture goes: the small performance panel at the middle of the top,

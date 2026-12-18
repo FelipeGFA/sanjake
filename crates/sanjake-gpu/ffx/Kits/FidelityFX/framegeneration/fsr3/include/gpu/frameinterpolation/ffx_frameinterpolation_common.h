@@ -367,7 +367,7 @@ void LoadInpaintedGameFieldMv(FfxFloat32x2 fUv, out VectorFieldEntry vfElement)
     vfElement.fVelocity   = length(vfElement.fMotionVector);
 }
 
-// SANJAKE: the player's car (crates/sanjake-gpu/src/fgcar). Just below the car the
+// SANJAKE: the player's car (crates/larp-gpu/src/fgcar). Just below the car the
 // forward-splatted field has a hole: that road was under the car in one real
 // frame. AMD fills it from the inpainting pyramid, whose coarse levels mix in
 // the car's own still vectors, so the road there moves too slowly in a box

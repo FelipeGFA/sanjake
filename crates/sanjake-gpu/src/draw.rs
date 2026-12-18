@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -8207,8 +8209,7 @@ impl State {
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
-        arguments: u64,
-        count: Option<u64>,
+        records: crate::indirect::Records,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -8272,7 +8273,7 @@ impl State {
             ));
             return false;
         }
-        let len = u64::from(stride) * u64::from(max.max(1));
+        let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
@@ -8287,7 +8288,18 @@ impl State {
             },
             None => None,
         };
+        // Keep the refresh, bounds checks, capture and dispatch on the same record.
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, &records, args.span())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
+        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
+            why("unaligned host argument or count offset");
+            return false;
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -8299,7 +8311,8 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
@@ -9246,7 +9259,7 @@ mod tests {
 
     #[test]
     fn bucket_watch_lookup_matches_full_scan() {
-        let mut picks = Picks::default();
+        let mut picks: Picks = Picks::default();
         let watches = [
             (0x10_0000u64, 0x10_0400u64),
             (0x1F_FF00, 0x20_0200),
@@ -9266,7 +9279,7 @@ mod tests {
         ];
         for changes in &queries {
             let mut got = Vec::new();
-            picks.collect_watched_slots(changes, &mut got);
+            picks.slots_meeting(changes, &mut got);
             got.sort_unstable();
             got.dedup();
             let mut want = Vec::new();
@@ -9282,7 +9295,7 @@ mod tests {
         assert!(picks.take(1).is_some());
         assert!(picks.take(101).is_some());
         let mut after = Vec::new();
-        picks.collect_watched_slots(&[(0x20_0000, 0x20_0100)], &mut after);
+        picks.slots_meeting(&[(0x20_0000, 0x20_0100)], &mut after);
         assert!(after.is_empty(), "removed multi-bucket watch should not match");
     }
 }
@@ -9339,7 +9352,7 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_extra {
     use super::*;
 
     #[test]

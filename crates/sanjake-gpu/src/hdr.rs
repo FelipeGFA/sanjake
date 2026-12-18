@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    IDXGISwapChain4,
 };
 use windows::core::Interface;
 
@@ -144,22 +146,91 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+/// The BT.2020 primaries in the HDR10 metadata's units (ten-thousandths of a unit):
+/// red, green, blue and the white point.
+const BT2020: [[f32; 2]; 4] = [
+    [0.708, 0.292],
+    [0.170, 0.797],
+    [0.131, 0.046],
+    [0.3127, 0.3290],
+];
+
+/// The HDR10 metadata for display luminance `[min, max, max_full_frame]` in nits.
+fn hdr10_metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    let xy = |[x, y]: [f32; 2]| [(x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16];
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(BT2020[0]),
+        GreenPrimary: xy(BT2020[1]),
+        BluePrimary: xy(BT2020[2]),
+        WhitePoint: xy(BT2020[3]),
+        MaxMasteringLuminance: max.round() as u32,
+        MinMasteringLuminance: (min * 10_000.0).round() as u32,
+        MaxContentLightLevel: max.round().min(65_535.0) as u16,
+        MaxFrameAverageLightLevel: max_full.round().min(65_535.0) as u16,
+    }
+}
+
 /// Configures the swap chain color space for HDR10 when `SANJAKE_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`). The metadata
+/// sent matches the display the output was probed on.
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
-    if want_hdr {
-        if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
-        } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+    let info = display_info();
+    let want_hdr = info.is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if let Some(lum) = info.filter(|_| want_hdr) {
+        let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        // SAFETY: a live swap chain.
+        let support = unsafe { swap_chain.CheckColorSpaceSupport(space).unwrap_or(0) };
+        let present = support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0;
+        let ok = present && unsafe { swap_chain.SetColorSpace1(space) }.is_ok();
+        if !ok {
+            // SAFETY: as above.
+            let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
+            HDR_ACTIVE.store(false, Ordering::Relaxed);
+            tracing::warn!(support, "swap chain: cannot show HDR10 (PQ over BT.2020); presenting SDR");
+            return;
         }
+        let metadata = hdr10_metadata(lum);
+        // SAFETY: plain structure bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(&metadata).cast::<u8>(),
+                size_of::<DXGI_HDR_METADATA_HDR10>(),
+            )
+        };
+        // SAFETY: a live swap chain; the metadata lives until the call returns.
+        let told = swap_chain
+            .cast::<IDXGISwapChain4>()
+            .and_then(|c| unsafe { c.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
+        HDR_ACTIVE.store(true, Ordering::Relaxed);
+        tracing::info!(
+            support,
+            max = metadata.MaxMasteringLuminance,
+            min_ten_thousandths = metadata.MinMasteringLuminance,
+            max_frame_average = metadata.MaxFrameAverageLightLevel,
+            metadata = ?told.as_ref().map_err(|e| e.message()),
+            "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+        );
+        return;
+    }
+    // SAFETY: a live swap chain.
+    let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
+    HDR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_names_the_bt2020_primaries_and_the_display_luminance() {
+        let m = hdr10_metadata([0.001, 2015.0, 603.0]);
+        assert_eq!(m.RedPrimary, [35_400, 14_600]);
+        assert_eq!(m.GreenPrimary, [8500, 39_850]);
+        assert_eq!(m.BluePrimary, [6550, 2300]);
+        assert_eq!(m.WhitePoint, [15_635, 16_450]);
+        assert_eq!(m.MaxMasteringLuminance, 2015);
+        assert_eq!(m.MinMasteringLuminance, 10);
+        assert_eq!(m.MaxContentLightLevel, 2015);
+        assert_eq!(m.MaxFrameAverageLightLevel, 603);
     }
 }

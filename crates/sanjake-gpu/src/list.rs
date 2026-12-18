@@ -2603,21 +2603,31 @@ extern "system" fn execute_indirect(
     // The records and the count must lie inside their own buffers: an offset
     // past the end (or one that wraps the address) made the host read memory
     // the buffer does not own.
-    let address = indirect_span(args, stride, max).and_then(|bytes| {
-        crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_address(p as u64, width, offset, bytes))
-    });
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_address(p as u64, width, count_offset, 4));
+    let records = crate::resource::buffer_bytes(arguments).and_then(|(p, width)| {
+        let span = indirect_span(args, stride, max)?;
+        let address = indirect_address(p as u64, width, offset, span)?;
+        Some(crate::indirect::Records {
+            buffer_start: p as u64,
+            address,
+            bytes: u64::from(stride) * u64::from(max.max(1)),
+            counter,
+        })
+    });
+    let valid_arguments = records.is_some();
+    let attempted = records.as_ref().map(|r| r.address);
+    let valid_count = count.is_null() || counter.is_some();
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
+    if let [[kind, ..]] = args
+        && valid_count
+        && let Some(records) = records
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, stride, max), records);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -2625,9 +2635,7 @@ extern "system" fn execute_indirect(
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
+            "indirect signature {args:?}: arguments in a buffer {valid_arguments}, count in a buffer {valid_count}"
         ));
     }
     if ran {
@@ -2652,7 +2660,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?attempted.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

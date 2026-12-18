@@ -1,4 +1,4 @@
-//! Mouse and keyboard as a pad, from `bindings.ini` (`SANJAKE_MNK_BINDINGS`,
+﻿//! Mouse and keyboard as a pad, from `bindings.ini` (`SANJAKE_MNK_BINDINGS`,
 //! the file's path; unset or a file that does not read: off). Ported from
 //! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
 //! pad's buttons, triggers and left stick as the file binds them; the
@@ -1674,7 +1674,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
     // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
-    // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
+    // (hotwiring / lockpicking / fishing), the mouse drives a positional 360Â°
     // virtual right stick that holds its exact angle steady when you stop moving.
     let native_eligible = crate::mouselook::installed()
         && crate::mouselook::menu_or_paused().is_none()
@@ -1746,9 +1746,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         m.last = Some(now);
     }
 
-    // In vehicles, yield driving remaps back to pure 360° WASD Left Stick while
+    // In vehicles, yield driving remaps back to pure 360Â° WASD Left Stick while
     // actively in a two-stick minigame (holding Alt, using I/J/K/L within 1.5 s,
-    // or when the gameplay camera is locked outside Cinematic/scripted driving —
+    // or when the gameplay camera is locked outside Cinematic/scripted driving â€”
     // scripted/cinematic vehicle cameras already pass W/S to left_y in eval_pad).
     let look_keys_held = ui == UiMode::None
         && b.axes[6..10].iter().any(|vks| vks.iter().copied().any(&held));
@@ -2154,12 +2154,12 @@ mod tests {
     // Run in a child so the process-wide store and watcher use a private file.
     #[test]
     fn watch_external_saves() {
-        if std::env::var_os("VODKA_TEST_BINDINGS_CHILD").is_none() {
+        if std::env::var_os("SANJAKE_TEST_BINDINGS_CHILD").is_none() {
             let path = std::env::temp_dir().join(format!("vodka-bindings-{}.ini", std::process::id()));
             save_atomic(&path, "MoveUp = W\n").unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "modules::gameinput::mnk::tests::watch_external_saves"])
-                .env("VODKA_TEST_BINDINGS_CHILD", &path)
+                .env("SANJAKE_TEST_BINDINGS_CHILD", &path)
                 .env("SANJAKE_MNK", "1")
                 .env("SANJAKE_MNK_BINDINGS", &path)
                 .status()
@@ -2168,7 +2168,7 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let path = PathBuf::from(std::env::var_os("VODKA_TEST_BINDINGS_CHILD").unwrap());
+        let path = PathBuf::from(std::env::var_os("SANJAKE_TEST_BINDINGS_CHILD").unwrap());
         assert_eq!(path, PathBuf::from(std::env::var_os("SANJAKE_MNK_BINDINGS").unwrap()));
         assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
         let forward = || load_bindings().unwrap().axes[5].clone();

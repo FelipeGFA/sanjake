@@ -116,7 +116,7 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
 }
 
 #if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_DISTORTION_FIELD)
-// SANJAKE: the player's car (crates/sanjake-gpu/src/fgcar). The distortion field
+// SANJAKE: the player's car (crates/larp-gpu/src/fgcar). The distortion field
 // carries two masks at render size, in levels of a pixel (field * max(width,
 // height)), all under half a pixel so the passes that offset their lookups by
 // the field move none. x is this frame's, y the previous frame's:

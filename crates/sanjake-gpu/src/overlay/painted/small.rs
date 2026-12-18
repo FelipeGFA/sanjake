@@ -15,69 +15,71 @@ pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
 }
 
-/// The small panel: one small line in the launcher's look (Segoe UI, off-white figures after grey
-/// labels, its amber for the rate frame generation shows): the frame rate, then unless hidden the
-/// frame time and the 1 % low, then how busy the card is, its memory and the game's.
+/// Compact two-line card. Optional counters leave the card's width stable while it is visible.
+pub(in crate::overlay) const HEIGHT: f32 = 46.0;
+
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
-    // (text, whether it is a figure, colour); a label that names the figure after it starts a group.
-    let mut parts: Vec<(String, bool, [u8; 3])> = vec![(format!("{:.0}", s.fps), true, S_TEXT), ("fps".into(), false, S_LABEL)];
-    let mut group = |parts: &mut Vec<(String, bool, [u8; 3])>, label: &str, figure: String, colour: [u8; 3]| {
-        parts.push((label.to_owned(), false, S_LABEL));
-        parts.push((figure, true, colour));
-    };
-    if s.generation.0 > 1 {
-        group(&mut parts, "FG", format!("{:.0}", s.screen_fps), S_ACCENT);
-    }
-    if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), true, S_TEXT));
-        parts.push(("ms".into(), false, S_LABEL));
-        if s.counted {
-            group(&mut parts, "1%", format!("{:.0}", s.low1_fps), S_TEXT);
-        }
-    }
-    if let Some(busy) = s.busy {
-        group(&mut parts, "GPU", format!("{busy:.0}%"), S_TEXT);
-    }
-    if let Some((used, budget)) = s.vram {
-        group(&mut parts, "VRAM", format!("{used:.1}/{budget:.0} GB"), S_TEXT);
-    }
-    group(&mut parts, "RAM", format!("{:.1} GB", s.ram), S_TEXT);
-    const GROUPS: [&str; 5] = ["FG", "1%", "GPU", "VRAM", "RAM"];
-    let size = 11.0;
-    let pad = 9.0;
-    let gaps: Vec<f32> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i == 0 {
-                0.0
-            } else if GROUPS.contains(&p.0.as_str()) || (p.1 && !parts[i - 1].1 && !GROUPS.contains(&parts[i - 1].0.as_str())) {
-                12.0
-            } else {
-                4.0
-            }
-        })
-        .collect();
-    // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
-    let h = (22.0 * k).ceil() as u32;
-    let mut c = Canvas::new((1100.0 * k).ceil() as u32, h);
+    let detail = panels::shows(Part::SmallDetail);
+    let width = if detail { 296.0 } else { 246.0 };
+    let mut c = Canvas::new((width * k).ceil() as u32, (HEIGHT * k).ceil() as u32);
     c.k = k;
+    super::paint::card(&mut c);
+
+    let write = |c: &mut Canvas, x: f32, y: f32, size: f32, color, align, text: &str| {
+        c.text(x * k, y * k, size * k, 590, color, 1.0, align, text) / k
+    };
     c.face = super::canvas::Face::Ui;
-    let mut x = pad;
-    for (i, (t, figure, colour)) in parts.iter().enumerate() {
-        x += gaps[i];
-        // (Below 600 the canvas draws in its own face, not the menu's narrow figures.)
-        let weight = if *figure { 590 } else { 400 };
-        x += c.text(x * k, (11.0 - size * 0.66) * k, size * k, weight, *colour, 1.0, Align::Left, t) / k;
+    let rate = format!("{:.0}", s.fps);
+    let rate_w = write(&mut c, 12.0, 4.0, 21.0, S_TEXT, Align::Left, &rate);
+    let unit_x = 13.0 + rate_w;
+    let unit_w = write(&mut c, unit_x, 13.0, 11.0, S_ACCENT, Align::Left, "FPS");
+    if s.generation.0 > 1 {
+        let x = unit_x + unit_w + 4.0;
+        c.rounded(
+            (x * k, 10.0 * k, 58.0 * k, 16.0 * k),
+            5.0 * k,
+            super::paint::S_OK,
+            0.17,
+        );
+        write(
+            &mut c,
+            x + 4.0,
+            10.0,
+            11.0,
+            super::paint::S_OK,
+            Align::Left,
+            &format!("FG ~{:.0}", s.screen_fps),
+        );
     }
-    let w = (((x + pad) * k).ceil() as u32).min(c.w);
-    let mut out = Canvas::new(w, h);
-    out.k = k;
-    for row in 0..h {
-        let from = (row * c.w * 4) as usize;
-        let to = (row * w * 4) as usize;
-        out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
+    if detail {
+        let low = if s.counted {
+            format!("{:.0}", s.low1_fps)
+        } else {
+            "—".into()
+        };
+        write(
+            &mut c,
+            width - 10.0,
+            11.0,
+            11.0,
+            S_TEXT,
+            Align::Right,
+            &format!("{:.1} ms   ·   1% {low}", s.frame_ms),
+        );
     }
-    out
+    let gpu = s.busy.map_or("—".into(), |v| format!("{v:.0}%"));
+    let vram = s.vram.map_or("—".into(), |(used, budget)| {
+        format!("{used:.1}/{budget:.1} GB")
+    });
+    write(
+        &mut c,
+        12.0,
+        29.0,
+        11.0,
+        S_LABEL,
+        Align::Left,
+        &format!("GPU {gpu}    VRAM {vram}    RAM {:.1} GB", s.ram),
+    );
+    c
 }

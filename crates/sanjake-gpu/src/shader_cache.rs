@@ -121,6 +121,8 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(sanjake_shader::emit::host_is_rdna4()),
         u8::from(sanjake_shader::emit::loop_exit()),
         u8::from(sanjake_shader::emit::join_edges()),
+        // Pixel programs read barycentrics from inputs of ours (no `SV_Barycentrics` on the host).
+        u8::from(sanjake_shader::emit::barycentrics_emulated()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
@@ -977,7 +979,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_extra {
     use super::*;
 
     #[test]

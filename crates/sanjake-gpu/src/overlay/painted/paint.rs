@@ -19,14 +19,35 @@ pub(super) struct Snapshot {
     pub(super) busy: Option<f32>,
     pub(super) vram: Option<(f64, f64)>,
     pub(super) ram: f64,
-    pub(super) height: u32,
 }
 
 // The small performance panel's palette, the launcher's: its text, its labels, its accent, its ground.
-pub(super) const S_TEXT: [u8; 3] = [233, 231, 226];
-pub(super) const S_LABEL: [u8; 3] = [163, 168, 174];
-pub(super) const S_ACCENT: [u8; 3] = [240, 164, 60];
-pub(super) const S_GROUND: [f32; 3] = [16.0, 18.0, 20.0];
+pub(super) const S_TEXT: [u8; 3] = [245, 242, 237];
+pub(super) const S_LABEL: [u8; 3] = [168, 166, 178];
+pub(super) const S_ACCENT: [u8; 3] = [255, 121, 72];
+pub(super) const S_GROUND: [u8; 3] = [21, 22, 29];
+pub(super) const S_SURFACE: [u8; 3] = [32, 34, 45];
+pub(super) const S_LINE: [u8; 3] = [73, 71, 85];
+pub(super) const S_OK: [u8; 3] = [95, 224, 161];
+
+pub(super) fn card(c: &mut super::canvas::Canvas) {
+    let (w, h, k) = (c.w as f32, c.h as f32, c.k);
+    let edge = k.max(1.0);
+    let r = 12.0 * k;
+    let panels = super::super::panels::background();
+    let bg = if panels == super::super::panels::COLOURS[0].1 {
+        S_GROUND
+    } else {
+        panels[3].map(|channel| (channel * 0.45) as u8)
+    };
+    c.rounded((0.0, 0.0, w, h), r, S_LINE, 0.52);
+    c.rounded(
+        (edge, edge, w - 2.0 * edge, h - 2.0 * edge),
+        (r - edge).max(0.0),
+        bg,
+        super::super::panels::opacity(),
+    );
+}
 
 // Palette (sRGB 0..255), the settings menu's.
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];

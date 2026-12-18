@@ -727,7 +727,7 @@ fn raise_mode() -> Raise {
             Raise::On => tracing::info!("recording and frame threads: raised to highest as each starts (SANJAKE_RECORD_PRIORITY=off leaves them as made)"),
             Raise::Key => {
                 tracing::info!("recording and frame threads: as made; Ctrl+F8 raises them and puts them back (SANJAKE_RECORD_PRIORITY=key)");
-                sanjake_gpu::overlay::perf::test_row("Threads", "as made (Ctrl+F8)");
+                sanjake_gpu::overlay::perf::test_row("perf.threads", "perf.normal");
             }
         }
         mode
@@ -807,7 +807,7 @@ pub fn priority_key() -> bool {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
     let changed = known.0.iter().filter(|k| set(k.handle as *mut c_void, if raised { PRIORITY_HIGHEST } else { k.made }) != 0).count();
     tracing::info!(raised, changed, known = known.0.len(), "recording and frame threads: priority changed by Ctrl+F8 (SANJAKE_RECORD_PRIORITY=key)");
-    sanjake_gpu::overlay::perf::test_row("Threads", if raised { "RAISED (Ctrl+F8)" } else { "as made (Ctrl+F8)" });
+    sanjake_gpu::overlay::perf::test_row("perf.threads", if raised { "perf.raised" } else { "perf.normal" });
     host!("user32.dll", "MessageBeep": extern "system" fn(u32) -> i32)(if raised { 0x40 } else { 0 });
     true
 }

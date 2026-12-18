@@ -294,6 +294,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1016,6 +1017,21 @@ pub(crate) fn snapshot() -> String {
     text
 }
 
+const RT_SHADOWS: [&str; 4] = ["rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"];
+
+const RT_STRUCTURES: &str = "bvh_quality";
+
+/// Whether the title's ray-traced shadow options follow the host: off unless
+/// `SANJAKE_RT_OFF_TITLE_SHADOWS=0` (read once).
+fn rt_shadows_follow_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_shadows_follow_host_asked(std::env::var("SANJAKE_RT_OFF_TITLE_SHADOWS").ok().as_deref()))
+}
+
+fn rt_shadows_follow_host_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim() == "0")
+}
+
 /// Writes the title's own value of every option of its settings block, as the block carried
 /// them at the title's first apply of this run, to `title-values.ini` beside the settings file:
 /// what `default` stands for in `settings.ini`, for the launcher to show beside "game default"
@@ -1080,6 +1096,32 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    let rt_unavailable = sanjake_gpu::bvh::ray_tracing_unavailable();
+    if rt_shadows_follow_host() && rt_unavailable {
+        let mut off = Vec::new();
+        for key in RT_SHADOWS {
+            let Some(o) = s.opts.iter().find(|o| o.def.key == key) else { continue };
+            if o.written().is_some() {
+                continue;
+            }
+            // SAFETY: the caller's block, writable.
+            unsafe { put(block, o.def.target, 0.0) };
+            off.push(key);
+        }
+        if first && !off.is_empty() {
+            ours.push(format!("{} 0 (host ray tracing off)", off.join(", ")));
+        }
+    }
+    if rt_unavailable
+        && let Some(o) = s.opts.iter().find(|o| o.def.key == RT_STRUCTURES)
+        && o.written().is_none()
+    {
+        // SAFETY: the caller's block, writable.
+        unsafe { put(block, o.def.target, 0.0) };
+        if first {
+            ours.push(format!("{RT_STRUCTURES} 0 (host ray tracing off, nothing builds the structures)"));
         }
     }
     if first {
@@ -1377,5 +1419,30 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn frame_generator_names_mvfg() {
+        let s = SETTINGS.iter().find(|s| s.key == "frame_generator").expect("frame generator");
+        let i = s.choices.iter().position(|c| c.text == "mvfg").expect("mvfg choice");
+        assert_eq!(s.choices[i].value, 6.0);
+        assert_eq!(parse(s, "mvfg"), Some(Some(i)));
+        assert_eq!(parse(s, "6"), Some(Some(i)));
+        for (text, value) in [("dlss", 1.0), ("fsr", 2.0), ("xess", 5.0)] {
+            let i = s.choices.iter().position(|c| c.text == text && c.value == value).expect(text);
+            assert_eq!(parse(s, text), Some(Some(i)));
+        }
+    }
+
+    #[test]
+    fn rt_shadow_follow_host_reads_off_only_from_zero() {
+        assert!(super::rt_shadows_follow_host_asked(None));
+        assert!(super::rt_shadows_follow_host_asked(Some("1")));
+        assert!(!super::rt_shadows_follow_host_asked(Some("0")));
+        assert!(!super::rt_shadows_follow_host_asked(Some(" 0 ")));
+        for key in super::RT_SHADOWS {
+            assert!(SETTINGS.iter().any(|s| s.key == key), "{key}");
+        }
+        assert!(SETTINGS.iter().any(|s| s.key == super::RT_STRUCTURES));
     }
 }

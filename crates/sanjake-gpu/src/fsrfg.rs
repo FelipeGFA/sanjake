@@ -838,7 +838,9 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
-        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        // Between the letterbox bars of a cutscene. Read on the picture shown: the colour without the
+        // interface has the scene under the last rows of the bars, which the title's last draw covers.
+        let rect = crate::fgbars::rect(list, f.picture, f.size);
         let mut handle = self.handle;
         let mut distortion = f.distortion.map(|field| RegisterDistortion {
             header: Header::new(REGISTER_DISTORTION),
@@ -918,6 +920,8 @@ impl Context {
         if onto {
             return Ok(());
         }
+        // FidelityFX writes only inside `rect`: the bars keep the picture's own rows.
+        crate::fgbars::copy_bars(list, f.picture, f.output, rect, f.size);
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let (transfer, luminance) = transfer_and_luminance(f.format);

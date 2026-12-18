@@ -990,6 +990,71 @@ fn promotion_preserves_duplicates_in_submission_only() {
     }
 }
 
+fn steal_largest_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SANJAKE_THIN_LARGEST")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Removes from `ready` the pending recording with the most remaining words
+/// when `largest` is set; ties keep submission order. Otherwise the first
+/// queued pending in submission order is taken. `pending` is unchanged.
+fn steal_pending(pending: &[Arc<Recording>], ready: &mut ReadyQueue, largest: bool) -> Option<Arc<Recording>> {
+    let mut best: Option<(usize, u64)> = None;
+    for rec in pending {
+        let words = rec.remaining_words.load(Relaxed);
+        if largest && best.is_some_and(|(_, most)| words <= most) {
+            continue;
+        }
+        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            best = Some((pos, words));
+            if !largest {
+                break;
+            }
+        }
+    }
+    best.and_then(|(pos, _)| ready.queue.remove(pos))
+}
+
+#[test]
+fn stealing_prefers_the_largest_queued_pending_and_keeps_order() {
+    let make = |words| {
+        let rec = Arc::new(Recording::new(0));
+        rec.remaining_words.store(words, Relaxed);
+        rec
+    };
+    let (a, b, c, d, other) = (make(10), make(90), make(50), make(50), make(70));
+    let pending = [a.clone(), b.clone(), c.clone(), d.clone()];
+    let mut queue = ReadyQueue {
+        queue: [a.clone(), c.clone(), d.clone(), other.clone()].into(),
+        idle: 0,
+    };
+    // `b` is being translated already (not queued): take the next largest.
+    let first = steal_pending(&pending, &mut queue, true).unwrap();
+    assert!(Arc::ptr_eq(&first, &c), "largest queued first");
+    let second = steal_pending(&pending, &mut queue, true).unwrap();
+    assert!(Arc::ptr_eq(&second, &d), "tie follows submission order");
+    let third = steal_pending(&pending, &mut queue, true).unwrap();
+    assert!(Arc::ptr_eq(&third, &a));
+    assert!(steal_pending(&pending, &mut queue, true).is_none());
+    assert_eq!(queue.queue.len(), 1);
+    assert!(Arc::ptr_eq(&queue.queue[0], &other));
+    assert_eq!(
+        pending.iter().map(|r| Arc::as_ptr(r)).collect::<Vec<_>>(),
+        vec![Arc::as_ptr(&a), Arc::as_ptr(&b), Arc::as_ptr(&c), Arc::as_ptr(&d)]
+    );
+
+    let mut queue = ReadyQueue {
+        queue: [c.clone(), a.clone(), d.clone()].into(),
+        idle: 0,
+    };
+    let first = steal_pending(&pending, &mut queue, false).unwrap();
+    assert!(Arc::ptr_eq(&first, &a), "off keeps submission order");
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1071,14 +1136,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
             let claimed = {
                 let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.queue.remove(pos);
-                        break;
-                    }
-                }
-                found
+                steal_pending(&pending, &mut ready, steal_largest_enabled())
             };
             if let Some(rec) = claimed {
                 rec.run_guarded();

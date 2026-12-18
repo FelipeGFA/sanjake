@@ -155,6 +155,11 @@ pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, m
     crate::rt::copied(list, dest, source, mode);
 }
 
+/// Whether host ray tracing cannot run (`SANJAKE_RT=off` or a device below tier 1.1).
+pub fn ray_tracing_unavailable() -> bool {
+    crate::rt::unavailable()
+}
+
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`
 /// bytes, a host buffer's card address (`crate::rt::block`); the title's own function (`title`)
 /// makes it without host ray tracing, or where no buffer could be made.

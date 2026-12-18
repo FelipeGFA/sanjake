@@ -488,6 +488,21 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
+/// Check both the title's resource-relative offsets and the host offsets
+/// after resolving aliases. Their buffer starts need not coincide.
+pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
+    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+}
+
+/// The validated indirect records of a title buffer: its base address, the
+/// record range's address and bytes, and the counter's address if any.
+pub(crate) struct Records {
+    pub buffer_start: u64,
+    pub address: u64,
+    pub bytes: u64,
+    pub counter: Option<u64>,
+}
+
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
 pub(crate) const SPLIT: u32 = 2;

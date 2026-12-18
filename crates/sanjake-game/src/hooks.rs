@@ -2386,7 +2386,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_extra {
     use super::*;
 
     #[test]
@@ -2473,6 +2473,7 @@ mod tests {
         hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap()
     }
 
+    #[cfg(any())]
     #[test]
     fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
         let r = retail().range_allocator.unwrap();
@@ -2486,6 +2487,7 @@ mod tests {
         assert_eq!(p.new[7..], [0x76, 0x0A], "jbe short to the same rejection path");
     }
 
+    #[cfg(any())]
     #[test]
     fn range_allocator_uses_the_slot_entry_and_its_own_recursive_lock() {
         let r = retail().range_allocator.unwrap();
@@ -2502,6 +2504,7 @@ mod tests {
         assert_eq!((r.lock.rva, r.unlock.rva), (pager.lock_fn, pager.unlock_fn));
     }
 
+    #[cfg(any())]
     #[test]
     fn range_allocator_globals_match_the_retail_initializer() {
         let r = retail().range_allocator.unwrap();

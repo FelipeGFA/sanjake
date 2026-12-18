@@ -279,6 +279,7 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
+    use sanjake_core::i18n::text;
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
@@ -286,8 +287,8 @@ mod sampler {
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 36;
-    const GRAPH: usize = COLUMNS as usize * 4;
+    const COLUMNS: u16 = 44;
+    const GRAPH: usize = 144;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
@@ -423,7 +424,26 @@ mod sampler {
             s.last_frame = frame_now;
         }
         let panel = s.panel(now, cur_size == Size::Full);
-        super::super::show_in_corner(panel);
+        static PAINTER: OnceLock<std::sync::mpsc::Sender<(u32, Panel)>> = OnceLock::new();
+        let painter = PAINTER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(u32, Panel)>();
+            std::thread::spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(next) = rx.try_recv() {
+                        job = next;
+                    }
+                    let picture = super::super::painted::dashboard(&job.1);
+                    let _held = lock();
+                    if toggles() == job.0 {
+                        super::super::show_painted_in_corner(picture);
+                    }
+                }
+            });
+            tx
+        });
+        if let Err(e) = painter.send((t, panel)) {
+            super::super::show_in_corner(e.0.1);
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -624,20 +644,6 @@ mod sampler {
         bytes as f64 / f64::from(1u32 << 30)
     }
 
-    fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
-        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
-        let used = gb(used);
-        let usage = match target.map(gb) {
-            Some(target) => {
-                // Keep both figures within four columns, even on cards over 99 GB.
-                let precision = usize::from(used.max(target) < 99.95);
-                format!("used {used:.precision$}  target {target:.precision$} GB")
-            }
-            None => format!("used {used:.1} GB"),
-        };
-        [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
-    }
-
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
     /// else MB.
     fn size(bytes: u64) -> String {
@@ -667,7 +673,7 @@ mod sampler {
 
     /// The rate frame generation presents at, in the head; and ray tracing,
     /// the layer's upscaler and frame generation while they run.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = [95, 224, 161];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -691,7 +697,7 @@ mod sampler {
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push((sanjake_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
+            parts.push((text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
@@ -706,13 +712,13 @@ mod sampler {
         rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, (sanjake_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+            parts.insert(at, (text("perf.unnamed_vram"), unnamed, UNNAMED));
         }
         let min_row = if full { 16 << 20 } else { ROW_LEAST };
         let small: u64 = parts.iter().filter(|p| p.1 < min_row).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= min_row);
         if small > 0 {
-            parts.push((sanjake_core::i18n::text("perf.smaller_pools"), small, OTHER));
+            parts.push((text("perf.smaller_pools"), small, OTHER));
         }
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
@@ -725,7 +731,7 @@ mod sampler {
         if full {
             let host_total = a.total(Place::Pc);
             if host_total > 0 {
-                rows.push(line("PC POOLS", size(host_total), Tone::Dim));
+                rows.push(line(text("perf.pools"), size(host_total), Tone::Dim));
             }
         }
     }
@@ -764,53 +770,38 @@ mod sampler {
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
+                let after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
+                head.push(span(after, "FPS", Tone::Dim));
                 if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
+                    let shown = format!("FG ~{shown:.0}");
+                    head.push(span(after + 4, shown, Tone::Rgb(GENERATED)));
                 }
-                head.push(span(after, "fps", Tone::Dim));
                 head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
+                head.push(span(3, "FPS", Tone::Dim));
             }
-            // The PC and the card: the processor with the process's private
-            // memory in the PC's physical memory and the frame time; the
-            // memory installed with the share of it in use and its use; the
-            // card with how busy it was in the frame line's last second and
-            // its own memory in use; and the time since the start.
-            let mut rows = Vec::new();
+            let section = |name: &str| Row { band: Band::Title, spans: vec![span(0, name, Tone::Heading)] };
+            let mode = text(if full { "menu.choice.full" } else { "look.perf.medium" }).to_uppercase();
+            let mut rows = vec![Row {
+                band: Band::Title,
+                spans: vec![span(0, "SANJAKE", Tone::Heading), right(format!("F9    {mode}"), Tone::Rgb([255, 178, 107]))],
+            }];
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
-            rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(crate::host::private_resident()))));
-            if let Some((load, used, installed)) = ram() {
-                let total = format!("{:.0} GB RAM", gb(installed));
-                rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
-            }
-            if let Some(name) = gpu_name() {
-                let figures = [
-                    (!busy.is_nan()).then(|| format!("{busy:.0}%")),
-                    groups.map(|g| format!("{:.1} GB", gb(g[0][1]))),
-                ];
-                rows.push(device(name, figures.into_iter().flatten().collect::<Vec<_>>().join("  ")));
-            }
             // The build the panel is drawn by, embedded by `build.rs`: a bug
             // report can name the version the player saw (issue #427).
             rows.push(line(
-                sanjake_core::i18n::text("perf.version"),
-                option_env!("SANJAKE_VERSION").unwrap_or("source"),
+                text("perf.version"),
+                option_env!("SANJAKE_VERSION").unwrap_or_else(|| text("perf.source")),
                 Tone::Dim,
             ));
             if let Some(session) = session() {
-                rows.push(line(sanjake_core::i18n::text("perf.session"), session, Tone::Value));
+                rows.push(line(text("perf.session"), session, Tone::Value));
             }
             if let Some((label, value)) = super::TEST.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                rows.push(line(&label, value, Tone::Fixed));
+                rows.push(line(text(&label), format!("{} (Ctrl+F8)", text(&value)), Tone::Fixed));
             }
             rows.push(Row { band: Band::Head, spans: head });
             // The frames' times, a bar each, the top of the graph the
@@ -842,38 +833,55 @@ mod sampler {
                 slowest[..k].iter().sum::<f32>() / k as f32
             };
             if slowest.len() >= LOWS_LEAST {
-                rows.push(line(sanjake_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(sanjake_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(sanjake_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+                rows.push(line(text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
+                rows.push(line(text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
+                rows.push(line(text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
                 if full {
+                    let mid = slowest.len() / 2;
+                    let median = (slowest[mid] + slowest[(slowest.len() - 1) / 2]) * 0.5;
                     let avg_ms = self.minute_ms / slowest.len() as f32;
                     let p95 = slowest[(slowest.len() as f32 * 0.05) as usize];
                     let p99 = slowest[(slowest.len() as f32 * 0.01) as usize];
                     let hitches_60 = slowest.iter().take_while(|&&ms| ms >= 60.0).count();
-                    rows.push(line("AVG / MED", format!("{avg_ms:.1} / {median:.1} ms"), Tone::Value));
+                    rows.push(line(text("perf.avg"), format!("{avg_ms:.1} / {median:.1} ms"), Tone::Value));
                     rows.push(line("P95 / P99", format!("{p95:.1} / {p99:.1} ms"), Tone::Value));
                     let h_tone = if hitches_60 > 0 { Tone::Fixed } else { Tone::Rgb(GENERATED) };
-                    rows.push(line("HITCH >=60ms", format!("{hitches_60} / min"), h_tone));
+                    rows.push(line(text("perf.hitch"), hitches_60.to_string(), h_tone));
                 }
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
-                    rows.push(line(sanjake_core::i18n::text(key), "-", Tone::Dim));
+                    rows.push(line(text(key), "-", Tone::Dim));
                 }
             }
             if full {
-                rows.push(line("DRAWS / FRAME", format!("{}", self.draws_per_frame), Tone::Value));
+                rows.push(section(text("perf.render")));
+                rows.push(line(text("perf.draws"), format!("{}", self.draws_per_frame), Tone::Value));
                 let pressure = crate::cardmem::pressure_level();
                 let p_tone = if pressure >= 2 { Tone::Fixed } else if pressure == 1 { Tone::Value } else { Tone::Rgb(GENERATED) };
-                rows.push(line("STREAM PRESSURE", format!("level {pressure} / 4"), p_tone));
+                rows.push(line(text("perf.pressure"), format!("{pressure} / {}", crate::cardmem::MOST_PRESSURE), p_tone));
                 let frame_no = crate::frame::current();
                 let presents_no = PRESENTS.load(Ordering::Relaxed);
-                rows.push(line("FRAME / PRES", format!("{frame_no} / {presents_no}"), Tone::Dim));
-                let thin_str = if crate::list::thin::on() { "ON (Demand)" } else { "OFF" };
-                rows.push(line("THIN LISTS", thin_str, Tone::Value));
+                rows.push(line(text("perf.presents"), format!("{frame_no} / {presents_no}"), Tone::Dim));
+                let thin_str = if crate::list::thin::on() { text("perf.demand") } else { text("menu.choice.off") };
+                rows.push(line(text("perf.thin"), thin_str, Tone::Value));
+            }
+            rows.push(section(text("perf.system")));
+            rows.push(device(cpu_name(), "CPU".into()));
+            if let Some((load, used, installed)) = ram() {
+                let total = format!("{:.0} GB RAM", gb(installed));
+                rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
+            }
+            {
+                let name = gpu_name().unwrap_or("GPU");
+                let figures = [
+                    (!busy.is_nan()).then(|| format!("{busy:.0}%")),
+                    groups.map(|g| format!("{:.1} GB", gb(g[0][1]))),
+                ];
+                rows.push(device(name, figures.into_iter().flatten().collect::<Vec<_>>().join("  ")));
             }
             // The card's last second, from the frame line.
             if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+                rows.push(line(text("perf.copy"), format!("{copied:.0} MB"), Tone::Value));
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
@@ -881,20 +889,21 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line(text("perf.ram"), format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = groups {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                rows.push(line(text("perf.vram"), format!("{:.1}/{:.1}/{:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1], full);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
-                        sanjake_core::i18n::text("perf.shared"),
+                        text("perf.shared"),
                         format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
                         over(g[1]),
                     ));
                 }
             }
+            rows.push(section(text("perf.graphics")));
             // Ray tracing: on while the host builds the title's structures
             // (the title builds its top level every frame while it traces),
             // idle while host ray tracing is set up but built nothing in the
@@ -905,7 +914,7 @@ mod sampler {
                 (false, true) => ("perf.rt_idle", Tone::Dim),
                 (false, false) => ("menu.choice.off", Tone::Dim),
             };
-            rows.push(line("RT", sanjake_core::i18n::text(rt), rt_tone));
+            rows.push(line("RT", text(rt), rt_tone));
             // The upscaler: while the title's upscaler dispatches reached
             // the layer in the last second, the one of the last (FSR with
             // the version AMD's runtime runs), its mode and its render and
@@ -916,7 +925,7 @@ mod sampler {
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
-                _ => sanjake_core::i18n::text("perf.title_own").to_owned(),
+                _ => text("perf.title_own").to_owned(),
             };
             let told = crate::dlss::told();
             let (upscaler, upscaler_tone) = match told {
@@ -924,15 +933,15 @@ mod sampler {
                 crate::dlss::OWN => (named(told), Tone::Value),
                 _ => (named(told), Tone::Dim),
             };
-            rows.push(line(sanjake_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
+            rows.push(line(text("perf.upscaler"), upscaler, upscaler_tone));
             if upscaling && rw > 0 && ow > 0 {
                 let ratio = f64::from(ow) / f64::from(rw);
                 let mode = match mode_key(rw, ow) {
-                    Some(key) => format!("{} {ratio:.2}x", sanjake_core::i18n::text(key)),
+                    Some(key) => format!("{} {ratio:.2}x", text(key)),
                     None => format!("{ratio:.2}x"),
                 };
-                rows.push(line(sanjake_core::i18n::text("perf.mode"), mode, Tone::Value));
-                rows.push(line(sanjake_core::i18n::text("perf.resolution"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
+                rows.push(line(text("perf.mode"), mode, Tone::Value));
+                rows.push(line(text("perf.resolution"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             // Frame generation: the generator that generates now, its
             // version (FSR's as AMD's runtime named it for the context it
@@ -946,45 +955,48 @@ mod sampler {
                 // Intel's swap chain presents, but another generator is named in the menu: nothing
                 // generates in this run (the one named takes over at the next start).
                 _ if crate::xefg::presents() && !crate::xefg::generating_named() => {
-                    ("off (restart to switch from XeSS)".to_owned(), Tone::Dim)
+                    (text("perf.restart").to_owned(), Tone::Dim)
                 }
                 // Named in the menu with its frame generation off.
                 _ if crate::xefg::presents() && !crate::xefg::by_variable() && crate::dlssfg::asked_count() == 0 => {
-                    (sanjake_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim)
+                    (text("menu.choice.off").to_owned(), Tone::Dim)
                 }
-                _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
+                _ if crate::xefg::presents() => (text("perf.xess").to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
                 }
-                _ => (sanjake_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
+                Some(crate::dlssfg::Generator::Mvfg) if each > 0 => {
+                    (format!("MVFG {}x", each + 1), Tone::Rgb(GENERATED))
+                }
+                _ => (text("menu.choice.off").to_owned(), Tone::Dim),
             };
-            rows.push(line(sanjake_core::i18n::text("perf.frame_gen"), fg, fg_tone));
+            rows.push(line(text("perf.frame_gen"), fg, fg_tone));
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             {
                 use crate::antilag::State;
                 match crate::antilag::status() {
                     Some((State::On, paced)) => {
-                        rows.push(line("ANTI-LAG 2", format!("{} ({paced})", sanjake_core::i18n::text("menu.choice.on")), Tone::Value))
+                        rows.push(line("ANTI-LAG 2", format!("{} ({paced})", text("menu.choice.on")), Tone::Value))
                     }
-                    Some((State::Paused, _)) => rows.push(line("ANTI-LAG 2", "paused (frame gen)", Tone::Dim)),
-                    Some((State::Unavailable, _)) => rows.push(line("ANTI-LAG 2", "not available (driver)", Tone::Dim)),
-                    Some((State::Waiting, _)) => rows.push(line("ANTI-LAG 2", "waiting", Tone::Dim)),
-                    None => rows.push(line("ANTI-LAG 2", sanjake_core::i18n::text("menu.choice.off"), Tone::Dim)),
+                    Some((State::Paused, _)) => rows.push(line("ANTI-LAG 2", text("perf.paused"), Tone::Dim)),
+                    Some((State::Unavailable, _)) => rows.push(line("ANTI-LAG 2", text("perf.driver"), Tone::Dim)),
+                    Some((State::Waiting, _)) => rows.push(line("ANTI-LAG 2", text("perf.waiting"), Tone::Dim)),
+                    None => rows.push(line("ANTI-LAG 2", text("menu.choice.off"), Tone::Dim)),
                 }
             }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(sanjake_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            rows.push(line(text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if full {
-                rows.push(line("PSO MADE/LOAD", format!("{made} / {loaded}"), Tone::Dim));
+                rows.push(line(text("perf.pso"), format!("{made} / {loaded}"), Tone::Dim));
             }
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
-                    sanjake_core::i18n::text("perf.compiling"),
+                    text("perf.compiling"),
                     sanjake_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));

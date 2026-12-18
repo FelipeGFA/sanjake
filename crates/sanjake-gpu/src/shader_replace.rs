@@ -305,6 +305,7 @@ fn folder() -> Result<PathBuf, String> {
 /// update only adds and overwrites files, so their `.dxil` can still be in
 /// an installed folder; skipping them by name keeps the translation in use.
 /// Take a name out of this list when a fixed replacement comes back.
+/// `SANJAKE_ALLOW_RETIRED_SHADERS=1` lets them load again for an A/B test.
 const RETIRED: &[&str] = &[
     // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
     "adc5c689b0552cc2.mesh",
@@ -337,6 +338,19 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+/// Whether the retired replacements load: on unless `SANJAKE_ALLOW_RETIRED_SHADERS` is
+/// `0`, `off`, `false` or `no`. The hand-written graphics-stage replacements are what
+/// keep tiled lighting and foliage fast here; translating them in their place halved
+/// the frame rate on RDNA 2. The lighting defect was `SANJAKE_WIDE_TILES`, not these.
+fn allow_retired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| retired_allowed_asked(std::env::var("SANJAKE_ALLOW_RETIRED_SHADERS").ok().as_deref()))
+}
+
+fn retired_allowed_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -354,7 +368,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             let variant = dir.join("diagnostics").join(path.file_name().unwrap_or_default());
             if variant.is_file() { variant } else { path }
         };
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| !allow_retired() && retired(n)) {
             tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
             continue;
         }
@@ -371,7 +385,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         // A retired replacement's declaration goes with it, unsaid: its `.dxil` was said above.
-        if retired(name) {
+        if !allow_retired() && retired(name) {
             continue;
         }
         let declared = key(name, ".views").ok_or_else(|| {
@@ -995,6 +1009,30 @@ mod tests {
     use super::{ReplacementHash, key, retired};
 
     #[test]
+    fn retired_replacements_match_whole_names_only() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("3592426e3e9142d8.compute.dxil"));
+        assert!(!retired("b58eb3ca6ee46427.compute.views"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn retired_shaders_load_by_default_and_off_only_by_an_explicit_no() {
+        use super::retired_allowed_asked;
+        assert!(retired_allowed_asked(None));
+        assert!(retired_allowed_asked(Some("1")));
+        assert!(retired_allowed_asked(Some("on")));
+        for off in ["0", "off", " 0 ", "false", "no", "NO"] {
+            assert!(!retired_allowed_asked(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
     fn sun_tile_requires_the_native_raw_table() {
         use super::{Binding, ROOT_CBV_SPACE, SLOT_TABLES, binds_table, sun_tile};
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
@@ -1009,19 +1047,6 @@ mod tests {
         assert!(!binds_table(&[Binding { structure: true, ..table }]));
         assert!(!binds_table(&[Binding { space: ROOT_CBV_SPACE + 1, ..table }]));
         assert!(!binds_table(&[Binding { kind: 7, ..table }]));
-    }
-
-    #[test]
-    fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
-        assert!(retired("6697dff15287e544.compute.dxil"));
-        assert!(retired("3592426e3e9142d8.compute.dxil"));
-        assert!(retired("b58eb3ca6ee46427.compute.views"));
-        assert!(!retired("6697dff15287e544.pixel.dxil"));
-        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
-        assert!(!retired("0000caed66eea3b1.compute.dxil"));
     }
 
     #[test]

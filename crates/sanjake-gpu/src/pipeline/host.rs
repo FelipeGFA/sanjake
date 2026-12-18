@@ -1375,12 +1375,30 @@ impl HostPipeline {
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
         }
+        // A pixel shader translated without barycentrics (no `SV_Barycentrics` on the host)
+        // reads inputs of ours in their place, which a title vertex shader does not write: a
+        // geometry stage writes them (`sanjake_shader::emit::barycentric_gs`). Triangles only.
+        let mut bary_gs = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && let (Some(vs), Some(ps)) = (
+                dxils.first().and_then(|o| o.as_deref()),
+                dxils.get(1).and_then(|o| o.as_deref()),
+            )
+            && sanjake_shader::emit::reads_emulated_barycentrics(ps)
+        {
+            match sanjake_shader::emit::barycentric_gs(vs, ps) {
+                Ok(gs) => bary_gs = Some(gs),
+                Err(e) => tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made"),
+            }
+        }
+        let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: stage_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1413,9 +1431,14 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage or zero-GS rectangle expansion
         // has a name of its own on disk; the others keep theirs.
+        let gs_kind = if bary_gs.is_some() {
+            "graphics barycentrics"
+        } else {
+            "graphics rectangles"
+        };
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
-                "graphics rectangles",
+                gs_kind,
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,

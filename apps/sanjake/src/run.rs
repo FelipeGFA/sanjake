@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "gi_ultra.rs"]
+mod gi_ultra;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -22,12 +25,25 @@ pub fn run(
     sanjake_hle::modules::lifecycle::wait_for_previous();
     let cfg = sanjake_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = sanjake_loader::prepare(&original)?;
+    let mut prepared = sanjake_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = sanjake_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+
+    // Patch only the loader's private copy. The original hash selects the
+    // supported image, and both ends of the table must be file-backed.
+    if hash.as_str() == gi_ultra::BUILD {
+        let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
+        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
+        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
+        if table.is_some_and(gi_ultra::repair) {
+            tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
+        } else {
+            tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
+        }
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -245,6 +261,19 @@ options: {}
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    let density = |key| match std::env::var(key).as_deref() {
+        Ok("50") => Some(0.5),
+        Ok("75") => Some(0.75),
+        _ => None,
+    };
+    let crowd = density("SANJAKE_CROWD_DENSITY");
+    let traffic = density("SANJAKE_TRAFFIC_DENSITY");
+    if crowd.is_some() || traffic.is_some() {
+        crate::hooks::population(&hash, image.base());
+        sanjake_hle::population::set_crowd(crowd);
+        sanjake_hle::population::set_traffic(traffic);
+        tracing::info!(crowd = %sanjake_hle::population::crowd_status(), traffic = %sanjake_hle::population::traffic_status(), "population");
+    }
     crate::hooks::camera_turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());

@@ -98,7 +98,7 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
     return ffxMax(fFade.x, fFade.y);
 }
 
-// SANJAKE: the player's car (crates/sanjake-gpu/src/fgcar). Our disocclusion pass
+// SANJAKE: the player's car (crates/larp-gpu/src/fgcar). Our disocclusion pass
 // writes each channel as n / 255, n = 16 * validity (0 to 15) + the shadow
 // zone's weight (1 to 14; 0 or 15 none): validity eases from both frames to one
 // next to the car, and the zone marks where the car's shadow can fall. Read

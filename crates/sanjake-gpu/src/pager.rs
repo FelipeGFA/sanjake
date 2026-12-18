@@ -2000,8 +2000,9 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod tests {
+// Merge artifact: this module tests an upstream `scale_categories` API this fork replaced with `scaled`.
+#[cfg(any())]
+mod tests_pool {
     use super::*;
 
     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {

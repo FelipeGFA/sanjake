@@ -2114,7 +2114,7 @@ fn progress() {
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+                crate::overlay::show_pipeline_progress(progress_panel(made, of));
             }
         }
     });
@@ -2135,27 +2135,26 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
         super::blobs::MADE.load(std::sync::atomic::Ordering::Relaxed),
     );
     let from_cache = loaded > 0 && loaded * 2 >= made_blobs.max(1);
-    let title = if from_cache { "Loading pipelines from the cache" } else { sanjake_core::i18n::text("overlay.compiling_pipelines") };
-    let hint: &str = if from_cache {
-        "From the cache: quick, nothing is compiled."
+    let title = sanjake_core::i18n::text(if from_cache {
+        "overlay.loading_pipelines"
     } else {
-        "Compiled once; after an update 15+ minutes."
-    };
+        "overlay.compiling_pipelines"
+    });
     let count = format!("{made} / {of}");
     let count_w = sanjake_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = (u128::from(made.min(of)) * u128::from(u16::MAX))
+        .checked_div(u128::from(of)).map_or(u16::MAX, |share| share as u16);
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
-                band: Band::Plain,
+                band: Band::Title,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }] },
+            Row { band: Band::Meter { parts: vec![(filled, [255, 121, 72])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
 }

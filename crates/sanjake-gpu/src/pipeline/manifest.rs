@@ -695,12 +695,12 @@ mod tests {
             "SANJAKE_KEEP_WORLD_LOAD", "SANJAKE_QUAD_PREWARM", "SANJAKE_QUAD_VARIANT_WAIT", "SANJAKE_PIPELINE_BLOBS_MEMORY_MB",
             "SANJAKE_PIPELINE_WAIT_MS", "SANJAKE_PIPELINE_HOLD_PRIORITY", "SANJAKE_WORKER_STACK_MB", "SANJAKE_LOG",
             "SANJAKE_LOG_FILE", "SANJAKE_CARD_TIMES", "SANJAKE_WARM_MANIFEST", "SANJAKE_HIDE_PIPELINE_BANNER",
-            "SANJAKE_GAME_LANGUAGE", "SANJAKE_WEATHER_FIX", "SANJAKE_VSYNC", "SANJAKE_NO_TEARING", "sanjake_log", "PATH", "LARPX",
-            "SANJAKE_SHADER_REPLACE", "VKD3D_CONFIG", "SANJAKE_PRELOADX", "Larp_Pipeline_Blobs",
+            "SANJAKE_GAME_LANGUAGE", "SANJAKE_WEATHER_FIX", "SANJAKE_VSYNC", "SANJAKE_NO_TEARING", "sanjake_log", "PATH", "SANJAKEX",
+            "SANJAKE_SHADER_REPLACE", "VKD3D_CONFIG", "SANJAKE_PRELOADX", "Sanjake_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"SANJAKE_PRELOADX"[..], b"SANJAKE_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(names, [&b"SANJAKE_PRELOADX"[..], b"SANJAKE_SHADER_REPLACE", b"Sanjake_Pipeline_Blobs", b"VKD3D_CONFIG"]);
     }
 
     #[test]
@@ -714,7 +714,7 @@ mod tests {
         };
         for key in [
             "SANJAKE_NO_TEARING", "SANJAKE_PERF_OVERLAY", "SANJAKE_OVERLAY_THEME", "SANJAKE_DLSS_PRESET",
-            "SANJAKE_XESS_FG", "Larp_Input_Script", "SANJAKE_PROMPTS", "SANJAKE_MNK_BINDINGS", "SANJAKE_DS_TRIGGERS",
+            "SANJAKE_XESS_FG", "Sanjake_Input_Script", "SANJAKE_PROMPTS", "SANJAKE_MNK_BINDINGS", "SANJAKE_DS_TRIGGERS",
             "SANJAKE_DS_TRIGGER_STRENGTH", "SANJAKE_DS_TRIGGER_RUMBLE", "SANJAKE_DS_HAPTICS", "SANJAKE_DS_LIGHTBAR",
             "SANJAKE_DS_TOUCHPAD", "SANJAKE_DS_SDL", "SANJAKE_OWNED", "SANJAKE_DSTORAGE_CACHE_GB", "SANJAKE_SUBRENDER_WORKERS",
             "SANJAKE_ASYNC_COMPUTE",

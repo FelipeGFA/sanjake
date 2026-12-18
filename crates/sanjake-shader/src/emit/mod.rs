@@ -108,6 +108,7 @@ mod widen_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rule_names, rules_for};
 pub mod sites;
+mod bary_gs;
 mod container;
 mod counted;
 mod f16native;
@@ -141,9 +142,12 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4,
-    host_max_wave, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled, defer_pixel_discards,
+    heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4, host_max_wave, host_nvidia,
+    host_uses_wave32, set_emulate_barycentrics, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

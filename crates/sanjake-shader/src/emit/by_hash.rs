@@ -52,25 +52,97 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// Whether a [`WideTile`] program writes the tile lists or reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TileRole {
+    Writer,
+    Reader,
+}
+
+/// A tile-list program whose coordinate word [`crate::wide_tiles`] widens: its role
+/// and its [`Code`] rule.
+pub(crate) struct WideTile {
+    pub role: TileRole,
+    pub code: Code,
+}
+
+/// The tile-list writers and readers.
+pub(crate) const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
-pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+// Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
+// The 3x3 temporal search uses all four projected taps even when only store zero
+// survives. Reuse the existing s96 (half = 1, full = 0). As in #1285, the
+// v_nop at 0x114 can set SCC before 0x118 replaces it. The next writer after
+// the loop index is at 0x1e0, before its reader at 0x1e8. Preserve s74 and
+// the loop back-edge. This experiment leaves the one/four-store split intact.
+const WATER_TAPS: &[Code] = &[
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[0x8F59_8160], // s_lshl_b32 s89, s96, 1
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d8,
+        to: 0x1dc,
+        every_host: true,
+        words: &[0x9302_594A], // s_mul_i32 s2, s74, s89
+    },
+];
+
+fn water_taps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SANJAKE_WATER_TAPS").ok().as_deref() == Some("1"))
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+fn water_tap_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WATER_TAPS
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
+}
+
+/// The rules of [`CODE`] (and [`WATER_TAPS`]) for a program's GFX10 code as stored, on this
+/// host, in the table's order: a program may have several, each a stretch of its own.
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    CODE.iter()
+        .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| (r.every_host || super::host_uses_wave32()) && switched_on(r.len, r.fnv))
+        .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(wide_tiles_for(len, fnv))
+}
+
+/// The wide-tile rules of a program of `len` bytes and FNV-1a `fnv`, while
+/// [`crate::wide_tiles::enabled`] is on.
+pub(crate) fn wide_tiles_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let on = crate::wide_tiles::enabled();
+    WIDE_TILES.iter().map(|t| &t.code).filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
+/// The role of the program in `code` in the tile lists, if it is one of [`WIDE_TILES`].
+pub(crate) fn wide_tile_role(code: &[u8]) -> Option<TileRole> {
+    let (len, fnv) = (code.len(), code_key(code));
+    WIDE_TILES.iter().find(|t| t.code.len == len && t.code.fnv == fnv).map(|t| t.role)
+}
+
+fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -79,12 +151,77 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     }
 }
 
+/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
+/// this host.
+pub(crate) fn replace_code(code: &mut [u8]) {
+    let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+}
+
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
 /// [`Code`] rule.
 pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// The reflections' temporal resolves (CS_TemporalResolve2_Opaque_FrameStatistics
+/// 71883e40620a567a and TemporalResolve1_Alpha 34992f2b65a789a5), by the length and FNV-1a of
+/// their code: their [`CODE`] rules and [`LDS_BYTES`] entries give their cache of reflection
+/// texels the room full-resolution reflections read (`global_illumination_quality` ultra), and
+/// hold only while [`gi_reflect_fix`] is on.
+pub(super) const GI_REFLECT: [(usize, u64); 2] = [(8512, 0x425f_4f8e_ab8c_7578), (9728, 0x4a91_3b36_d8c4_f41d)];
+
+/// Whether the reflections' temporal resolves get the cache their reads at full resolution
+/// need ([`GI_REFLECT`]): on unless `SANJAKE_GI_REFLECT_FIX` is `0`, `off` or `false` (read
+/// once). Each of the two programs' cache keys takes its rules ([`rules_for`]), so the switch
+/// changes those two keys and no other.
+pub fn gi_reflect_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GI_REFLECT_FIX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_reflect_fix_asked(std::env::var("SANJAKE_GI_REFLECT_FIX").ok().as_deref()))
+}
+
+/// A `SANJAKE_GI_REFLECT_FIX` value: off for `0`, `off` or `false` (any case, the spaces around
+/// it left out), on for anything else or none.
+pub(super) fn gi_reflect_fix_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`gi_reflect_fix`], for its thread only.
+    pub(super) static TEST_GI_REFLECT_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the rules by code of the program of `len` bytes and FNV-1a `fnv` hold: all of them
+/// but those [`gi_reflect_fix`] turns off.
+pub(super) fn switched_on(len: usize, fnv: u64) -> bool {
+    !GI_REFLECT.contains(&(len, fnv)) || gi_reflect_fix()
+}
+
+/// Group memory a program's replaced code takes beyond what its header allocates, by the same
+/// key as [`CODE`] (length and FNV-1a of the code as stored): (length, FNV-1a, bytes).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// The group memory [`LDS_BYTES`] gives the program of `len` bytes and FNV-1a `fnv`, if it
+/// holds.
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2).filter(|_| switched_on(len, fnv))
+}
+
+/// The group memory, in bytes, of the compute program of `code` (its GFX10 code as stored) and
+/// header `cs`: [`LDS_BYTES`]' where it names the program, else the header's.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    // (the FNV only of a code of a length the table has)
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -508,18 +645,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
+    // (`NativeProgram::patched_code`), on this host; and its group memory ([`LDS_BYTES`])
     let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
+    if let Some(p) = &program {
+        any |= feed_code(&mut f, p.code.len(), code_key(&p.code));
     }
     // [`TABLE`], by the code's key
     let r = rules(&c);
@@ -669,6 +798,33 @@ pub fn rule_names(container: &[u8]) -> Vec<String> {
     names
 }
 
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = feed_replacements(f, code_rules_for(len, fnv));
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
+}
+
+fn feed_replacements(f: &mut Feed, rules: impl Iterator<Item = &'static Code>) -> bool {
+    let mut any = false;
+    for rule in rules {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    any
+}
+
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
 pub(super) struct Feed(blake3::Hasher);
@@ -715,6 +871,9 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod reflection_tests;
 
 #[cfg(test)]
 mod loops_open_tests {
@@ -824,5 +983,57 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wide_tile_tests {
+    use super::*;
+
+    #[test]
+    fn writers_and_readers_are_paired_in_the_table() {
+        let writers = WIDE_TILES.iter().filter(|t| t.role == TileRole::Writer).count();
+        let readers = WIDE_TILES.iter().filter(|t| t.role == TileRole::Reader).count();
+        assert_eq!((writers, readers), (2, 34));
+        let mut seen = std::collections::HashSet::new();
+        for t in WIDE_TILES {
+            let r = &t.code;
+            assert!(r.every_host, "{:x}", r.fnv);
+            assert_eq!((r.from % 4, r.to % 4), (0, 0), "{:x}", r.fnv);
+            assert!(r.from < r.to && r.to <= r.len, "{:x}", r.fnv);
+            assert_eq!(r.to, r.from + 4 * r.words.len(), "{:x}", r.fnv);
+            assert!(seen.insert((t.role, r.len, r.fnv, r.from, r.to)), "{:x} at {:#x}", r.fnv, r.from);
+        }
+    }
+
+    #[test]
+    fn the_switch_keys_only_the_listed_programs() {
+        let run = |len: usize, fnv: u64| {
+            let mut f = Feed(blake3::Hasher::new());
+            feed_code(&mut f, len, fnv);
+            f.0.finalize()
+        };
+        let digest = |on: bool, len: usize, fnv: u64| {
+            if on {
+                run(len, fnv)
+            } else {
+                crate::wide_tiles::without(|| run(len, fnv))
+            }
+        };
+        let default_on = crate::wide_tiles::enabled();
+        for t in WIDE_TILES {
+            let (len, fnv) = (t.code.len, t.code.fnv);
+            let listed = code_rules_for(len, fnv).filter(|r| r.len == len && r.fnv == fnv).count() > 0;
+            assert_eq!(listed, default_on, "{fnv:x}");
+            let (on, off) = (digest(true, len, fnv), digest(false, len, fnv));
+            if default_on {
+                assert_ne!(on, off, "{fnv:x}: wide tiles not keyed");
+            } else {
+                assert_eq!(on, off, "{fnv:x}");
+            }
+        }
+        // Another program of the same length keeps its key either way.
+        let (len, fnv) = (WIDE_TILES[0].code.len, WIDE_TILES[0].code.fnv ^ 1);
+        assert_eq!(digest(true, len, fnv), digest(false, len, fnv));
     }
 }

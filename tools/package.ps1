@@ -14,7 +14,7 @@
 
   Usage:  cargo build --release -p sanjake
           launcher\build.cmd build
-          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out dist\SANJAKE -Version v0.0.1 -FetchDeps
+          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out dist\SANJAKE -Version v0.1.1 -FetchDeps
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Out,

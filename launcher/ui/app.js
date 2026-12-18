@@ -1,9 +1,11 @@
 // SANJAKE - launcher Tauri + HTML.
 // Toda a interface é construída a partir do estado lido pelo backend (options.ini,
 // settings.ini, bindings.ini, launcher.ini, launcher-ui.ini e hardware).
+import { locale, setLocale, t, translateError } from './i18n.js';
+
 const T = window.__TAURI__;
-const invoke = (cmd, args) => T.core.invoke(cmd, args);
-const dialogOpen = (opts) => T.dialog.open(opts);
+const invoke = (cmd, args) => T.core.invoke(cmd, args).catch(error => { throw translateError(error); });
+const dialogOpen = (opts) => T.dialog.open({ ...opts, title: t(opts.title) });
 const getWindow = () => T.window.getCurrentWindow();
 
 const ICONS = {
@@ -165,7 +167,7 @@ function h(tag, props, ...children) {
     for (const [k, v] of Object.entries(props)) {
       if (v === undefined || v === null || v === false) continue;
       if (k === 'class') node.className = v;
-      else if (k === 'text') node.textContent = v;
+      else if (k === 'text') node.textContent = t(v);
       else if (k === 'html') node.innerHTML = v;
       else if (k === 'value') node.value = v;
       else if (k === 'checked') node.checked = !!v;
@@ -173,12 +175,12 @@ function h(tag, props, ...children) {
       else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
       else if (k === 'dataset') Object.assign(node.dataset, v);
       else if (v === true) node.setAttribute(k, '');
-      else node.setAttribute(k, v);
+      else node.setAttribute(k, ['title', 'aria-label', 'placeholder'].includes(k) ? t(v) : v);
     }
   }
   for (const child of children.flat(Infinity)) {
     if (child === null || child === undefined || child === false) continue;
-    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+    node.append(child.nodeType ? child : document.createTextNode(t(String(child))));
   }
   return node;
 }
@@ -206,7 +208,7 @@ function confirmModal({ title, message, lines = [], confirmLabel = 'Aplicar', ca
     if (lines.length) {
       const ul = h('ul', { class: 'modal-list' });
       for (const line of lines) ul.append(h('li', null, line));
-      body.append(h('details', null, h('summary', null, 'Ver alterações (' + lines.length + ')'), ul));
+      body.append(h('details', null, h('summary', null, t('Ver alterações (') + lines.length + ')'), ul));
     }
     const foot = h('div', { class: 'modal-foot' });
     if (!cancelHidden) foot.append(h('button', { class: 'btn ghost', onclick: () => close(false) }, cancelLabel));
@@ -233,7 +235,7 @@ const pref = (k, fb = '') => (k in state.prefs ? state.prefs[k] : fb);
 function consoleLabel(c) { return c === 's' ? 'Xbox Series S' : 'Xbox Series X'; }
 function fmtBytes(bytes) {
   if (bytes == null) return '';
-  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2).replace('.', ',') + ' GB';
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' GB';
   return Math.max(0, Math.round(bytes / 1024 / 1024)) + ' MB';
 }
 function labelFor(key, value, choices) {
@@ -561,7 +563,7 @@ async function saveNow(showToast = false) {
       return true;
     } catch (e) {
       const msg = typeof e === 'string' ? e : (e && e.message ? e.message : String(e));
-      toast('Não foi possível salvar: ' + msg, 'err');
+      toast(t('Não foi possível salvar: ') + msg, 'err');
       return false;
     }
   })();
@@ -589,6 +591,16 @@ function bootDOM() {
   const titlebar = h('header', { class: 'titlebar', 'data-tauri-drag-region': true },
     brand, h('nav', { class: 'nav', id: 'nav', 'aria-label': 'Navegação principal' }),
     h('div', { class: 'win-controls' },
+      h('select', {
+        class: 'language', 'aria-label': 'Idioma do launcher', title: 'Idioma do launcher',
+        onchange: (event) => {
+          setLocale(event.target.value);
+          bootDOM();
+          setPage(currentPage);
+          document.querySelector('.language').focus();
+        },
+      }, h('option', { value: 'pt-BR', selected: locale === 'pt-BR' }, 'Português (BR)'),
+         h('option', { value: 'en', selected: locale === 'en' }, 'English')),
       h('button', { class: 'win-btn', title: 'Minimizar', 'aria-label': 'Minimizar', html: ICONS.min, onclick: () => { try { getWindow().minimize(); } catch {} } }),
       h('button', { class: 'win-btn', title: 'Maximizar ou restaurar', 'aria-label': 'Maximizar', html: ICONS.max, onclick: () => { try { getWindow().toggleMaximize(); } catch {} } }),
       h('button', { class: 'win-btn close', title: 'Fechar', 'aria-label': 'Fechar', html: ICONS.close, onclick: () => { try { getWindow().close(); } catch {} } }),
@@ -606,6 +618,8 @@ function bootDOM() {
   const workspace = h('div', { class: 'workspace' }, titlebar, viewport, footer);
   app.append(h('div', { class: 'app' }, workspace));
   // modal + toast roots fora do grid
+  document.getElementById('toastRoot')?.remove();
+  document.getElementById('modalRoot')?.remove();
   document.body.append(h('div', { id: 'modalRoot' }), h('div', { id: 'toastRoot', class: 'toast-root', 'aria-live': 'polite' }));
 
   const nav = document.getElementById('nav');
@@ -642,9 +656,9 @@ function updateFooter() {
   else if (gameRunning) { text = 'Jogo em execução'; dotCls = 'ok'; }
   else if (ok) { text = 'Jogo localizado'; dotCls = 'ok'; }
   else { text = state.status?.sanjakeExe ? 'Escolha a pasta do jogo' : 'Instalação incompleta'; dotCls = 'bad'; }
-  statusEl.textContent = text;
+  statusEl.textContent = t(text);
   dot.className = 'dot ' + dotCls;
-  folder.textContent = dirty ? 'Salvamento automático pendente' : 'As alterações são salvas automaticamente.';
+  folder.textContent = t(dirty ? 'Salvamento automático pendente' : 'As alterações são salvas automaticamente.');
   folder.title = state.gameDir || '';
 }
 
@@ -654,12 +668,12 @@ function updatePlayButton() {
   clear(btn);
   if (gameRunning) {
     btn.className = 'btn danger btn-lg';
-    btn.append(icon('stop'), 'Encerrar');
-    btn.title = 'Fecha o jogo aberto (o progresso não salvo se perde)';
+    btn.append(icon('stop'), t('Encerrar'));
+    btn.title = t('Fecha o jogo aberto (o progresso não salvo se perde)');
   } else {
     btn.className = 'btn primary btn-lg';
-    btn.append(icon(isReady() ? 'play' : 'folder'), isReady() ? 'Jogar' : 'Ver pendência');
-    btn.title = isReady() ? 'Abrir o jogo' : 'Ver o que falta para jogar';
+    btn.append(icon(isReady() ? 'play' : 'folder'), t(isReady() ? 'Jogar' : 'Ver pendência'));
+    btn.title = t(isReady() ? 'Abrir o jogo' : 'Ver o que falta para jogar');
   }
 }
 
@@ -716,7 +730,7 @@ function toggleControl(checked, onChange, onLabel = 'Ligado', offLabel = 'Deslig
     }
     btn.classList.toggle('on', next);
     btn.setAttribute('aria-checked', String(next));
-    txt.textContent = next ? onLabel : offLabel;
+    txt.textContent = t(next ? onLabel : offLabel);
   });
   return h('span', { class: 'switch-wrap' }, txt, btn);
 }
@@ -748,7 +762,7 @@ function sliderControl(key, choices, current, onChange, defaultChoice) {
   };
   const apply = (i) => {
     const v = steps[i];
-    valueText.textContent = labelFor(key, v, choices);
+    valueText.textContent = t(labelFor(key, v, choices));
     showDefault(v !== defVal);
     onChange(v);
   };
@@ -759,7 +773,7 @@ function sliderControl(key, choices, current, onChange, defaultChoice) {
       type: 'button', class: 'btn-mini', title: 'Voltar ao padrão',
       onclick: () => {
         if (defVal !== 'default' && steps.includes(defVal)) range.value = String(steps.indexOf(defVal));
-        valueText.textContent = defVal === 'default' ? 'Padrão' : labelFor(key, defVal, choices);
+        valueText.textContent = t(defVal === 'default' ? 'Padrão' : labelFor(key, defVal, choices));
         showDefault(false);
         onChange(defVal);
       },
@@ -798,10 +812,10 @@ function rowNode({ key, label, hint, control, compact = false, disabled = false,
   );
   row.dataset.key = key || '';
   for (const field of row.querySelectorAll('select, input, [role="switch"], [role="group"]')) {
-    field.setAttribute('aria-label', label);
+    field.setAttribute('aria-label', t(label));
     if (disabled && 'disabled' in field) field.disabled = true;
   }
-  row.dataset.search = `${searchKey || key || ''} ${label || ''} ${hint || ''}`.toLowerCase();
+  row.dataset.search = `${searchKey || key || ''} ${t(label || '')} ${t(hint || '')}`.toLowerCase();
   return row;
 }
 
@@ -912,7 +926,7 @@ function renderOverview(content) {
       h('h1', null, title), h('p', null, note), action)));
   if (!ready && !missing && state.gameDir) content.append(banner(state.status?.gameExeState === 'empty'
     ? 'O arquivo do jogo está vazio. Verifique se a instalação terminou.'
-    : 'Não encontrei o jogo em ' + state.gameDir + '. Escolha a pasta que contém o executável.', 'warn'));
+    : t('Não encontrei o jogo em ') + state.gameDir + t('. Escolha a pasta que contém o executável.'), 'warn'));
   if (lastLaunchError) content.append(banner(lastLaunchError, 'warn'));
   const shortcuts = [
     ['wand', 'Ajustar para este PC', 'Veja a sugestão antes de aplicar.', recommendNow],
@@ -986,9 +1000,9 @@ function renderStatus(content) {
   if (hw().hasNvidia) grid.append(statusCard('NVIDIA DLSS', st.dlss ? (st.dlssRr ? 'ok' : 'warn') : 'warn', st.dlss ? (st.dlssRr ? 'encontrado' : 'sem Ray Reconstruction') : 'ausente (opcional)'));
   grid.append(statusCard('Intel XeSS (geração de quadros)', st.xess ? 'ok' : 'warn', st.xess ? 'encontrado' : 'ausente (opcional)'));
   grid.append(statusCard('SDL3 (outros controles)', st.sdl ? 'ok' : 'warn', st.sdl ? 'encontrado' : 'ausente (opcional)'));
-  const cacheEl = h('span', { class: 'status-val', 'data-cache-size': '1' }, cacheBytes == null ? 'Medindo...' : fmtBytes(cacheBytes));
+  const cacheEl = h('span', { class: 'status-val', 'data-cache-size': '1' }, cacheBytes == null ? t('Medindo...') : fmtBytes(cacheBytes));
   grid.append(h('div', { class: 'status-card' }, h('span', { class: 'status-left' }, h('span', { class: 'dot ok' }), h('span', { class: 'status-name' }, 'Cache de shaders')), cacheEl));
-  if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? ' · desatualizado' : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
+  if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? t(' · desatualizado') : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
   if (hwd.gpu) grid.prepend(statusCard('Placa de vídeo', 'ok', hwd.gpu));
   stSec.append(h('details', { open: !isReady() }, h('summary', null, 'Verificar instalação e componentes'), grid));
   content.append(stSec);
@@ -998,7 +1012,7 @@ function renderStatus(content) {
   }
 }
 function updateCacheLabels() {
-  document.querySelectorAll('[data-cache-size]').forEach((el) => { el.textContent = cacheBytes == null ? 'Medindo...' : fmtBytes(cacheBytes); });
+  document.querySelectorAll('[data-cache-size]').forEach((el) => { el.textContent = cacheBytes == null ? t('Medindo...') : fmtBytes(cacheBytes); });
 }
 function profileCard(name, sub, ico) {
   const active = lastProfile === name;
@@ -1078,7 +1092,7 @@ function folderCard() {
     h('div', { class: 'folder-hint' }, 'Use Procurar para escolher a pasta onde está o arquivo game_scarlett_master.exe.'),
     input,
   );
-  card.dataset.search = 'pasta do jogo game_dir folder game_scarlett_master.exe';
+  card.dataset.search = 'game folder pasta do jogo game_dir folder game_scarlett_master.exe';
   return card;
 }
 
@@ -1102,7 +1116,7 @@ function renderGame(content) {
   const displays = hw().displays || [];
   if (displays.length > 1) {
     const monVals = ['primary', ...displays.map((d) => d.device)];
-    const monLabels = ['Principal (o que o Windows escolhe)', ...displays.map((d, i) => `Monitor ${i + 1}: ${d.width} × ${d.height}, ${d.hz} Hz${d.primary ? ' (principal)' : ''}`)];
+    const monLabels = ['Principal (o que o Windows escolhe)', ...displays.map((d, i) => `Monitor ${i + 1}: ${d.width} × ${d.height}, ${d.hz} Hz${d.primary ? t(' (principal)') : ''}`)];
     const cur = opt('monitor', 'primary');
     const wrap = h('div', { class: 'segmented' });
     // select com rótulos próprios
@@ -1179,7 +1193,7 @@ function renderGame(content) {
   for (const pack of state.storePacks) {
     const cur = opt(pack.key, 'off') === 'on';
     storeList.append(customRow({
-      key: pack.key, label: pack.label, hint: pack.hint + ` Store ID: ${pack.id}`,
+      key: pack.key, label: pack.label, hint: t(pack.hint) + ` Store ID: ${pack.id}`,
       control: toggleControl(cur, (v) => mutate(() => setOptionRaw(pack.key, v ? 'on' : 'off'))),
     }));
   }
@@ -1294,7 +1308,7 @@ function renderGpu(content) {
 
 function renderShaders(content) {
   const st = state.status || {};
-  content.append(banner(`${st.shaderCount || 0} arquivos DXIL instalados em bin\\shader-replace. Alterações podem exigir recompilação.`));
+  content.append(banner(locale === 'en' ? `${st.shaderCount || 0} DXIL files installed in bin\\shader-replace. Changes may require recompilation.` : `${st.shaderCount || 0} arquivos DXIL instalados em bin\\shader-replace. Alterações podem exigir recompilação.`));
   const sec = h('section', { class: 'section' });
   sec.append(sectionTitle('Shaders', 'Os shaders controlam como a imagem é desenhada. Use esta área para corrigir problemas gráficos.'));
   renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Shaders'), 'engine');
@@ -1336,7 +1350,7 @@ function renderControls(content) {
       const v = inp.value.trim();
       if (!validateBindingValue(v)) {
         inp.classList.add('invalid');
-        toast(`${label}: tecla inválida. Use letras, dígitos, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, setas ou Mouse1–Mouse5.`, 'err');
+        toast(locale === 'en' ? `${t(label)}: invalid key. Use letters, digits, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, arrow keys or Mouse1–Mouse5.` : `${label}: tecla inválida. Use letras, dígitos, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, setas ou Mouse1–Mouse5.`, 'err');
         return;
       }
       inp.classList.remove('invalid');
@@ -1366,7 +1380,7 @@ function renderTools(content) {
       const outcome = e.reason === 'WORLD_OK' ? 'Concluído' : e.reason === 'EXITED' ? 'Encerrado' : e.reason === 'TIMEOUT' ? 'Tempo esgotado' : e.reason;
       list.append(h('div', { class: 'bench-item' },
         h('span', { class: 'when' }, e.name),
-        h('span', null, `${e.world || '?'} s no mundo  /  ${e.elapsed || '?'} s no total`),
+        h('span', null, locale === 'en' ? `${e.world || "?"} s in world  /  ${e.elapsed || "?"} s total` : `${e.world || '?'} s no mundo  /  ${e.elapsed || '?'} s no total`),
         h('span', { class: 'bench-outcome ' + (e.reason === 'WORLD_OK' ? 'ok' : 'warn') }, outcome),
       ));
     }
@@ -1431,7 +1445,7 @@ function renderTools(content) {
   grid.append(h('div', { class: 'tool-card' },
     h('div', { class: 'tool-title' }, 'Cache de shaders'),
     h('div', { class: 'tool-note' }, 'O tamanho é medido no disco. Limpar só é necessário depois de uma atualização que o quebre.'),
-    h('div', { class: 'tool-note', 'data-cache-size': '1' }, cacheBytes == null ? 'Tamanho: medindo...' : `Tamanho: ${fmtBytes(cacheBytes)}`),
+    h('div', { class: 'tool-note', 'data-cache-size': '1' }, cacheBytes == null ? 'Tamanho: medindo...' : t('Tamanho: ') + `${fmtBytes(cacheBytes)}`),
     h('div', { class: 'tool-actions' },
       h('button', { class: 'btn btn-sm', onclick: measureCacheNow }, 'Medir tamanho'),
       h('button', { class: 'btn btn-sm', onclick: () => doOpen('cache') }, icon('folder'), 'Abrir pasta'),
@@ -1440,7 +1454,7 @@ function renderTools(content) {
   ));
   grid.append(h('div', { class: 'tool-card' },
     h('div', { class: 'tool-title' }, 'Shaders substituídos'),
-    h('div', { class: 'tool-note' }, `${st.shaderCount || 0} arquivos DXIL em bin\\shader-replace.`),
+    h('div', { class: 'tool-note' }, locale === 'en' ? `${st.shaderCount || 0} DXIL files in bin\\shader-replace.` : `${st.shaderCount || 0} arquivos DXIL em bin\\shader-replace.`),
     h('div', { class: 'tool-actions' }, h('button', { class: 'btn btn-sm', onclick: () => doOpen('shaders') }, icon('folder'), 'Abrir pasta')),
   ));
   diag.append(grid);
@@ -1463,7 +1477,7 @@ function renderTools(content) {
     modList.append(h('div', { class: 'tool-note' }, 'Nenhum mod na pasta mods. Coloque o .dll ou .asi de um mod nela.'));
   } else {
     for (const m of state.mods) {
-      const mb = m.size >= 1024 * 1024 ? (m.size / 1024 / 1024).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.ceil(m.size / 1024)) + ' KB';
+      const mb = m.size >= 1024 * 1024 ? (m.size / 1024 / 1024).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' MB' : Math.max(1, Math.ceil(m.size / 1024)) + ' KB';
       modList.append(h('div', { class: 'mod-row' },
         h('span', null, h('span', { class: 'mod-name' }, m.name), h('span', { class: 'mod-meta' }, mb)),
         toggleControl(m.on, async (on) => {
@@ -1553,7 +1567,7 @@ function renderTools(content) {
 // ---------- Actions ----------
 function fmtDateTime(ms) {
   if (!ms) return '';
-  try { return new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+  try { return new Date(ms).toLocaleString(locale, { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
   catch { return ''; }
 }
 
@@ -1571,18 +1585,18 @@ async function applyDataDir(picked) {
       return;
     }
     if (currentPage === 'tools') renderPage();
-    const files = (n) => `${n} ${n === 1 ? 'arquivo' : 'arquivos'} de save`;
+    const files = (n) => locale === 'en' ? `${n} save ${n === 1 ? "file" : "files"}` : `${n} ${n === 1 ? 'arquivo' : 'arquivos'} de save`;
     if (res.newSaves > 0) {
       await confirmModal({
         title: 'Pasta dos saves alterada',
-        message: `O jogo agora usa os saves de:\n\n${res.dataDir}\n(${files(res.newSaves)}, o mais novo de ${fmtDateTime(res.newestMs)})\n\nOs saves da pasta usada antes continuam onde estão.`,
+        message: locale === 'en' ? `The game now uses saves from:\n\n${res.dataDir}\n(${files(res.newSaves)}, latest: ${fmtDateTime(res.newestMs)})\n\nYour previous saves are still in their original folder.` : `O jogo agora usa os saves de:\n\n${res.dataDir}\n(${files(res.newSaves)}, o mais novo de ${fmtDateTime(res.newestMs)})\n\nOs saves da pasta usada antes continuam onde estão.`,
         confirmLabel: 'OK',
         cancelHidden: true,
       });
     } else if (res.oldSaves > 0) {
       const ok = await confirmModal({
         title: 'Copiar saves para a nova pasta?',
-        message: `A nova pasta ainda não tem saves. Copiar ${files(res.oldSaves)} da pasta usada antes para ${res.dataDir}? Se não, o jogo começa lá sem saves; os antigos continuam onde estão.`,
+        message: locale === 'en' ? `The new folder has no saves. Copy ${files(res.oldSaves)} from the previous folder to ${res.dataDir}? Otherwise you will start without saves. Your old files will remain in place.` : `A nova pasta ainda não tem saves. Copiar ${files(res.oldSaves)} da pasta usada antes para ${res.dataDir}? Se não, o jogo começa lá sem saves; os antigos continuam onde estão.`,
         confirmLabel: 'Copiar saves',
         cancelLabel: 'Não copiar',
       });
@@ -1593,7 +1607,7 @@ async function applyDataDir(picked) {
         } catch (e) { toast(typeof e === 'string' ? e : (e && e.message ? e.message : String(e)), 'err'); }
       }
     } else {
-      toast(`Os saves do jogo vão ficar em ${res.dataDir}.`, 'ok');
+      toast(locale === 'en' ? `Game saves will be stored in ${res.dataDir}.` : `Os saves do jogo vão ficar em ${res.dataDir}.`, 'ok');
     }
   } catch (e) {
     toast(typeof e === 'string' ? e : (e && e.message ? e.message : String(e)), 'err');
@@ -1608,15 +1622,15 @@ function describeChanges(cs) {
     if (k === 'frame_rate' && v === 'default') continue;
     if (k === 'upscaler_scale' && v === 'default') continue;
     if (k === 'pipeline_hold' && (cs.options && cs.options.pipelines_all)) continue;
-    lines.push(`${optionLabel(k)}: ${labelOf(k, v)}`);
+    lines.push(`${t(optionLabel(k))}: ${t(labelOf(k, v))}`);
   }
   for (const [k, v] of Object.entries(cs.settings || {})) {
     if (k === 'frame_rate' && cs.options && cs.options.frame_rate && cs.options.frame_rate !== 'default') continue;
-    lines.push(`${optionLabel(k)}: ${labelOf(k, v)}`);
+    lines.push(`${t(optionLabel(k))}: ${t(labelOf(k, v))}`);
   }
   for (const [k, v] of Object.entries(cs.prefs || {})) {
     const labels = { quality_ultra: 'Qualidade ultra', close_on_play: 'Fechar ao jogar', memory_check: 'Checagem de memória', save_backup: 'Backup dos saves' };
-    lines.push(`${labels[k] || k}: ${v === 'on' ? 'Ligado' : v === 'off' ? 'Desligado' : v}`);
+    lines.push(`${t(labels[k] || k)}: ${t(v === 'on' ? 'Ligado' : v === 'off' ? 'Desligado' : v)}`);
   }
   return lines;
 }
@@ -1646,14 +1660,14 @@ async function chooseProfile(name) {
     const cs = await invoke('profile_changes', { name });
     const lines = describeChanges(cs);
     if (!lines.length) {
-      toast(`O perfil ${name} já é o que está configurado.`, 'warn');
+      toast(locale === 'en' ? `The ${t(name)} profile is already active.` : `O perfil ${name} já é o que está configurado.`, 'warn');
       lastProfile = name;
       renderPage();
       return;
     }
     const ok = await confirmModal({
-      title: `Aplicar o perfil ${name}?`,
-      message: `Ele ajusta estas opções para ${name}. Você pode mudar qualquer coisa depois.`,
+      title: locale === 'en' ? `Apply the ${t(name)} profile?` : `Aplicar o perfil ${name}?`,
+      message: locale === 'en' ? `These settings will change for the ${t(name)} profile. You can adjust them later.` : `Ele ajusta estas opções para ${name}. Você pode mudar qualquer coisa depois.`,
       lines,
       confirmLabel: 'Aplicar perfil',
     });
@@ -1663,8 +1677,8 @@ async function chooseProfile(name) {
     lastProfile = name;
     renderPage();
     if (!await saveNow(false)) return;
-    toast(`Perfil ${name} aplicado.`, 'ok');
-  } catch (e) { toast('Perfil: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
+    toast(locale === 'en' ? `${t(name)} profile applied.` : `Perfil ${name} aplicado.`, 'ok');
+  } catch (e) { toast(t('Perfil: ') + (typeof e === 'string' ? e : e.message || e), 'err'); }
 }
 
 async function recommendNow() {
@@ -1678,7 +1692,7 @@ async function recommendNow() {
     const hwd = hw();
     const ok = await confirmModal({
       title: 'Aplicar a sugestão para este PC?',
-      message: `${hwd.gpu || 'Placa não identificada'}${hwd.vramGb > 0 ? ' (' + Math.round(hwd.vramGb) + ' GB)' : ''}. A sugestão considera a memória da placa e a tela. Você pode ajustar as opções depois.`,
+      message: `${hwd.gpu || t('Placa não identificada')}${hwd.vramGb > 0 ? ' (' + Math.round(hwd.vramGb) + ' GB)' : ''}` + (locale === 'en' ? '. Based on your video memory and display. You can adjust these settings later.' : '. A sugestão considera a memória da placa e a tela. Você pode ajustar as opções depois.'),
       lines,
       confirmLabel: 'Aplicar sugestão',
     });
@@ -1688,7 +1702,7 @@ async function recommendNow() {
     renderPage();
     if (!await saveNow(false)) return;
     toast('Sugestão aplicada para este PC.', 'ok');
-  } catch (e) { toast('Sugestão: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
+  } catch (e) { toast(t('Sugestão: ') + (typeof e === 'string' ? e : e.message || e), 'err'); }
 }
 
 async function refreshGameRunning() {
@@ -1734,7 +1748,7 @@ async function playGame() {
   const btn = document.getElementById('btnPlay');
   if (btn && btn.disabled) return;
   const launch = document.querySelector('.hero .launch');
-  if (launch) { launch.disabled = true; launch.textContent = 'Abrindo o jogo…'; }
+  if (launch) { launch.disabled = true; launch.textContent = t('Abrindo o jogo…'); }
   if (btn) { btn.disabled = true; }
   try {
     const saved = await saveNow(false);
@@ -1787,7 +1801,7 @@ async function doOpen(kind) {
 async function exportLogs() {
   try {
     const path = await invoke('export_logs_zip');
-    toast(`ZIP gerado: ${path}`, 'ok');
+    toast(t('ZIP gerado: ') + `${path}`, 'ok');
   } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
 }
 
@@ -1796,14 +1810,14 @@ async function measureCacheNow() {
     cacheBytes = await invoke('measure_cache');
     updateCacheLabels();
     if (currentPage === 'tools') renderPage();
-    toast(`Cache de shaders: ${fmtBytes(cacheBytes)}`, 'ok');
+    toast(t('Cache de shaders: ') + `${fmtBytes(cacheBytes)}`, 'ok');
   } catch (e) { toast(String(e), 'err'); }
 }
 
 async function clearCacheNow() {
   const ok = await confirmModal({
     title: 'Limpar o cache de shaders?',
-    message: `Serão apagados ${cacheBytes == null ? 'os arquivos' : fmtBytes(cacheBytes)} de cache. A próxima abertura compila todos os shaders de novo (10 minutos ou mais).`,
+    message: locale === 'en' ? `This will delete ${cacheBytes == null ? "all cached files" : fmtBytes(cacheBytes) + " of cached files"}. Shaders will compile again next launch (10 minutes or more).` : `Serão apagados ${cacheBytes == null ? 'os arquivos' : fmtBytes(cacheBytes)} de cache. A próxima abertura compila todos os shaders de novo (10 minutos ou mais).`,
     confirmLabel: 'Limpar cache', danger: true,
   });
   if (!ok) return;
@@ -1819,7 +1833,7 @@ async function clearCacheNow() {
 // ---------- Boot ----------
 async function start() {
   const app = document.getElementById('app');
-  app.innerHTML = '<div class="boot-screen"><div class="boot-card"><span class="spinner" style="border-color:rgba(255,121,72,.25);border-top-color:#ff7948"></span>Lendo a configuração do SANJAKE...</div></div>';
+  app.innerHTML = '<div class="boot-screen"><div class="boot-card"><span class="spinner" style="border-color:rgba(255,121,72,.25);border-top-color:#ff7948"></span>' + t('Lendo a configuração do SANJAKE...') + '</div></div>';
   try {
     const boot = await invoke('bootstrap');
     state = boot;

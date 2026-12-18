@@ -8,13 +8,13 @@
     <Out>\bin\sanjake.exe             target\release\sanjake.exe (the compatibility layer)
     <Out>\bin\shader-replace\         target\shader-replace (compiled replacement shaders)
     <Out>\bin\launch.ps1, ...         launcher backend scripts and settings list
-    <Out>\README.md, LICENSE, BUILD.txt
+    <Out>\README.md, README.pt-BR.md, LICENSE, BUILD.txt
     <Out>\bin\D3D12\ , bin\fsr\ , bin\dlss\ , bin\sdl\   runtime DLLs (copied when present
                                                            or fetched with -FetchDeps)
 
   Usage:  cargo build --release -p sanjake
           launcher\build.cmd build
-          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out dist\SANJAKE -Version v1.0.0 -FetchDeps
+          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out dist\SANJAKE -Version v0.0.1 -FetchDeps
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Out,
@@ -76,7 +76,7 @@ if (Test-Path -LiteralPath $loader) {
     Write-Warning 'WebView2Loader.dll not found; the MSVC launcher build may not need it'
 }
 
-foreach ($f in 'SANJAKE.cmd', 'launcher.cmd', 'configure.cmd', 'series-s.cmd', 'series-x.cmd', 'LICENSE', 'README.md') {
+foreach ($f in 'SANJAKE.cmd', 'launcher.cmd', 'configure.cmd', 'series-s.cmd', 'series-x.cmd', 'LICENSE', 'README.md', 'README.pt-BR.md', 'launcher\ui\costa.svg', 'docs\environment-variables.md') {
     Copy-Necessary (Join-Path $repo $f) (Join-Path $Out $f)
 }
 foreach ($f in 'configure.ps1', 'launch.ps1', 'sanjake-engine.ps1', 'sanjake-ps5-pro.psd1', 'sanjake-settings.txt') {

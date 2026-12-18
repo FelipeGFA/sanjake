@@ -58,6 +58,8 @@ button { cursor: pointer; }
 .tabs button[aria-current] { color:var(--text); background:#235154; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset:3px; }
 .win-controls { display:flex; height:44px; margin-left:auto; }
+.language { align-self:center; padding:6px 8px; margin-right:8px; border:1px solid var(--line); border-radius:10px; background:var(--panel-2); font-size:12px; cursor:pointer; }
+.language:focus-visible { outline:2px solid var(--accent); }
 .win-btn {
   width: 46px;
   height: 100%;

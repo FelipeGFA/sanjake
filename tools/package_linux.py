@@ -23,6 +23,8 @@ WINDOWS_ONLY = {
     "series-s.cmd",
     "series-x.cmd",
     "README.md",
+    "README.pt-BR.md",
+    "launcher/ui/costa.svg",
     "BUILD.txt",
     "bin/configure.ps1",
     "bin/launch.ps1",

@@ -97,6 +97,7 @@ jobs:
         run: |
           python3 -m py_compile tools/package_linux.py
           node --check launcher/ui/app.js
+          node --check launcher/ui/i18n.js
           python3 - <<'PY'
           import json, pathlib
           for p in pathlib.Path('locales').glob('*.json'):

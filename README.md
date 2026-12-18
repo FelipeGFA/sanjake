@@ -1,101 +1,107 @@
-# SANJAKE
+<p align="center">
+  <img src="launcher/ui/costa.svg" width="520" alt="">
+</p>
 
-**SANJAKE** é uma camada de compatibilidade que roda títulos do Xbox Series nativamente no Windows, a partir de arquivos que você fornece. O projeto é focado em desempenho em **AMD Radeon** (RX 6000, RX 7000 e RX 9000) e também funciona em NVIDIA e Intel.
+<h1 align="center">SANJAKE</h1>
 
-**Este repositório não contém arquivos, códigos ou assets do jogo.** Você fornece a sua própria cópia. O SANJAKE não é afiliado nem endossado pelo desenvolvedor ou publicadora do jogo.
+<p align="center">
+  <strong>Run Xbox Series titles on Windows, with a focus on AMD Radeon.</strong>
+</p>
 
----
+<p align="center">
+  <strong>English</strong> &nbsp;·&nbsp; <a href="README.pt-BR.md" lang="pt-BR">Português (Brasil)</a>
+</p>
 
-## Início rápido
-
-1. Descompacte o pacote em uma pasta nova e vazia. Atualizando? Use outra pasta e copie a pasta `data\` antiga para manter saves e configurações.
-2. Abra `SANJAKE.cmd` ou `launcher.cmd`.
-3. No launcher, em **Jogo**, escolha a pasta que contém `game_scarlett_master.exe`.
-4. Use os perfis da **Visão geral** (ou **Ver sugestão** para este PC), ajuste o que quiser e clique em **Jogar**.
-
-A primeira execução compila os shaders para a sua placa. Isso pode levar de 10 a 30 minutos; o jogo mostra o andamento. As próximas aberturas são rápidas.
-
-Durante o jogo: **F10** abre as configurações gráficas, **F9** mostra o painel de desempenho.
-
-| Sua placa | Console que o launcher sugere |
-|---|---|
-| 12 GB ou mais | Xbox Series X: imagem completa |
-| 8–10 GB | Xbox Series S: menos detalhe, texturas um nível abaixo |
-
-Em notebooks ou PCs com vídeo integrado: em **Configurações do Windows → Sistema → Tela → Gráficos**, defina `bin\sanjake.exe` como **Alto desempenho**.
+<p align="center">
+  <a href="https://github.com/FelipeGFA/sanjake/releases"><strong>Downloads</strong></a> &nbsp; / &nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp; / &nbsp;
+  <a href="#troubleshooting">Troubleshooting</a> &nbsp; / &nbsp;
+  <a href="#credits">Credits</a>
+</p>
 
 ---
 
-## O launcher
+SANJAKE is a compatibility layer for Windows 10 and 11 (64-bit). It focuses on Radeon RX 6000, 7000 and 9000 graphics cards and also supports NVIDIA and Intel GPUs. Your GPU must support mesh shaders.
 
-O SANJAKE usa um launcher próprio em **Tauri + HTML** (`launcher/`), com identidade visual SANJAKE. Ele reúne as opções do SANJAKE e recursos dos launchers da comunidade.
+**Bring your own copy of the game.** This repository contains no game files, code or assets. SANJAKE is independent of the game's developer and publisher.
 
-| Página | O que tem |
-|---|---|
-| **Visão geral** | Resumo da configuração, perfis gráficos, sugestão para este PC, ajustes rápidos e status |
-| **Jogo** | Pasta do jogo, console, resolução, janela, FPS, upscaler, geração de quadros, baixa latência, texturas, loja offline e mais |
-| **Imagem** | Exposição, gama, HDR, TAA, anti-aliasing, upscaler, efeitos de tela e opções de imagem do F10 |
-| **Qualidade** | Sombras, iluminação, reflexos, água, ray tracing e opções internas do jogo |
-| **Mundo** | População, distâncias de detalhe, vegetação, água, veículos e texturas |
-| **Memória e áudio** | Streaming, DirectStorage, threads de renderização, ganho e reverberação de áudio |
-| **GPU e CPU** | Diagnóstico, pipelines, núcleos, prioridade e opções avançadas |
-| **Shaders** | Substituições DXIL, tradução de shaders e correções por GPU |
-| **Teclado & controles** | Controles, mouse, DualSense, SDL3 e teclas (`bindings.ini`) |
-| **Ferramentas** | Benchmark Series S, logs, ZIP de diagnóstico, cache, mods, saves, pastas e variáveis extras |
+## Quick start
 
-O launcher grava as opções em `options.ini`, o console em `launcher.ini`, as teclas em `bindings.ini`, as preferências em `launcher-ui.ini` e os ajustes gráficos em `%LOCALAPPDATA%\sanjake\data\7952987A\settings.ini`.
+The launcher follows your Windows language — English on non-Portuguese systems and Brazilian Portuguese on Portuguese systems — and you can switch it at any time with the language selector in the title bar. The steps below use the English button names with the Portuguese label in parentheses.
 
----
+1. **Extract the Windows ZIP** into an empty folder. If you're updating, keep the old folder and copy its `data\` folder into the new one to preserve your saves and settings.
+2. **Open `SANJAKE.exe`** in the folder you just extracted. If prompted, select **Choose folder** (Escolher pasta) and pick the folder containing `game_scarlett_master.exe`.
+3. **Choose your settings.** To get a recommendation, select **Tune for this PC** (Ajustar para este PC). Review the changes and select **Apply recommendation** (Aplicar sugestão), or cancel to keep your settings.
+4. **Select Play now** (Jogar agora). On the first launch, the game compiles shaders for your graphics card. Follow the progress on screen.
 
-## Compilando o launcher
+In game, press <kbd>F9</kbd> to cycle through performance displays or <kbd>F10</kbd> to open graphics settings.
 
-O launcher fica em `launcher/`:
+## Find your way around
 
-```powershell
-launcher\build.cmd build
-```
+| I want to… | Open |
+| --- | --- |
+| Start the game or check my current settings | **Home** (Início) |
+| Choose between smoother gameplay and higher image quality | **Profiles** (Perfis) |
+| Change resolution, window mode or the frame rate limit | **Settings → Basics** (Ajustes → Básico) |
+| Set up a controller, keyboard or mouse | **Controls** (Controles) |
+| Check the installation, run a benchmark or export logs | **Support** (Suporte) |
 
-Isso gera `SANJAKE.exe` na raiz (e copia `WebView2Loader.dll`). Para rodar os testes do launcher:
+On a laptop with two GPUs, open **Windows Settings → System → Display → Graphics** and set `bin\sanjake.exe` to **High performance**.
 
-```powershell
-launcher\build.cmd test
-```
+## Troubleshooting
 
-## Compilando a camada
+| What you see | What to try |
+| --- | --- |
+| The launcher asks for a folder again | Check that the selected folder contains `game_scarlett_master.exe` directly. |
+| Brief pauses while driving | Under **Settings → Performance** (Ajustes → Desempenho), set **Pipeline wait** (Espera por pipeline) to **8 ms**. Some objects may appear one frame late. |
+| Flickering or black frames with FSR frame generation | Set **Settings → Performance → Frame pacing** (Ajustes → Desempenho → Ritmo dos quadros) to **Off** (Desligado) and disable AMD Anti-Lag for `sanjake.exe`. |
+| GPU error `-2005270523` | Enable **Settings → Performance → GPU diagnostics** (Ajustes → Desempenho → Diagnóstico da GPU) and export the logs if it happens again. |
+| `memory allocation of ... bytes failed` | Set the Windows paging file to **System managed size**. |
 
-Windows 10/11 x64, Rust (`rust-toolchain.toml` escolhe a versão), ferramentas C++ do Visual Studio e Windows SDK (`dxc.exe`).
+**Reporting a problem?** Select **Support → Export ZIP** (Suporte → Exportar ZIP). Review the archive before attaching it to a [bug report](https://github.com/FelipeGFA/sanjake/issues). Include what happened, how to reproduce it, your GPU, driver version, CPU, RAM and selected console.
+
+> Never run commands or scripts posted in issue comments. Malicious scripts can look like fixes.
+
+<details>
+<summary><strong>Build from source and configuration files</strong></summary>
+
+Install Rust, Visual Studio C++ build tools and the Windows SDK. Make sure the DirectX shader compiler (`dxc.exe`) is available. Run these commands from the repository root.
 
 ```powershell
 cargo build --release -p sanjake
+launcher\build.cmd build
+launcher\build.cmd test
 ```
 
-Copie `target\release\sanjake.exe` para `bin\sanjake.exe`. As variáveis `SANJAKE_*` estão em [docs/environment-variables.md](docs/environment-variables.md).
+Copy `target\release\sanjake.exe` to `bin\sanjake.exe`. The launcher build places `SANJAKE.exe` and `WebView2Loader.dll` in the repository root.
+
+| Settings | File |
+| --- | --- |
+| Runtime | `options.ini` |
+| Console | `launcher.ini` |
+| Key bindings | `bindings.ini` |
+| Launcher | `launcher-ui.ini` |
+| Graphics | `%LOCALAPPDATA%\sanjake\data\7952987A\settings.ini` |
+
+[Environment variables](docs/environment-variables.md)
+
+</details>
+
+## Credits
+
+Special thanks to the maintainers and contributors of the following projects for the implementations that helped shape SANJAKE.
+
+<p align="center">
+  <a href="https://github.com/ka1qux/clancy-larp"><strong>clancy-larp</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/skuza-oss/vodka"><strong>vodka</strong></a> &nbsp; · &nbsp;
+  <a href="https://git.gtahub.st/ByBogdy/victory-bogdy"><strong>victory-bogdy</strong></a><br>
+  <a href="https://github.com/VGLALALA/vodka-rdna"><strong>vodka-rdna</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/iceboerg00/larp-amd"><strong>larp-amd</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/fablinoo/kelvaroq"><strong>Kelvaroq</strong></a>
+</p>
+
+SANJAKE builds on the work of [larpcity/larp](https://github.com/larpcity/larp) and [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp). We also thank Marvisak and the contributors to [VIctory](https://github.com/Marvisak/VIctory), the [Darner](https://github.com/tyr0nsur/Darner) team for DualSense support, button icons and mouse camera controls, and MrEikka/jaxe for RX 6000 fixes.
 
 ---
 
-## Algo deu errado?
-
-| Sintoma | O que fazer |
-|---|---|
-| Travou enquanto os shaders eram compilados (RX 9000, `amdxc64.dll`) | Corrigido na 4.6. Em builds antigas, use **GPU e CPU → Largura da wave → 32**. |
-| Travou logo após os shaders ou depois: `exit -2005270523` (placa de vídeo perdida) | Mantenha **GPU e CPU → Diagnóstico da GPU** ligado: o SANJAKE aprende com a falha e evita na próxima. Ainda acontece? Envie os logs. |
-| Engasgos curtos ao dirigir | **GPU e CPU → Espera por pipeline → 8 ms** |
-| Mapa ou menu de pausa fica azul (placas de 8 GB) | Corrigido na 4.6; senão, use `stream_budget = default` em `options.ini`. |
-| Geração de quadros FSR engasga, pisca ou mostra quadros pretos | **GPU e CPU → Ritmo dos quadros → Desligado** e desligue o Anti-Lag global da AMD para o `sanjake.exe`. |
-| "memory allocation of ... bytes failed" | Deixe o arquivo de paginação do Windows como "Gerenciado pelo sistema" (o SANJAKE precisa de cerca de 11 GB). |
-| RX 5000, Vega ou GTX 10 | Não suportadas: são necessários mesh shaders (RX 6000 / RTX 2000 ou mais novas). |
-
-**Relatando um bug:** no launcher, use **Ferramentas → Exportar ZIP** (o seu usuário do Windows é removido do arquivo) e anexe o ZIP junto com placa, versão do driver, CPU, RAM e console.
-
-> **Nunca execute comandos ou scripts postados em comentários de issues**, especialmente linhas com `iex`, `irm` ou `powershell`. Contas automatizadas publicam malware disfarçado de correção.
-
----
-
-## Créditos e licença
-
-- **[larpcity/larp](https://github.com/larpcity/larp)** e **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, e seus contribuidores, bases deste projeto.
-- **[VIctory](https://github.com/Marvisak/VIctory)** por Marvisak e contribuidores.
-- **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, ícones de botões, câmera com mouse) e **MrEikka/jaxe** (correções RX 6000).
-- Comunidade e colaboradores do projeto original e dos forks que inspiraram recursos do launcher.
-
-Licenciado sob **GPL-3.0-or-later**. Veja [LICENSE](LICENSE) e [NOTICE](NOTICE).
+<p align="center"><a href="LICENSE">GPL-3.0-or-later</a></p>

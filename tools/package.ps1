@@ -110,7 +110,7 @@ if ($FetchDeps) {
     & (Join-Path $PSScriptRoot 'fetch-deps.ps1') -BinDir $bin
 }
 
-foreach ($sub in 'D3D12', 'fsr', 'dlss', 'sdl') {
+foreach ($sub in 'D3D12', 'fsr', 'dlss', 'xess', 'sdl') {
     $d = Join-Path $bin $sub
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 }
@@ -118,6 +118,7 @@ $notes = @{
     'D3D12' = "Microsoft DirectX 12 Agility SDK 1.620.2: D3D12Core.dll and d3d12SDKLayers.dll`r`nfrom the NuGet package Microsoft.Direct3D.D3D12, build/native/bin/x64.`r`nRun tools\fetch-deps.ps1 if these files are missing.`r`n"
     'fsr' = "AMD FidelityFX SDK v2.4.0 signed DLLs (FSR upscaler and frame generation):`r`namd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll.`r`nRun tools\fetch-deps.ps1 if these files are missing.`r`n"
     'dlss' = "NVIDIA DLSS 310.9.16 DLLs (optional, NVIDIA RTX cards only):`r`nnvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll.`r`nRun tools\fetch-deps.ps1 if these files are missing.`r`n"
+    'xess' = "Intel XeSS SDK 3.0.2 frame generation DLLs (optional):`r`nlibxess_fg.dll, libxell.dll, LICENSE-XeSS.txt.`r`nRun tools\fetch-deps.ps1 or use the launcher's Support page (Obter) if these files are missing.`r`n"
     'sdl' = "SDL3 3.4.22 SDL3.dll (optional, controllers XInput does not see).`r`nRun tools\fetch-deps.ps1 if this file is missing.`r`n"
 }
 foreach ($sub in $notes.Keys) {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod defs;
+mod deps;
 mod hw;
 mod ini;
 mod profiles;
@@ -607,6 +608,15 @@ fn clear_cache(launcher: State<'_, Launcher>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn install_xess(launcher: State<'_, Launcher>) -> Result<String, String> {
+    let root = launcher.root.clone();
+    tauri::async_runtime::spawn_blocking(move || deps::install_xess(&root))
+        .await
+        .map_err(|e| format!("Falha ao baixar o Intel XeSS: {e}"))??;
+    Ok("Intel XeSS instalado em bin\\xess.".into())
+}
+
+#[tauri::command]
 fn list_mods(launcher: State<'_, Launcher>) -> Vec<ModInfo> {
     tools::list_mods(&launcher.root)
 }
@@ -639,6 +649,7 @@ fn main() {
             end_game,
             measure_cache,
             clear_cache,
+            install_xess,
             list_mods,
             toggle_mod
         ])

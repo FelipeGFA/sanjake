@@ -159,6 +159,7 @@ let cacheBytes = null;
 let lastProfile = null;
 let pageSearch = '';
 let lastLaunchError = '';
+let xessBusy = false;
 
 // ---------- DOM helpers ----------
 function h(tag, props, ...children) {
@@ -987,6 +988,23 @@ function renderProfiles(content) {
 
 }
 
+async function installXess() {
+  if (xessBusy) return;
+  xessBusy = true;
+  if (currentPage === 'tools') renderPage();
+  try {
+    const msg = await invoke('install_xess');
+    const boot = await invoke('bootstrap');
+    state.status = boot.status;
+    toast(msg, 'ok');
+  } catch (e) {
+    toast(typeof e === 'string' ? e : e.message || String(e), 'err');
+  } finally {
+    xessBusy = false;
+    if (currentPage === 'tools') renderPage();
+  }
+}
+
 function renderStatus(content) {
   const hwd = hw();
   const st = state.status || {};
@@ -1000,13 +1018,24 @@ function renderStatus(content) {
   grid.append(statusCard('Direct3D 12 Agility SDK', st.agility ? 'ok' : 'bad', st.agility ? 'encontrado' : 'ausente'));
   grid.append(statusCard('AMD FidelityFX (FSR)', st.fsr ? 'ok' : 'warn', st.fsr ? 'encontrado' : 'ausente (opcional)'));
   if (hw().hasNvidia) grid.append(statusCard('NVIDIA DLSS', st.dlss ? (st.dlssRr ? 'ok' : 'warn') : 'warn', st.dlss ? (st.dlssRr ? 'encontrado' : 'sem Ray Reconstruction') : 'ausente (opcional)'));
-  grid.append(statusCard('Intel XeSS (geração de quadros)', st.xess ? 'ok' : 'warn', st.xess ? 'encontrado' : 'ausente (opcional)'));
+  if (st.xess) {
+    grid.append(statusCard('Intel XeSS (geração de quadros)', 'ok', 'encontrado'));
+  } else {
+    grid.append(h('div', { class: 'status-card' },
+      h('span', { class: 'status-left' }, h('span', { class: 'dot warn' }), h('span', { class: 'status-name' }, 'Intel XeSS (geração de quadros)')),
+      h('button', {
+        type: 'button', class: 'btn btn-sm', disabled: xessBusy,
+        title: 'Baixa o SDK 3.0.2 da Intel (~77 MB) em bin\\xess e confere o SHA-256 e a assinatura Intel.',
+        onclick: installXess,
+      }, xessBusy ? 'Baixando...' : 'Obter'),
+    ));
+  }
   grid.append(statusCard('SDL3 (outros controles)', st.sdl ? 'ok' : 'warn', st.sdl ? 'encontrado' : 'ausente (opcional)'));
   const cacheEl = h('span', { class: 'status-val', 'data-cache-size': '1' }, cacheBytes == null ? t('Medindo...') : fmtBytes(cacheBytes));
   grid.append(h('div', { class: 'status-card' }, h('span', { class: 'status-left' }, h('span', { class: 'dot ok' }), h('span', { class: 'status-name' }, 'Cache de shaders')), cacheEl));
   if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? t(' · desatualizado') : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
   if (hwd.gpu) grid.prepend(statusCard('Placa de vídeo', 'ok', hwd.gpu));
-  stSec.append(h('details', { open: !isReady() }, h('summary', null, 'Verificar instalação e componentes'), grid));
+  stSec.append(h('details', { open: !isReady() || !st.xess }, h('summary', null, 'Verificar instalação e componentes'), grid));
   content.append(stSec);
 
   if (cacheBytes == null) {

@@ -695,7 +695,11 @@ const english = {
   "ZIP gerado: ": "ZIP created: ",
   "Cache de shaders: ": "Shader cache: ",
   "Âmbar": "Amber",
-  "1,0 (máxima)": "1.0 (maximum)"
+  "1,0 (máxima)": "1.0 (maximum)",
+  "Obter": "Get it",
+  "Baixando...": "Downloading...",
+  "Baixa o SDK 3.0.2 da Intel (~77 MB) em bin\\xess e confere o SHA-256 e a assinatura Intel.": "Downloads Intel's SDK 3.0.2 (~77 MB) to bin\\xess and checks its SHA-256 and Intel signature.",
+  "Intel XeSS instalado em bin\\xess.": "Intel XeSS installed to bin\\xess."
 };
 
 const portuguese = {
@@ -730,6 +734,7 @@ export function translateError(error) {
     .replace(/^Não foi possível iniciar o benchmark:/, 'Could not start the benchmark:')
     .replace(/^Não foi possível encerrar o jogo:/, 'Could not quit the game:')
     .replace(/^Não foi possível copiar os saves:/, 'Could not copy saves:')
+    .replace(/^Não foi possível baixar o Intel XeSS:/, 'Could not download Intel XeSS:')
     .replace(/^Pasta de origem não encontrada:/, 'Source folder not found:')
     .replace(/^Pasta desconhecida:/, 'Unknown folder:')
     .replace(/^Perfil desconhecido:/, 'Unknown profile:')

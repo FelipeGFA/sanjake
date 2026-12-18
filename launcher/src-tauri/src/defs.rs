@@ -207,6 +207,7 @@ fn allowed_new(key: &str) -> Option<&'static [&'static str]> {
         "pipelines_all" => &["on", "off"],
         "sdl_pads" => &["on", "off"],
         "rt_omm" => &["on", "off"],
+        "xess_fg" => &["off", "2", "3", "4"],
         _ => return None,
     })
 }
@@ -406,10 +407,15 @@ mod tests {
         o.insert("frame_rate".into(), "45".into());
         o.insert("store_owned".into(), "test123, 9pn4llbr8rch, TEST123".into());
         o.insert("window_mode".into(), "BORDERLESS".into());
+        o.insert("xess_fg".into(), "3".into());
         let out = validate_options(&o, &engine, &runtime, &packs).unwrap();
         assert_eq!(out["store_owned"], "TEST123,9PN4LLBR8RCH");
         assert_eq!(out["window_mode"], "borderless");
+        assert_eq!(out["xess_fg"], "3");
         o.insert("frame_rate".into(), "300".into());
+        assert!(validate_options(&o, &engine, &runtime, &packs).is_err());
+        o.insert("frame_rate".into(), "60".into());
+        o.insert("xess_fg".into(), "5".into());
         assert!(validate_options(&o, &engine, &runtime, &packs).is_err());
         assert!(normalize_extra_entries("SANJAKE_FOO=1; SANJAKE_BAR=x y").is_ok());
         assert!(normalize_extra_entries("BAD=1").is_err());

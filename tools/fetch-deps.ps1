@@ -75,6 +75,24 @@ try {
     Save-Checked "${dlssBase}nvngx_dlssg.dll" (Join-Path $dlss 'nvngx_dlssg.dll') '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7' 'DLSS frame generation'
     Save-Checked "${dlssBase}nvngx_dlssd.dll" (Join-Path $dlss 'nvngx_dlssd.dll') 'B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE' 'DLSS ray reconstruction'
 
+    # Intel XeSS 3.0.2 frame generation (SDK zip, 77 MB; only two DLLs and Intel's licence kept).
+    $xess = Join-Path $BinDir 'xess'
+    New-Item -ItemType Directory -Force -Path $xess | Out-Null
+    if (-not ((Test-Path (Join-Path $xess 'libxess_fg.dll')) -and ((Get-Sha (Join-Path $xess 'libxess_fg.dll')) -eq 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27') -and (Test-Path (Join-Path $xess 'libxell.dll')) -and ((Get-Sha (Join-Path $xess 'libxell.dll')) -eq 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7'))) {
+        $dir = Expand-Checked 'XeSS_SDK_3.0.2.zip' `
+            'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip' `
+            '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990' `
+            @('bin/libxess_fg.dll', 'bin/libxell.dll', 'LICENSE.txt')
+        Copy-Item -LiteralPath (Join-Path $dir 'bin/libxess_fg.dll') -Destination $xess -Force
+        Copy-Item -LiteralPath (Join-Path $dir 'bin/libxell.dll') -Destination $xess -Force
+        Copy-Item -LiteralPath (Join-Path $dir 'LICENSE.txt') -Destination (Join-Path $xess 'LICENSE-XeSS.txt') -Force
+        if ((Get-Sha (Join-Path $xess 'libxess_fg.dll')) -ne 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27') { throw 'libxess_fg.dll SHA-256 mismatch' }
+        if ((Get-Sha (Join-Path $xess 'libxell.dll')) -ne 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7') { throw 'libxell.dll SHA-256 mismatch' }
+        Write-Host 'XeSS: installed'
+    } else {
+        Write-Host 'XeSS: already present'
+    }
+
     # SDL3 3.4.22, for controllers XInput does not see (Switch Pro, 8BitDo and others).
     $sdl = Join-Path $BinDir 'sdl'
     if (Test-Path -LiteralPath $sdl -PathType Leaf) { Remove-Item -LiteralPath $sdl -Force }

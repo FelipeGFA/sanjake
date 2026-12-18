@@ -158,10 +158,11 @@ jobs:
           tag="${{ github.event.inputs.tag }}"
           if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
           ls -lh dist/
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/*.zip dist/*.sha256 --clobber
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$tag" dist/*.zip dist/*.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
               --title "SANJAKE $tag" \
               --generate-notes \
               --target "$GITHUB_SHA"

@@ -46,6 +46,7 @@ try {
 
     # DirectX 12 Agility SDK 1.620.2 (Microsoft redistributable, NuGet package).
     $d3d = Join-Path $BinDir 'D3D12'
+    New-Item -ItemType Directory -Force -Path $d3d | Out-Null
     if (-not ((Test-Path (Join-Path $d3d 'D3D12Core.dll')) -and ((Get-Sha (Join-Path $d3d 'D3D12Core.dll')) -eq '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'))) {
         $dir = Expand-Checked 'Microsoft.Direct3D.D3D12.1.620.2.zip' `
             'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2' `
@@ -76,6 +77,8 @@ try {
 
     # SDL3 3.4.22, for controllers XInput does not see (Switch Pro, 8BitDo and others).
     $sdl = Join-Path $BinDir 'sdl'
+    if (Test-Path -LiteralPath $sdl -PathType Leaf) { Remove-Item -LiteralPath $sdl -Force }
+    New-Item -ItemType Directory -Force -Path $sdl | Out-Null
     if (-not ((Test-Path (Join-Path $sdl 'SDL3.dll')) -and ((Get-Sha (Join-Path $sdl 'SDL3.dll')) -eq '6CFFCF8ABEA2D0368AC7685E1E9BDF02A4F8D02BC33F623801F5898DE70C9AA1'))) {
         $dir = Expand-Checked 'SDL3-3.4.22-win32-x64.zip' `
             'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip' `

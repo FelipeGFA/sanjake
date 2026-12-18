@@ -48,6 +48,8 @@ __pycache__/
 /bin/D3D12/
 /bin/dlss/
 /bin/fsr/
+/bin/sdl/
+/bin/streamline/
 
 # Local helper tools and profiler binaries.
 /tools/dxil-spirv/
@@ -73,3 +75,4 @@ __pycache__/
 /docs/scout-repos/
 /docs/shader-30fps-work-plan.md
 /docs/tradutor/
+local-docs/

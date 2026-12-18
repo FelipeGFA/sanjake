@@ -30,3 +30,12 @@ A página **Perfis** traz os perfis **Desempenho**, **Equilíbrio** e **Qualidad
 ## Teste
 
 Execute `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-sanjake.ps1` na raiz. O teste roda os testes Rust do launcher, confere a sintaxe de `bin/launch.ps1`, de `launcher/ui/app.js` e de `launcher/ui/i18n.js`. Não abre o jogo.
+
+## Notas de versão
+
+Antes de criar a tag, adicione a seção `## [X.Y.Z] - AAAA-MM-DD` em `CHANGELOG.md` e em `CHANGELOG.pt-BR.md`. O workflow `Release` monta o corpo da release com `tools/release_notes.py` a partir das duas seções e falha antes de compilar se alguma delas faltar; o CI e `scripts\test-sanjake.ps1` também conferem a versão atual em `VERSION`. Para conferir localmente:
+
+    python -I tools/release_notes.py --tag vX.Y.Z --check
+    python -I tools/release_notes.py --tag vX.Y.Z --out notas.md
+
+Para atualizar as notas de uma release já publicada: `gh release edit vX.Y.Z --notes-file notas.md --repo FelipeGFA/sanjake`.

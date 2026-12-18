@@ -15,6 +15,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'app.js inválido' }
     node --check (Join-Path $repo 'launcher\ui\i18n.js')
     if ($LASTEXITCODE -ne 0) { throw 'i18n.js inválido' }
+    $ver = (Get-Content (Join-Path $repo 'VERSION') -TotalCount 1).Trim()
+    python (Join-Path $repo 'tools\release_notes.py') --tag "v$ver" --check
+    if ($LASTEXITCODE -ne 0) { throw 'notas da versão atual ausentes em CHANGELOG.md/CHANGELOG.pt-BR.md' }
     'SANJAKE OK'
 } finally {
     Pop-Location

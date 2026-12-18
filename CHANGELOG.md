@@ -1,9 +1,32 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of SANJAKE (and of the `iceboerg00/larp-amd` fork before it) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
+## [Unreleased]
+
+### Added
+- **Launcher updates.** **Support → Updates** shows the installed version, checks GitHub for a newer release on startup (the **Test builds** toggle includes pre-releases), and when one is available offers **Update to vX**: it downloads the Windows zip, verifies the published SHA-256, installs over the release folder keeping saves, settings, cache, mods and downloaded DLLs, and offers to restart the launcher. Source trees are not overwritten.
+
+### Changed
+- **Release notes are taken from the changelog.** The release workflow builds the GitHub Release body from `CHANGELOG.md` and `CHANGELOG.pt-BR.md` and fails before building if the section for the tag is missing; CI checks the current version.
+
+## [0.1.1] - 2026-12-18
+
+### Added
+- **Benchmark recording, replay and report.** Under **Support → Benchmark**, **Start benchmark** opens the game with the current preset, records a camera route and measures frames and memory; the result is saved when the game exits or the chosen duration ends. **Replay benchmark** reproduces a saved route in the engine. The report shows average, 1% low and 0.1% low FPS, frame times, RAM/VRAM usage and GPU utilization, and appears in the launcher as soon as the game closes.
+- **Modified FSR 4.1 (INT8).** Under **Settings → Image**, the FSR version row now has a dropdown with every modified build published in the OptiScaler Extras repository (RX 6000 / RX 7000, Exact / Lossy, Lite / Full), with the newest matching build marked as recommended. Downloading checks the SHA-256 published by GitHub, installs the DLL into `bin\fsr-modified`, selects it automatically and shows it as downloaded and in use. Modified and standard FSR are mutually exclusive: selecting **Disabled (standard FSR)** or any standard version disables the modified build, and the download button shows **Downloaded** when that modified version is already in use.
+- **Intel XeSS frame generation download.** The Support component check offers **Get it** when the XeSS frame generation DLLs are missing: it downloads Intel's SDK 3.0.2 (~77 MB), checks the SHA-256 and Intel Authenticode signature, and installs `libxess_fg.dll` and `libxell.dll` into `bin\xess`. `tools\fetch-deps.ps1` and the release package also include the XeSS folder.
+- **16x anisotropic filtering toggle.** **Settings → Image → Anisotropic filtering 16x** switches the option as a simple on/off control (off by default keeps the game's own 2x–8x filtering; on forces 16x with a small GPU cost).
+
+### Fixed
+- **Launcher configuration files with accented text.** Matching keys in `options.ini`, `launcher-ui.ini`, `settings.ini` and `bindings.ini` no longer slices a UTF-8 character in the middle, which could crash the launcher when comments or headers contained accented characters.
+
+### Notes
+- The modified FSR DLL is an unsigned third-party build from OptiScaler Extras; do not use it in online games with anti-cheat.
+- Intel XeSS frame generation is downloaded on demand from Intel's official release and is not bundled by default.
+
+## [2026.12.06-amd-4.3-test1] - 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
 

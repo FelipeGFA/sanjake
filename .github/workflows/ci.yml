@@ -95,7 +95,8 @@ jobs:
 
       - name: Validate Python and JavaScript
         run: |
-          python3 -m py_compile tools/package_linux.py
+          python3 -m py_compile tools/package_linux.py tools/release_notes.py
+          python3 -I tools/release_notes.py --tag "v$(tr -d '\r\n' < VERSION)" --check
           node --check launcher/ui/app.js
           node --check launcher/ui/i18n.js
           python3 - <<'PY'

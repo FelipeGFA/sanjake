@@ -17,8 +17,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  notes:
+    name: Prepare release notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        run: |
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
+          if ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "::error::invalid release tag: $tag"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Build release notes from CHANGELOG.md and CHANGELOG.pt-BR.md
+        run: |
+          python3 -I tools/release_notes.py --tag "$RELEASE_TAG" --out release-notes.md --check
+          cat release-notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
   windows:
     name: Build Windows package
+    needs: notes
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -143,7 +174,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [windows, linux]
+    needs: [notes, windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -153,19 +184,27 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Publish release assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Publish release assets and changelog
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ github.event.inputs.tag }}"
           if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
+          notes="release-notes/release-notes.md"
+          if [ ! -s "$notes" ]; then echo "::error::missing release notes for $tag"; exit 1; fi
           ls -lh dist/
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
           else
             gh release create "$tag" dist/*.zip dist/*.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --title "SANJAKE $tag" \
-              --generate-notes \
+              --notes-file "$notes" \
               --target "$GITHUB_SHA"
           fi

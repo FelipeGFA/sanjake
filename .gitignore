@@ -5,6 +5,7 @@ node_modules/
 /apps/launcher/src-tauri/target/
 /apps/launcher/dist/
 /launcher/src-tauri/target/
+/launcher/src-tauri/gen/
 /launcher/dist/
 
 *.log
@@ -18,6 +19,8 @@ node_modules/
 *.rpf
 *.xvd
 *.xs
+__pycache__/
+*.pyc
 
 # Local runtime downloads and game-derived data.
 /D3D12/
@@ -33,3 +36,40 @@ node_modules/
 /logs/
 /saves/
 /storage/
+/captures/
+/backups/
+/mods/
+/options.ini
+/launcher.ini
+/launcher-ui.ini
+/bindings.ini
+/game-dir.txt
+/bin/xess/
+/bin/D3D12/
+/bin/dlss/
+/bin/fsr/
+
+# Local helper tools and profiler binaries.
+/tools/dxil-spirv/
+/tools/spirv-cross/
+/tools/tracy/
+/tools/measure/
+/tools/bench-klbf/
+/tools/frame-report/
+/tools/jaxe-bench-plugin/
+/tools/leonida-shader/
+/tools/README-tools.md
+
+# Local research notes (not part of the SANJAKE build or user docs).
+/docs/analise-opt-arch-*.md
+/docs/architecture-30fps-alternatives.md
+/docs/auditoria-crates-desempenho-estabilidade-*.md
+/docs/breakthrough-30fps-agent-driven.md
+/docs/boiling-water/
+/docs/otimizacao/0[0-4]-*.md
+/docs/port-candidates.md
+/docs/roadmap-otimizacoes-originais.md
+/docs/scout-graphics/
+/docs/scout-repos/
+/docs/shader-30fps-work-plan.md
+/docs/tradutor/

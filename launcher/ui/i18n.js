@@ -626,7 +626,10 @@ const english = {
   "Cache DirectStorage (GB)": "DirectStorage cache (GB)",
   "Limita o espaço em disco para dados decodificados pelo DirectStorage. Ao atingir o limite, o cache para de receber entradas.": "Limit disk space for decoded DirectStorage data. The cache stops accepting new entries at the limit.",
   "Versão do FSR": "FSR version",
-  "Solicita uma versão do reconstrutor FSR disponível na instalação. Não altera o gerador de quadros.": "Select an installed FSR upscaler version. Does not change frame generation.",
+  "Solicita uma versão do reconstrutor FSR disponível na instalação. O FSR 4.1 modificado (INT8), depois de baixado, aparece como opção. Não altera o gerador de quadros.": "Select an installed FSR upscaler version. The modified FSR 4.1 (INT8) appears here after it is downloaded. Does not change frame generation.",
+  "FSR 4.1 modificado (INT8)": "Modified FSR 4.1 (INT8)",
+  "AMD FSR 4.1 modificado (INT8)": "AMD modified FSR 4.1 (INT8)",
+  "FSR 4.1 modificado": "Modified FSR 4.1",
   "Viés de mipmap": "Mipmap bias",
   "Desloca o nível de detalhe escolhido pelos filtros de textura. Valores negativos favorecem mais detalhe e positivos suavizam.": "Adjust texture filtering detail. Negative values add detail and positive values soften the image.",
   "Sincroniza a apresentação dos quadros com a atualização vertical do monitor.": "Synchronize frame presentation with the monitor’s vertical refresh.",
@@ -699,7 +702,18 @@ const english = {
   "Obter": "Get it",
   "Baixando...": "Downloading...",
   "Baixa o SDK 3.0.2 da Intel (~77 MB) em bin\\xess e confere o SHA-256 e a assinatura Intel.": "Downloads Intel's SDK 3.0.2 (~77 MB) to bin\\xess and checks its SHA-256 and Intel signature.",
-  "Intel XeSS instalado em bin\\xess.": "Intel XeSS installed to bin\\xess."
+  "Intel XeSS instalado em bin\\xess.": "Intel XeSS installed to bin\\xess.",
+  "Baixar": "Download",
+  "Baixado": "Downloaded",
+  "Tentar de novo": "Try again",
+  "Carregando versões...": "Loading versions...",
+  "Nenhuma versão disponível": "No versions available",
+  "Versão do FSR modificado para baixar": "Modified FSR version to download",
+  "não baixado (Ajustes → Imagem)": "not downloaded (Settings → Image)",
+  "Baixe em Ajustes → Imagem → Versão do FSR.": "Download it under Settings → Image → FSR version.",
+  "Feche o jogo antes de baixar o FSR modificado.": "Close the game before downloading the modified FSR.",
+  "O FSR modificado não está instalado. Baixe em Ajustes → Imagem ou escolha outra versão em Versão do FSR.": "The modified FSR is not installed. Download it under Settings → Image or pick another FSR version.",
+  "Não foi possível baixar o FSR modificado: bin\\fsr\\amd_fidelityfx_loader_dx12.dll não existe.": "Could not download the modified FSR: bin\\fsr\\amd_fidelityfx_loader_dx12.dll does not exist."
 };
 
 const portuguese = {
@@ -735,6 +749,8 @@ export function translateError(error) {
     .replace(/^Não foi possível encerrar o jogo:/, 'Could not quit the game:')
     .replace(/^Não foi possível copiar os saves:/, 'Could not copy saves:')
     .replace(/^Não foi possível baixar o Intel XeSS:/, 'Could not download Intel XeSS:')
+    .replace(/^Não foi possível baixar o FSR modificado:/, 'Could not download the modified FSR:')
+    .replace(/^Não foi possível consultar as versões do FSR modificado:/, 'Could not query modified FSR versions:')
     .replace(/^Pasta de origem não encontrada:/, 'Source folder not found:')
     .replace(/^Pasta desconhecida:/, 'Unknown folder:')
     .replace(/^Perfil desconhecido:/, 'Unknown profile:')

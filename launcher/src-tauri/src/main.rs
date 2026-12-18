@@ -77,6 +77,8 @@ struct Status {
     sanjake_exe: bool,
     agility: bool,
     fsr: bool,
+    fsr_modified: bool,
+    fsr_modified_version: String,
     dlss: bool,
     dlss_rr: bool,
     xess: bool,
@@ -295,12 +297,27 @@ fn make_status(root: &Path, game_dir: &str, prefs: &BTreeMap<String, String>) ->
         .unwrap_or(0);
     let cache_dir = resolve_cache_root(prefs);
     let data_dir = resolve_data_root(prefs);
+    let fsr_mod_dir = bin.join("fsr-modified");
+    let fsr_modified = fsr_mod_dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        && fsr_mod_dir.join("amd_fidelityfx_upscaler_dx12.dll").is_file();
+    let fsr_modified_version = if fsr_modified {
+        ini::read_text_or_empty(&fsr_mod_dir.join("version.txt"))
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
     Status {
         game_exe_state: state,
         game_exe_bytes: bytes,
         sanjake_exe: bin.join("sanjake.exe").is_file(),
         agility: bin.join("D3D12").join("D3D12Core.dll").is_file(),
         fsr: bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file(),
+        fsr_modified,
+        fsr_modified_version,
         dlss: bin.join("dlss").join("nvngx_dlss.dll").is_file(),
         dlss_rr: bin.join("dlss").join("nvngx_dlssd.dll").is_file(),
         xess: bin.join("xess").join("libxess_fg.dll").is_file() && bin.join("xess").join("libxell.dll").is_file(),
@@ -472,6 +489,15 @@ fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String>
     let exe = Path::new(game_dir.trim()).join("game_scarlett_master.exe");
     if game_dir.trim().is_empty() || !exe.is_file() {
         return Err("Escolha a pasta do jogo com game_scarlett_master.exe antes de jogar.".into());
+    }
+    let options = ini::parse_options(&ini::read_text_or_empty(&root.join("options.ini")));
+    if options.get("fsr_version").is_some_and(|v| v.eq_ignore_ascii_case("modified")) {
+        let mod_dir = root.join("bin").join("fsr-modified");
+        if !(mod_dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
+            && mod_dir.join("amd_fidelityfx_upscaler_dx12.dll").is_file())
+        {
+            return Err("O FSR modificado não está instalado. Baixe em Ajustes → Imagem ou escolha outra versão em Versão do FSR.".into());
+        }
     }
     let prefs = load_prefs(root);
     if prefs.get("save_backup").map(|s| s.as_str()) == Some("on") {
@@ -814,6 +840,26 @@ async fn install_xess(launcher: State<'_, Launcher>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn list_fsr_modified(launcher: State<'_, Launcher>) -> Result<Vec<deps::FsrModChoice>, String> {
+    let gpu = launcher.hardware().gpu;
+    tauri::async_runtime::spawn_blocking(move || deps::list_fsr_modified(&gpu))
+        .await
+        .map_err(|e| format!("Não foi possível consultar as versões do FSR modificado: {e}"))?
+}
+
+#[tauri::command]
+async fn install_fsr_modified(launcher: State<'_, Launcher>, tag: Option<String>) -> Result<String, String> {
+    if tools::game_running() {
+        return Err("Feche o jogo antes de baixar o FSR modificado.".into());
+    }
+    let root = launcher.root.clone();
+    let gpu = launcher.hardware().gpu;
+    tauri::async_runtime::spawn_blocking(move || deps::install_fsr_modified(&root, &gpu, tag.as_deref()))
+        .await
+        .map_err(|e| format!("Falha ao baixar o FSR modificado: {e}"))?
+}
+
+#[tauri::command]
 fn list_mods(launcher: State<'_, Launcher>) -> Vec<ModInfo> {
     tools::list_mods(&launcher.root)
 }
@@ -851,6 +897,8 @@ fn main() {
             measure_cache,
             clear_cache,
             install_xess,
+            list_fsr_modified,
+            install_fsr_modified,
             list_mods,
             toggle_mod
         ])

@@ -100,7 +100,12 @@ Get-ChildItem env:SANJAKE_* -ErrorAction SilentlyContinue | ForEach-Object { Rem
 $env:SANJAKE_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'sanjake\cache'
 $env:SANJAKE_DATA_DIR  = Join-Path $env:LOCALAPPDATA 'sanjake\data'
 $env:SANJAKE_DLSS_PATH = Join-Path $bin 'dlss'
-$env:SANJAKE_FSR_PATH  = Join-Path $bin 'fsr'
+$fsrDir = Join-Path $bin 'fsr'
+if ($opt['fsr_version'] -eq 'modified') {
+    $fsrModifiedDir = Join-Path $bin 'fsr-modified'
+    if (Test-Path (Join-Path $fsrModifiedDir 'amd_fidelityfx_upscaler_dx12.dll')) { $fsrDir = $fsrModifiedDir }
+}
+$env:SANJAKE_FSR_PATH  = $fsrDir
 New-Item -ItemType Directory -Force $env:SANJAKE_CACHE_DIR, $env:SANJAKE_DATA_DIR | Out-Null
 
 if ($opt['frame_rate'] -ne 'default')        { $env:SANJAKE_FRAME_RATE = $opt['frame_rate'] }
@@ -137,6 +142,7 @@ if ($opt['pipeline_bg_threads'] -ne 'default') { $env:SANJAKE_PIPELINE_BACKGROUN
 if (-not $NoCapture)    { $env:SANJAKE_CAPTURE = $CaptureDir }
 if ($CardTimes)         { $env:SANJAKE_CARD_TIMES = '1' }
 Set-EngineOptions $opt
+if ($opt['fsr_version'] -eq 'modified') { Remove-Item -Path Env:SANJAKE_FSR_VERSION -ErrorAction SilentlyContinue }
 if ($opt.mods -eq 'off') { $env:SANJAKE_NO_MODS = '1' }
 if ($opt.perf_overlay -in '0','small','1','full') { $env:SANJAKE_PERF_OVERLAY = $opt.perf_overlay }
 if ($Workers -gt 0)     { $env:SANJAKE_SUBRENDER_WORKERS = "$Workers" }

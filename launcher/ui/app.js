@@ -81,7 +81,7 @@ const SPECIAL_LABELS = {
   ds_lightbar: { dynamic: 'Dinâmica', off: 'Desligada', blue: 'Azul', red: 'Vermelho', amber: 'Âmbar', magenta: 'Magenta', white: 'Branco' },
   ds_trigger_strength: { strong: 'Forte', medium: 'Médio', weak: 'Fraco', off: 'Desligado' },
   ds_touchpad: { off: 'Desligado', map: 'Mapa', auto: 'Automático', split: 'Dividido' },
-  fsr_version: { default: 'Padrão (mais nova)', '4.1.2': 'FSR 4.1.2', '3.1.6': 'FSR 3.1.6', '2.3.4': 'FSR 2.3.4' },
+  fsr_version: { default: 'Padrão (mais nova)', '4.1.2': 'FSR 4.1.2', '3.1.6': 'FSR 3.1.6', '2.3.4': 'FSR 2.3.4', modified: 'FSR 4.1 modificado (INT8)' },
   fsr_fg_version: { default: 'Padrão (mais nova)', '3.1': '3.1', '4.0': '4.0 (RX 9000, experimental)' },
   dlss_preset: { a: 'A', b: 'B', c: 'C', d: 'D', e: 'E', f: 'F', g: 'G', h: 'H', i: 'I', j: 'J', k: 'K', l: 'L', m: 'M', n: 'N', o: 'O' },
   panel_corner: { 'top-left': 'Superior esquerdo', 'top-right': 'Superior direito', 'bottom-left': 'Inferior esquerdo', 'bottom-right': 'Inferior direito' },
@@ -160,6 +160,12 @@ let lastProfile = null;
 let pageSearch = '';
 let lastLaunchError = '';
 let xessBusy = false;
+let fsrModBusy = false;
+let fsrModChoices = null;
+let fsrModChoice = '';
+let fsrModListError = '';
+let fsrModLoading = false;
+let lastStandardFsr = 'default';
 let benchLoaded = false;
 let benchList = [];
 let benchDuration = 90;
@@ -833,10 +839,26 @@ function defRow(def, kind) {
   const isSettings = kind === 'settings';
   const fallback = kind === 'runtime' ? (RUNTIME_DEFAULTS[def.key] ?? def.choices[0]) : (def.choices.includes('default') ? 'default' : def.choices[0]);
   const current = isSettings ? (state.settings[def.key] ?? 'default') : (state.options[def.key] ?? fallback);
-  const choices = [...def.choices];
+  const choices = def.key === 'fsr_version' && !(state.status && state.status.fsrModified)
+    ? def.choices.filter((c) => c !== 'modified')
+    : [...def.choices];
   if (!choices.includes(current)) choices.push(current);
   const defaultChoice = isSettings ? 'default' : (def.choices.includes('default') ? 'default' : fallback);
   const control = choiceControl(def.key, choices, current, (v) => {
+    if (!isSettings && def.key === 'fsr_version') {
+      if (v !== 'modified') {
+        lastStandardFsr = v;
+        fsrModChoice = 'off';
+      } else {
+        if (current !== 'modified') lastStandardFsr = current;
+        if (state.status && state.status.fsrModified) fsrModChoice = state.status.fsrModifiedVersion || fsrModChoice;
+      }
+      mutate(() => setOptionRaw(def.key, v));
+      if (v === 'modified') toast(tr('FSR modificado selecionado e em uso. FSR padrão desativado.', 'Modified FSR selected and in use. Standard FSR disabled.'), 'ok');
+      else if (current === 'modified') toast(tr('FSR modificado desativado. FSR padrão reativado.', 'Modified FSR disabled. Standard FSR restored.'), 'ok');
+      if (currentPage === 'image') renderPage();
+      return;
+    }
     mutate(() => { if (isSettings) setSettingRaw(def.key, v); else setOptionRaw(def.key, v); });
   }, false, defaultChoice);
   return rowNode({ key: def.key, label: def.label, hint: def.hint, control, searchKey: def.key });
@@ -995,6 +1017,181 @@ function renderProfiles(content) {
 
 }
 
+function fsrVersion() {
+  return state.options.fsr_version || 'default';
+}
+
+function prettyFsrModTag(tag) {
+  return String(tag || '').replace(/^FSR[_-]?/, 'FSR ').replace(/_/g, ' ');
+}
+
+function ensureFsrModChoices() {
+  if (fsrModChoices !== null || fsrModLoading) return;
+  fsrModLoading = true;
+  setTimeout(() => loadFsrModChoices(), 0);
+}
+
+async function loadFsrModChoices(force = false) {
+  if (force) fsrModLoading = true;
+  fsrModListError = '';
+  if (currentPage === 'image' || currentPage === 'tools') renderPage();
+  try {
+    const list = await invoke('list_fsr_modified');
+    fsrModChoices = Array.isArray(list) ? list : [];
+    const st = state.status || {};
+    if (!(fsrModChoice === 'off' || fsrModChoices.some((c) => c.tag === fsrModChoice))) fsrModChoice = '';
+    if (!fsrModChoice) {
+      if (st.fsrModified && fsrVersion() === 'modified' && fsrModChoices.some((c) => c.tag === st.fsrModifiedVersion)) {
+        fsrModChoice = st.fsrModifiedVersion;
+      } else if (st.fsrModified) {
+        fsrModChoice = 'off';
+      } else {
+        const rec = fsrModChoices.find((c) => c.recommended) || fsrModChoices[0];
+        fsrModChoice = rec ? rec.tag : 'off';
+      }
+    }
+  } catch (e) {
+    fsrModListError = typeof e === 'string' ? e : e.message || String(e);
+    fsrModChoices = fsrModChoices || [];
+  } finally {
+    fsrModLoading = false;
+    if (currentPage === 'image' || currentPage === 'tools') renderPage();
+  }
+}
+
+function fsrModifiedRow() {
+  const st = state.status || {};
+  const installed = !!st.fsrModified;
+  const installedTag = installed ? (st.fsrModifiedVersion || '') : '';
+  const active = installed && fsrVersion() === 'modified';
+  ensureFsrModChoices();
+  const choices = fsrModChoices || [];
+  const controls = [];
+
+  if (installed) {
+    const pretty = prettyFsrModTag(installedTag) || tr('Baixado', 'Downloaded');
+    controls.push(h('span', {
+      class: 'status-val', title: installedTag, style: 'font-family:inherit;white-space:normal;text-align:right;max-width:300px;' + (active ? 'color:#5fe0a1' : 'color:#ffbd5c'),
+    }, active
+      ? tr('✓ Baixado e em uso: ', '✓ Downloaded and in use: ') + pretty
+      : tr('Baixado, mas desativado: ', 'Downloaded, but disabled: ') + pretty));
+  }
+
+  if (fsrModListError) {
+    controls.push(h('span', { class: 'status-val', style: 'color:#ff8f8f;max-width:340px;white-space:normal', role: 'alert' }, fsrModListError));
+    controls.push(h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadFsrModChoices(true) }, 'Tentar de novo'));
+  } else {
+    const sel = h('select', {
+      'aria-label': tr('Versão do FSR modificado', 'Modified FSR version'),
+      disabled: fsrModLoading || fsrModBusy,
+      onchange: async (e) => {
+        fsrModChoice = e.target.value;
+        if (fsrModChoice === 'off' && fsrVersion() === 'modified') {
+          const restore = lastStandardFsr && lastStandardFsr !== 'modified' ? lastStandardFsr : 'default';
+          mutate(() => setOptionRaw('fsr_version', restore));
+          const ok = await saveNow(false);
+          if (ok) toast(tr('FSR modificado desativado. FSR padrão reativado.', 'Modified FSR disabled. Standard FSR restored.'), 'ok');
+        }
+        if (currentPage === 'image' || currentPage === 'tools') renderPage();
+      },
+      style: 'min-width:260px;max-width:380px',
+    });
+    sel.append(h('option', { value: 'off', selected: fsrModChoice === 'off' }, tr('Desativado (FSR padrão)', 'Disabled (standard FSR)')));
+    if (fsrModLoading) {
+      sel.append(h('option', { value: '', disabled: true }, 'Carregando versões...'));
+    } else if (choices.length === 0) {
+      sel.append(h('option', { value: '', disabled: true }, 'Nenhuma versão disponível'));
+    } else {
+      const options = [...choices];
+      if (installedTag && !options.some((c) => c.tag === installedTag)) {
+        options.unshift({ tag: installedTag, name: prettyFsrModTag(installedTag), sizeMb: 0, recommended: false });
+      }
+      if (fsrModChoice !== 'off' && !options.some((c) => c.tag === fsrModChoice)) fsrModChoice = installedTag || 'off';
+      for (const c of options) {
+        const mb = c.sizeMb ? ` • ${Number(c.sizeMb).toLocaleString(locale, { maximumFractionDigits: 1 })} MB` : '';
+        const label = `${c.name || c.tag}${c.recommended ? tr(' (recomendada)', ' (recommended)') : ''}${mb}`;
+        sel.append(h('option', { value: c.tag, selected: c.tag === fsrModChoice }, label));
+      }
+    }
+    controls.push(h('span', { class: 'select-wrap' }, sel));
+
+    const sameInstalled = !!installedTag && fsrModChoice === installedTag;
+    let btnLabel = tr('Baixar', 'Download');
+    let btnAction = installFsrModified;
+    let btnDisabled = fsrModBusy || fsrModLoading || !fsrModChoice || fsrModChoice === 'off';
+    if (sameInstalled && active) {
+      btnLabel = tr('Baixado', 'Downloaded');
+      btnAction = null;
+      btnDisabled = true;
+    } else if (sameInstalled) {
+      btnLabel = tr('Usar', 'Use');
+      btnAction = activateFsrModified;
+    }
+    if (fsrModBusy) btnLabel = 'Baixando...';
+    controls.push(h('button', {
+      type: 'button', class: 'btn btn-sm', disabled: btnDisabled,
+      title: btnAction === null
+        ? tr('FSR modificado baixado e em uso. Escolha "Desativado" ou outra versão em Versão do FSR para voltar ao FSR padrão.',
+          'Modified FSR downloaded and in use. Choose "Disabled" or another version under FSR version to return to standard FSR.')
+        : tr('Baixa a versão modificada escolhida do repositório OptiScaler Extras, confere o SHA-256 e a seleciona para uso no lugar do FSR padrão. É um DLL de terceiros (não assinado).',
+          'Downloads the selected modified version from the OptiScaler Extras repository, checks its SHA-256 and selects it in place of standard FSR. It is an unsigned third-party DLL.'),
+      onclick: btnAction || undefined,
+    }, btnLabel));
+  }
+
+  let hint;
+  if (active) {
+    hint = tr('FSR modificado baixado e em uso. O FSR padrão fica desativado enquanto ele estiver selecionado; escolha "Desativado" acima (ou outra versão em Versão do FSR) para voltar ao FSR padrão.',
+      'Modified FSR downloaded and in use. Standard FSR stays disabled while it is selected; choose "Disabled" above (or another version under FSR version) to return to standard FSR.');
+  } else if (installed) {
+    hint = tr('FSR modificado baixado, mas desativado: o FSR padrão está em uso. Selecione a versão baixada na lista e clique em Usar, ou escolha "FSR 4.1 modificado (INT8)" em Versão do FSR.',
+      'Modified FSR downloaded, but disabled: standard FSR is in use. Select the downloaded version in the list and click Use, or choose "FSR 4.1 modified (INT8)" under FSR version.');
+  } else {
+    hint = tr('Escolha uma versão modificada (INT8) do repositório OptiScaler Extras e baixe; "Desativado" mantém só o FSR padrão. Depois de baixar, ela é selecionada e passa a ser usada no lugar do FSR padrão.',
+      'Pick a modified version (INT8) from the OptiScaler Extras repository and download it; "Disabled" keeps standard FSR only. After downloading, it is selected and used in place of standard FSR.');
+  }
+  const control = h('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end' }, controls);
+  return rowNode({ key: 'fsr_modified', label: 'FSR 4.1 modificado (INT8)', hint, control });
+}
+
+async function activateFsrModified() {
+  if (fsrModBusy) return;
+  const prev = fsrVersion();
+  if (prev !== 'modified') lastStandardFsr = prev;
+  const tag = (state.status && state.status.fsrModifiedVersion) || fsrModChoice;
+  fsrModChoice = tag;
+  mutate(() => setOptionRaw('fsr_version', 'modified'));
+  const saved = await saveNow(false);
+  if (saved) {
+    toast(tr('FSR modificado selecionado e em uso: ', 'Modified FSR selected and in use: ') + tag + tr('. FSR padrão desativado.', '. Standard FSR disabled.'), 'ok');
+  }
+  if (currentPage === 'image' || currentPage === 'tools') renderPage();
+}
+
+async function installFsrModified() {
+  if (fsrModBusy || !fsrModChoice || fsrModChoice === 'off') return;
+  const prev = fsrVersion();
+  if (prev !== 'modified') lastStandardFsr = prev;
+  const tag = fsrModChoice;
+  fsrModBusy = true;
+  if (currentPage === 'image' || currentPage === 'tools') renderPage();
+  try {
+    const installedTag = await invoke('install_fsr_modified', { tag });
+    const boot = await invoke('bootstrap');
+    state.status = boot.status;
+    mutate(() => setOptionRaw('fsr_version', 'modified'));
+    fsrModChoice = installedTag;
+    const saved = await saveNow(false);
+    if (!saved) throw new Error(tr('O FSR modificado foi baixado, mas não foi possível salvar a seleção.', 'Modified FSR was downloaded, but the selection could not be saved.'));
+    toast(tr('FSR modificado baixado, selecionado e em uso: ', 'Modified FSR downloaded, selected and in use: ') + installedTag + tr('. FSR padrão desativado.', '. Standard FSR disabled.'), 'ok');
+  } catch (e) {
+    toast(typeof e === 'string' ? e : e.message || String(e), 'err');
+  } finally {
+    fsrModBusy = false;
+    if (currentPage === 'image' || currentPage === 'tools') renderPage();
+  }
+}
+
 async function installXess() {
   if (xessBusy) return;
   xessBusy = true;
@@ -1024,6 +1221,12 @@ function renderStatus(content) {
   grid.append(statusCard('Programa do Sanjake', st.sanjakeExe ? 'ok' : 'bad', st.sanjakeExe ? 'encontrado' : 'ausente'));
   grid.append(statusCard('Direct3D 12 Agility SDK', st.agility ? 'ok' : 'bad', st.agility ? 'encontrado' : 'ausente'));
   grid.append(statusCard('AMD FidelityFX (FSR)', st.fsr ? 'ok' : 'warn', st.fsr ? 'encontrado' : 'ausente (opcional)'));
+  const fsrModActive = st.fsrModified && fsrVersion() === 'modified';
+  grid.append(statusCard('AMD FSR 4.1 modificado (INT8)', st.fsrModified ? (fsrModActive ? 'ok' : 'warn') : 'warn',
+    st.fsrModified
+      ? (fsrModActive ? (st.fsrModifiedVersion || tr('Baixado e em uso', 'Downloaded and in use')) : tr('Baixado (desativado)', 'Downloaded (disabled)'))
+      : 'não baixado (Ajustes → Imagem)',
+    st.fsrModified ? (st.fsrModifiedVersion || '') : 'Baixe em Ajustes → Imagem → Versão do FSR.'));
   if (hw().hasNvidia) grid.append(statusCard('NVIDIA DLSS', st.dlss ? (st.dlssRr ? 'ok' : 'warn') : 'warn', st.dlss ? (st.dlssRr ? 'encontrado' : 'sem Ray Reconstruction') : 'ausente (opcional)'));
   if (st.xess) {
     grid.append(statusCard('Intel XeSS (geração de quadros)', 'ok', 'encontrado'));
@@ -1274,7 +1477,10 @@ function renderImage(content) {
     key: 'amd_texture_distance', label: 'Texturas mais nítidas à distância (AMD, 11 GB ou mais)', hint: 'Ligada: distância das texturas em 1,5, mantendo detalhe mais longe com menos pop-in. Custa um pouco de desempenho.',
     control: toggleControl(getAmdTextureDistance(), (v) => mutate(() => applyAmdTextureDistance(v))),
   }));
-  renderDefsSection(sec, imageEngineDefs, 'engine');
+  for (const def of imageEngineDefs) {
+    sec.append(defRow(def, 'engine'));
+    if (def.key === 'fsr_version') sec.append(fsrModifiedRow());
+  }
   sec.append(banner('Estas opções vão para os ajustes do jogo: no jogo, o F10 ainda as muda; o F9 mostra o painel de desempenho.'));
   content.append(sec);
 }

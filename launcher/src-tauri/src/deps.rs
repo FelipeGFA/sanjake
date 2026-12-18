@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const XESS_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
@@ -100,6 +101,10 @@ struct Answer {
 }
 
 fn ask(url: &str, verb: &str, follow: bool) -> Result<Answer> {
+    ask_with_headers(url, verb, follow, None)
+}
+
+fn ask_with_headers(url: &str, verb: &str, follow: bool, headers: Option<&str>) -> Result<Answer> {
     let (host, port, path) = split(url)?;
     let agent = wide(concat!("SANJAKE/", env!("CARGO_PKG_VERSION")));
     // SAFETY: terminated strings that outlive each call; handles kept in `Handle`s.
@@ -130,7 +135,12 @@ fn ask(url: &str, verb: &str, follow: bool) -> Result<Answer> {
             let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32);
         }
-        if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
+        let headers_w: Vec<u16> = headers.map(|h| h.encode_utf16().chain(std::iter::once(0)).collect()).unwrap_or_default();
+        let (headers_ptr, headers_len) = match headers {
+            Some(_) => (headers_w.as_ptr(), headers_w.len().saturating_sub(1) as u32),
+            None => (std::ptr::null(), 0),
+        };
+        if WinHttpSendRequest(request.0, headers_ptr, headers_len, std::ptr::null(), 0, 0, 0) == 0 {
             return Err(last_error(&format!("a requisição a {host}")));
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
@@ -139,6 +149,31 @@ fn ask(url: &str, verb: &str, follow: bool) -> Result<Answer> {
         let status = number_header(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
         Ok(Answer { _session: session, _connection: connection, request, status })
     }
+}
+
+fn read_body(answer: &Answer, url: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: a request answered; a buffer of its length.
+        if unsafe { WinHttpReadData(answer.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) } == 0 {
+            return Err(last_error(&format!("lendo {url}")));
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    Ok(out)
+}
+
+fn get_text(url: &str, headers: &str) -> Result<String> {
+    let answer = ask_with_headers(url, "GET", true, Some(headers))?;
+    if answer.status != 200 {
+        bail!("{url} respondeu {}", answer.status);
+    }
+    String::from_utf8(read_body(&answer, url)?).context("resposta não é UTF-8")
 }
 
 fn number_header(request: &Handle, which: u32) -> Option<u32> {
@@ -277,13 +312,19 @@ fn signed_by(path: &Path, who: &str) -> bool {
     signer(path).is_ok_and(|s| s.contains(who))
 }
 
+fn tar_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from)
+        .join("System32")
+        .join("tar.exe")
+}
+
 /// The members of `archive` into `dir` with the system's `tar.exe`; its window hidden.
 fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::fs::create_dir_all(dir).with_context(|| format!("criando {}", dir.display()))?;
-    let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
-    let tar = system.join("System32").join("tar.exe");
+    let tar = tar_exe();
     let output = std::process::Command::new(&tar)
         .arg("-xf")
         .arg(archive)
@@ -297,6 +338,26 @@ fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
         bail!("tar não extraiu {} ({}): {}", archive.display(), output.status, String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(())
+}
+
+fn archive_members(archive: &Path) -> Result<Vec<String>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tar = tar_exe();
+    let output = std::process::Command::new(&tar)
+        .arg("-tf")
+        .arg(archive)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .with_context(|| format!("executando {}", tar.display()))?;
+    if !output.status.success() {
+        bail!("tar não listou {} ({}): {}", archive.display(), output.status, String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().trim_end_matches('/').to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 /// Installs XeSS into `<root>\bin\xess`; an already installed pair is kept.
@@ -344,6 +405,282 @@ fn install_xess_in(dir: &Path, temp: &Path) -> Result<()> {
     Ok(())
 }
 
+// ── FSR 4.1 modificado (INT8) ────────────────────────────────────────────────
+// O mesmo catálogo que o OptiScaler Client usa: builds INT8 modificados do FSR 4
+// (zgauthier2000/cyboman) publicados em Optiscaler-Client/OptiScaler-Extras.
+const FSR_MOD_REPO: &str = "Optiscaler-Client/OptiScaler-Extras";
+const FSR_MOD_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
+#[derive(Debug, Clone, PartialEq)]
+struct FsrModRelease {
+    tag: String,
+    name: String,
+    asset_name: String,
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FsrModChoice {
+    pub tag: String,
+    pub name: String,
+    pub asset: String,
+    pub size_mb: f64,
+    pub recommended: bool,
+}
+
+/// `4.1.2` de uma tag como `FSR_4.1.2_RX6000_Exact` ou `FSR_4.1.1b`.
+fn fsr_tag_version(tag: &str) -> Option<(u32, u32, u32)> {
+    for part in tag.split('_') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if !digits.contains('.') {
+            continue;
+        }
+        let mut it = digits.split('.').map(|p| p.parse::<u32>().ok());
+        let (Some(a), Some(b), Some(c)) = (it.next().flatten(), it.next().flatten(), it.next().flatten()) else { continue };
+        return Some((a, b, c));
+    }
+    None
+}
+
+fn fsr_tag_arch(tag: &str) -> Option<u32> {
+    let t = tag.to_ascii_uppercase();
+    if t.contains("RX6000") {
+        Some(6000)
+    } else if t.contains("RX7000") {
+        Some(7000)
+    } else {
+        None
+    }
+}
+
+fn gpu_fsr_arch(gpu: &str) -> Option<u32> {
+    let g = gpu.to_ascii_uppercase();
+    if g.contains("RX 6000") || g.contains("RX 6") || g.contains("RX6") || g.contains("RDNA2") || g.contains("RDNA 2") {
+        Some(6000)
+    } else if g.contains("RX 7000") || g.contains("RX 7") || g.contains("RX7") || g.contains("RDNA3") || g.contains("RDNA 3") {
+        Some(7000)
+    } else {
+        None
+    }
+}
+
+fn parse_fsr_mod_releases(json: &str) -> Vec<FsrModRelease> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(list) = value.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for rel in list {
+        let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else { continue };
+        let tag = tag.trim().trim_start_matches(['v', 'V']);
+        if fsr_tag_version(tag).is_none() {
+            continue;
+        }
+        let name = rel.get("name").and_then(|v| v.as_str()).unwrap_or(tag).trim().to_string();
+        let Some(asset) = rel.get("assets").and_then(|v| v.as_array()).and_then(|assets| {
+            assets.iter().find(|a| {
+                let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                (n.ends_with(".zip") || n.ends_with(".7z")) && a.get("browser_download_url").and_then(|v| v.as_str()).is_some()
+            })
+        }) else {
+            continue;
+        };
+        let asset_name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let url = asset.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let digest = asset.get("digest").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let Some(sha256) = digest.strip_prefix("sha256:") else { continue };
+        if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        out.push(FsrModRelease {
+            tag: tag.to_string(),
+            name,
+            asset_name,
+            url,
+            sha256: sha256.to_ascii_uppercase(),
+            size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+        });
+    }
+    out
+}
+
+type FsrModRank = ((u32, u32, u32), u8, u8, u8, std::cmp::Reverse<usize>);
+
+/// Candidato preferido: maior versão; arquitetura da GPU (RX 6000/RX 7000;
+/// RX 7000 quando desconhecida); `Exact` (mesma imagem da AMD); sem `Lite`;
+/// ordem da API do GitHub no empate.
+fn fsr_mod_rank(r: &FsrModRelease, wanted: Option<u32>, index: usize) -> FsrModRank {
+    let version = fsr_tag_version(&r.tag).unwrap_or((0, 0, 0));
+    let arch = fsr_tag_arch(&r.tag);
+    let arch_score = match (wanted, arch) {
+        (Some(w), Some(a)) if w == a => 3,
+        (Some(_), _) => 0,
+        (None, Some(7000)) => 2,
+        (None, Some(6000)) => 1,
+        (None, _) => 0,
+    };
+    let t = r.tag.to_ascii_lowercase();
+    let exact = u8::from(t.contains("exact") && !t.contains("lossy"));
+    let non_lite = u8::from(!t.contains("lite"));
+    (version, arch_score, exact, non_lite, std::cmp::Reverse(index))
+}
+
+fn pick_fsr_mod_release(json: &str, gpu: &str) -> Option<FsrModRelease> {
+    let wanted = gpu_fsr_arch(gpu);
+    parse_fsr_mod_releases(json)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, r)| fsr_tag_version(&r.tag).map(|_| (r, i)))
+        .max_by_key(|(r, i)| fsr_mod_rank(r, wanted, *i))
+        .map(|(r, _)| r)
+}
+
+fn release_by_tag(json: &str, tag: &str) -> Option<FsrModRelease> {
+    let tag = tag.trim();
+    parse_fsr_mod_releases(json).into_iter().find(|r| r.tag.eq_ignore_ascii_case(tag))
+}
+
+fn fsr_mod_api_json() -> Result<String> {
+    let api = format!("https://api.github.com/repos/{FSR_MOD_REPO}/releases?per_page=30");
+    let headers = format!(
+        "User-Agent: SANJAKE/{}\r\nAccept: application/vnd.github+json\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    get_text(&api, &headers)
+}
+
+fn fsr_mod_choices(json: &str, gpu: &str) -> Vec<FsrModChoice> {
+    let wanted = gpu_fsr_arch(gpu);
+    let mut releases: Vec<(FsrModRelease, usize)> = parse_fsr_mod_releases(json)
+        .into_iter()
+        .filter(|r| fsr_tag_version(&r.tag).is_some())
+        .enumerate()
+        .map(|(i, r)| (r, i))
+        .collect();
+    releases.sort_by_key(|(r, i)| std::cmp::Reverse(fsr_mod_rank(r, wanted, *i)));
+    let recommended = releases.first().map(|(r, _)| r.tag.clone());
+    releases
+        .into_iter()
+        .map(|(r, _)| FsrModChoice {
+            recommended: recommended.as_deref() == Some(r.tag.as_str()),
+            tag: r.tag,
+            name: r.name,
+            asset: r.asset_name,
+            size_mb: ((r.size as f64 / 1_048_576.0) * 10.0).round() / 10.0,
+        })
+        .collect()
+}
+
+/// Todas as versões modificadas publicadas no repositório Extras, da mais nova
+/// para a mais antiga, com a recomendada para a GPU marcada.
+pub fn list_fsr_modified(gpu: &str) -> Result<Vec<FsrModChoice>, String> {
+    let json = fsr_mod_api_json().map_err(|e| format!("Não foi possível consultar as versões do FSR modificado: {e:#}"))?;
+    Ok(fsr_mod_choices(&json, gpu))
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_file(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Baixa a versão escolhida (ou a mais nova compatível com a GPU, se `tag` for
+/// `None`) do FSR 4.1 modificado (INT8, OptiScaler Extras) e a instala em
+/// `<root>\bin\fsr-modified` junto do loader e da geração de quadros de `bin\fsr`.
+/// Devolve a tag da release instalada.
+pub fn install_fsr_modified(root: &Path, gpu: &str, tag: Option<&str>) -> Result<String, String> {
+    let base = root.join("bin").join("fsr");
+    if !base.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+        return Err("Não foi possível baixar o FSR modificado: bin\\fsr\\amd_fidelityfx_loader_dx12.dll não existe.".into());
+    }
+    let temp = std::env::temp_dir().join(format!("sanjake-fsr-mod-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let result = install_fsr_modified_in(root, gpu, tag, &temp);
+    let _ = std::fs::remove_dir_all(&temp);
+    result.map_err(|e| format!("Não foi possível baixar o FSR modificado: {e:#}"))
+}
+
+fn install_fsr_modified_in(root: &Path, gpu: &str, tag: Option<&str>, temp: &Path) -> Result<String> {
+    let json = fsr_mod_api_json()?;
+    let release = match tag.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tag) => release_by_tag(&json, tag).with_context(|| format!("a versão {tag} não está mais disponível no repositório"))?,
+        None => pick_fsr_mod_release(&json, gpu).context("nenhuma release modificada encontrada no repositório")?,
+    };
+    std::fs::create_dir_all(temp).with_context(|| format!("criando {}", temp.display()))?;
+    let archive = temp.join(&release.asset_name);
+    download(&release.url, &archive)?;
+    let got = sha256_file(&archive)?;
+    if !got.eq_ignore_ascii_case(&release.sha256) {
+        bail!("o SHA-256 do download é {got}, não {}; nada foi instalado", release.sha256);
+    }
+    let extracted = temp.join("x");
+    let _ = std::fs::remove_dir_all(&extracted);
+    // Só os arquivos esperados, nunca um caminho com `..` ou absoluto vindo do zip.
+    let members: Vec<String> = archive_members(&archive)?
+        .into_iter()
+        .filter(|m| {
+            let base = m.rsplit(['/', '\\']).next().unwrap_or(m);
+            (base.eq_ignore_ascii_case(FSR_MOD_DLL) || base.eq_ignore_ascii_case("NOTICE.md"))
+                && !m.starts_with('/')
+                && !m.starts_with('\\')
+                && !m.split(['/', '\\']).any(|p| p == "..")
+        })
+        .collect();
+    if members.is_empty() {
+        bail!("o pacote não contém amd_fidelityfx_upscaler_dx12.dll");
+    }
+    unzip(&archive, &extracted, &members)?;
+    let upscaler = find_file(&extracted, FSR_MOD_DLL).context("o pacote não contém amd_fidelityfx_upscaler_dx12.dll")?;
+    let head = std::fs::read(&upscaler).with_context(|| format!("abrindo {}", upscaler.display()))?;
+    if head.len() < 2 || &head[..2] != b"MZ" {
+        bail!("o arquivo baixado não é uma DLL do Windows");
+    }
+    let bin = root.join("bin");
+    let stage = bin.join(format!("fsr-modified.stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).with_context(|| format!("criando {}", stage.display()))?;
+    std::fs::copy(&upscaler, stage.join(FSR_MOD_DLL))?;
+    std::fs::copy(
+        bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"),
+        stage.join("amd_fidelityfx_loader_dx12.dll"),
+    )?;
+    let fg = bin.join("fsr").join("amd_fidelityfx_framegeneration_dx12.dll");
+    if fg.is_file() {
+        std::fs::copy(&fg, stage.join("amd_fidelityfx_framegeneration_dx12.dll"))?;
+    }
+    if let Some(notice) = find_file(&extracted, "NOTICE.md") {
+        let _ = std::fs::copy(notice, stage.join("NOTICE-FSR4-Mod.txt"));
+    }
+    std::fs::write(
+        stage.join("version.txt"),
+        format!("{}\n{}\n{}\n", release.tag, release.name, release.asset_name),
+    )?;
+    let target = bin.join("fsr-modified");
+    let old = bin.join(format!("fsr-modified.old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&old);
+    if target.is_dir() {
+        std::fs::rename(&target, &old).with_context(|| format!("substituindo {}", target.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&stage, &target) {
+        if old.is_dir() {
+            let _ = std::fs::rename(&old, &target);
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e).with_context(|| format!("instalando {}", target.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(release.tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,4 +704,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const SAMPLE_RELEASES: &str = r#"[
+        {"tag_name":"FSR_4.1.2_RX7000_Exact","name":"FSR 4.1.2 (Exact) - RX7000 - INT 8","assets":[{"name":"FSR4_INT8_4.1.2_RX7000_Exact.zip","browser_download_url":"https://example.test/rx7000.zip","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"tag_name":"FSR_4.1.2_RX6000_Exact","name":"FSR 4.1.2 (Exact) - RX6000 - INT 8","assets":[{"name":"FSR4_INT8_4.1.2_RX6000_Exact.zip","browser_download_url":"https://example.test/rx6000.zip","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]},
+        {"tag_name":"FSR_4.1.2_Lite_RX7000_Lossy","name":"FSR 4.1.2 Lite (Lossy) - RX7000 - INT 8","assets":[{"name":"FSR4_INT8_4.1.2_Lite_RX7000_Lossy.zip","browser_download_url":"https://example.test/lite-lossy.zip","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]},
+        {"tag_name":"FSR_4.1.1b","name":"FSR 4.1.1b - INT 8","assets":[{"name":"FSR4_INT8_4.1.1b.7z","browser_download_url":"https://example.test/411b.7z","digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]},
+        {"tag_name":"FSR_4.1.9_NoDigest","name":"sem hash","assets":[{"name":"x.zip","browser_download_url":"https://example.test/x.zip"}]}
+    ]"#;
+
+    #[test]
+    fn fsr_mod_pick_follows_gpu_and_prefers_exact() {
+        assert_eq!(pick_fsr_mod_release(SAMPLE_RELEASES, "AMD Radeon RX 6650 XT").unwrap().asset_name, "FSR4_INT8_4.1.2_RX6000_Exact.zip");
+        assert_eq!(pick_fsr_mod_release(SAMPLE_RELEASES, "AMD Radeon RX 7900 XTX").unwrap().asset_name, "FSR4_INT8_4.1.2_RX7000_Exact.zip");
+        assert_eq!(pick_fsr_mod_release(SAMPLE_RELEASES, "AMD Radeon RX 9070 XT").unwrap().asset_name, "FSR4_INT8_4.1.2_RX7000_Exact.zip");
+        assert_eq!(fsr_tag_version("FSR_4.1.1b"), Some((4, 1, 1)));
+        assert_eq!(fsr_tag_version("FSR_4.0.2c"), Some((4, 0, 2)));
+        assert!(parse_fsr_mod_releases(SAMPLE_RELEASES).iter().all(|r| r.tag != "FSR_4.1.9_NoDigest"));
+    }
+
+    #[test]
+    fn fsr_mod_list_offers_every_release_and_marks_gpu_pick() {
+        let choices = fsr_mod_choices(SAMPLE_RELEASES, "AMD Radeon RX 6650 XT");
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices.iter().filter(|c| c.recommended).count(), 1);
+        let rec = choices.iter().find(|c| c.recommended).unwrap();
+        assert_eq!(rec.tag, "FSR_4.1.2_RX6000_Exact");
+        assert_eq!(choices.last().unwrap().tag, "FSR_4.1.1b");
+        assert!(release_by_tag(SAMPLE_RELEASES, "fsr_4.1.2_lite_rx7000_lossy").is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn fsr_mod_network_install_check() {
+        let root = std::env::temp_dir().join(format!("sanjake-fsr-mod-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fsr = root.join("bin").join("fsr");
+        std::fs::create_dir_all(&fsr).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        std::fs::copy(repo.join("bin").join("fsr").join("amd_fidelityfx_loader_dx12.dll"), fsr.join("amd_fidelityfx_loader_dx12.dll")).unwrap();
+        let list = list_fsr_modified("AMD Radeon RX 6650 XT").unwrap();
+        println!("{} versions; first: {} (recommended={})", list.len(), list[0].tag, list[0].recommended);
+        assert!(list.iter().any(|c| c.tag == "FSR_4.1.2_RX7000_Exact"));
+        let tag = install_fsr_modified(&root, "AMD Radeon RX 6650 XT", Some("FSR_4.1.2_RX6000_Exact")).unwrap();
+        println!("installed {tag}");
+        assert_eq!(tag, "FSR_4.1.2_RX6000_Exact");
+        assert!(root.join("bin").join("fsr-modified").join("amd_fidelityfx_upscaler_dx12.dll").is_file());
+        assert!(root.join("bin").join("fsr-modified").join("version.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

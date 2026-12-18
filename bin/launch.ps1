@@ -221,7 +221,15 @@ if ($opt['dlss_version'] -ne 'newest') {
     $olderDlss = Join-Path $bin ("dlss-" + $opt['dlss_version'])
     if (Test-Path (Join-Path $olderDlss 'nvngx_dlss.dll')) { $env:SANJAKE_DLSS_PATH = $olderDlss }
 }
-$env:SANJAKE_FSR_PATH = Join-Path $bin 'fsr'
+$fsrDir = Join-Path $bin 'fsr'
+if ($opt['fsr_version'] -eq 'modified') {
+    $fsrModifiedDir = Join-Path $bin 'fsr-modified'
+    if (-not (Test-Path (Join-Path $fsrModifiedDir 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        throw "fsr_version = modified, mas o FSR modificado não está instalado em bin\fsr-modified (baixe pelo launcher)"
+    }
+    $fsrDir = $fsrModifiedDir
+}
+$env:SANJAKE_FSR_PATH = $fsrDir
 if ($opt['window_mode'] -ne 'default') { $env:SANJAKE_DISPLAY_MODE = $opt['window_mode'] }
 if ($opt['display_size']) { $env:SANJAKE_DISPLAY_SIZE = $opt['display_size'] }
 if ($opt['fg_backend'] -ne 'default') { $env:SANJAKE_FG_BACKEND = $opt['fg_backend'] }
@@ -268,6 +276,7 @@ $env:SANJAKE_STREAM_PRESSURE = '1'
 $env:SANJAKE_PERF_OVERLAY = $opt.perf_overlay
 if ($opt.card_times -eq 'on') { $env:SANJAKE_CARD_TIMES = '1' }
 Set-EngineOptions $opt
+if ($opt['fsr_version'] -eq 'modified') { Remove-Item -Path Env:SANJAKE_FSR_VERSION -ErrorAction SilentlyContinue }
 if ($opt.mods -eq 'off') { $env:SANJAKE_NO_MODS = '1' }
 if ($opt['weather_fix'] -eq 'on') { $env:SANJAKE_WEATHER_FIX = '1' }
 foreach ($piece in ([string]$prefs.extra).Split(';')) {

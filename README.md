@@ -1,83 +1,101 @@
-# larp-amd
+# SANJAKE
 
-larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
+**SANJAKE** é uma camada de compatibilidade que roda títulos do Xbox Series nativamente no Windows, a partir de arquivos que você fornece. O projeto é focado em desempenho em **AMD Radeon** (RX 6000, RX 7000 e RX 9000) e também funciona em NVIDIA e Intel.
 
-**This repository contains no game files, code or assets.** You supply your own. larp-amd is not affiliated with or endorsed by any game developer or publisher.
-
-**[⬇ Download the latest release](https://github.com/iceboerg00/larp-amd/releases/latest)** — one zip, ready to run.
+**Este repositório não contém arquivos, códigos ou assets do jogo.** Você fornece a sua própria cópia. O SANJAKE não é afiliado nem endossado pelo desenvolvedor ou publicadora do jogo.
 
 ---
 
-## Quick start
+## Início rápido
 
-1. **Unpack** the zip into a new, empty folder. Updating? Use a new folder too and copy your old `data\` folder into it (your saves and settings).
-2. **Open `launcher.cmd`.**
-3. On the **Start** tab: **Browse...** to the folder with your files, then press **"Use the recommended settings for this PC"**.
-4. Press **Start game**.
+1. Descompacte o pacote em uma pasta nova e vazia. Atualizando? Use outra pasta e copie a pasta `data\` antiga para manter saves e configurações.
+2. Abra `SANJAKE.cmd` ou `launcher.cmd`.
+3. No launcher, em **Jogo**, escolha a pasta que contém `game_scarlett_master.exe`.
+4. Use os perfis da **Visão geral** (ou **Ver sugestão** para este PC), ajuste o que quiser e clique em **Jogar**.
 
-The first start builds the shaders for your card once. That takes 10–30 minutes, and the panel at the top counts it; nothing is frozen. Later starts take seconds.
+A primeira execução compila os shaders para a sua placa. Isso pode levar de 10 a 30 minutos; o jogo mostra o andamento. As próximas aberturas são rápidas.
 
-While running: **F10** opens the graphics settings (the same as the launcher's Graphics tab), **F9** shows the frame rate and memory use.
+Durante o jogo: **F10** abre as configurações gráficas, **F9** mostra o painel de desempenho.
 
-| Your card | Console the launcher picks |
+| Sua placa | Console que o launcher sugere |
 |---|---|
-| 12 GB or more | Xbox Series X: the full picture |
-| 8–10 GB | Xbox Series S: lower detail, textures one level down |
+| 12 GB ou mais | Xbox Series X: imagem completa |
+| 8–10 GB | Xbox Series S: menos detalhe, texturas um nível abaixo |
 
-Laptops and PCs with a CPU's built-in graphics: in **Windows Settings → System → Display → Graphics**, set `bin\larp.exe` to **High performance**.
+Em notebooks ou PCs com vídeo integrado: em **Configurações do Windows → Sistema → Tela → Gráficos**, defina `bin\sanjake.exe` como **Alto desempenho**.
 
 ---
 
-## The launcher
+## O launcher
 
-| Tab | What is there |
+O SANJAKE usa um launcher próprio em **Tauri + HTML** (`launcher/`), com identidade visual SANJAKE. Ele reúne as opções do SANJAKE e recursos dos launchers da comunidade.
+
+| Página | O que tem |
 |---|---|
-| **Start** | Folder with your files, recommended settings for your PC, console, language |
-| **Graphics** | Resolution (ultrawide included), display, frame-rate cap, upscaler, frame generation, low latency, detail |
-| **Controls** | Mouse and keyboard, button prompts (key caps, PlayStation, Xbox), your keys |
-| **Problems** | One fix per symptom, expert settings apart, one button back to the defaults |
+| **Visão geral** | Resumo da configuração, perfis gráficos, sugestão para este PC, ajustes rápidos e status |
+| **Jogo** | Pasta do jogo, console, resolução, janela, FPS, upscaler, geração de quadros, baixa latência, texturas, loja offline e mais |
+| **Imagem** | Exposição, gama, HDR, TAA, anti-aliasing, upscaler, efeitos de tela e opções de imagem do F10 |
+| **Qualidade** | Sombras, iluminação, reflexos, água, ray tracing e opções internas do jogo |
+| **Mundo** | População, distâncias de detalhe, vegetação, água, veículos e texturas |
+| **Memória e áudio** | Streaming, DirectStorage, threads de renderização, ganho e reverberação de áudio |
+| **GPU e CPU** | Diagnóstico, pipelines, núcleos, prioridade e opções avançadas |
+| **Shaders** | Substituições DXIL, tradução de shaders e correções por GPU |
+| **Teclado & controles** | Controles, mouse, DualSense, SDL3 e teclas (`bindings.ini`) |
+| **Ferramentas** | Benchmark Series S, logs, ZIP de diagnóstico, cache, mods, saves, pastas e variáveis extras |
 
-Every setting says what it does under it. Options that do nothing on your card are hidden.
-
-**Frame generation:** Intel XeSS 2x by default, on every card. FSR 2x is one pick away and is then paced by AMD's own swap chain.
-
----
-
-## Something goes wrong?
-
-| Symptom | What to do |
-|---|---|
-| Crash while the shaders are built (RX 9000, `amdxc64.dll`) | Fixed in 4.6. Using an older build? Set **Problems → Shader wave width → 32**. |
-| Crash right after the shaders, or later: `exit -2005270523` (the graphics card lost) | Keep **Problems → GPU crash data** on: larp learns from the crash and the next start avoids it. Still happening? Send the logs. |
-| Short stutters while driving | **Problems → Pipeline wait → 8 ms** |
-| Map or pause menu stays blue (8 GB cards) | Fixed in 4.6; else set `stream_budget = default` in `options.ini` |
-| FSR frame generation stutters, flickers or shows black frames | **Problems → Frame generation pacing → larp**, and turn off AMD Adrenalin's global Anti-Lag for larp |
-| "memory allocation of ... bytes failed" | Set Windows' page file to "System managed" (larp needs about 11 GB) |
-| RX 5000, Vega or GTX 10 cards | Not supported: mesh shaders are needed (RX 6000 / RTX 2000 or newer) |
-
-**Reporting a bug:** in the launcher press **"Zip logs for a report"** (your Windows user name is taken out) and attach the zip to an [issue](https://github.com/iceboerg00/larp-amd/issues), with your card, driver version, CPU, RAM and the console you play as.
-
-> ⚠️ **Never run commands or scripts posted in issue comments**, especially lines with `iex`, `irm` or `powershell`. Bot accounts post malware here disguised as fixes. Real fixes come in a release.
+O launcher grava as opções em `options.ini`, o console em `launcher.ini`, as teclas em `bindings.ini`, as preferências em `launcher-ui.ini` e os ajustes gráficos em `%LOCALAPPDATA%\sanjake\data\7952987A\settings.ini`.
 
 ---
 
-## Building from source
+## Compilando o launcher
 
-Windows 10/11 x64, Rust (`rust-toolchain.toml` picks the version), Visual Studio 2022 C++ build tools and the Windows SDK (`dxc.exe`).
+O launcher fica em `launcher/`:
 
 ```powershell
-cargo build --release -p larp
+launcher\build.cmd build
 ```
 
-Copy `target\release\larp.exe` into the `bin\` folder of a release package. Every `LARP_*` switch is listed in [docs/environment-variables.md](docs/environment-variables.md).
+Isso gera `SANJAKE.exe` na raiz (e copia `WebView2Loader.dll`). Para rodar os testes do launcher:
+
+```powershell
+launcher\build.cmd test
+```
+
+## Compilando a camada
+
+Windows 10/11 x64, Rust (`rust-toolchain.toml` escolhe a versão), ferramentas C++ do Visual Studio e Windows SDK (`dxc.exe`).
+
+```powershell
+cargo build --release -p sanjake
+```
+
+Copie `target\release\sanjake.exe` para `bin\sanjake.exe`. As variáveis `SANJAKE_*` estão em [docs/environment-variables.md](docs/environment-variables.md).
 
 ---
 
-## Credits and license
+## Algo deu errado?
 
-- **[larp](https://github.com/larpcity/larp)** and the **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** fork this one builds on, with their contributors.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors, the base of larp.
-- **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera) and **MrEikka/jaxe** (RX 6000 fixes).
-- Everyone whose pull requests are in larp-amd: see the [contributors](https://github.com/iceboerg00/larp-amd/graphs/contributors) and each release's notes.
+| Sintoma | O que fazer |
+|---|---|
+| Travou enquanto os shaders eram compilados (RX 9000, `amdxc64.dll`) | Corrigido na 4.6. Em builds antigas, use **GPU e CPU → Largura da wave → 32**. |
+| Travou logo após os shaders ou depois: `exit -2005270523` (placa de vídeo perdida) | Mantenha **GPU e CPU → Diagnóstico da GPU** ligado: o SANJAKE aprende com a falha e evita na próxima. Ainda acontece? Envie os logs. |
+| Engasgos curtos ao dirigir | **GPU e CPU → Espera por pipeline → 8 ms** |
+| Mapa ou menu de pausa fica azul (placas de 8 GB) | Corrigido na 4.6; senão, use `stream_budget = default` em `options.ini`. |
+| Geração de quadros FSR engasga, pisca ou mostra quadros pretos | **GPU e CPU → Ritmo dos quadros → Desligado** e desligue o Anti-Lag global da AMD para o `sanjake.exe`. |
+| "memory allocation of ... bytes failed" | Deixe o arquivo de paginação do Windows como "Gerenciado pelo sistema" (o SANJAKE precisa de cerca de 11 GB). |
+| RX 5000, Vega ou GTX 10 | Não suportadas: são necessários mesh shaders (RX 6000 / RTX 2000 ou mais novas). |
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+**Relatando um bug:** no launcher, use **Ferramentas → Exportar ZIP** (o seu usuário do Windows é removido do arquivo) e anexe o ZIP junto com placa, versão do driver, CPU, RAM e console.
+
+> **Nunca execute comandos ou scripts postados em comentários de issues**, especialmente linhas com `iex`, `irm` ou `powershell`. Contas automatizadas publicam malware disfarçado de correção.
+
+---
+
+## Créditos e licença
+
+- **[larpcity/larp](https://github.com/larpcity/larp)** e **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, e seus contribuidores, bases deste projeto.
+- **[VIctory](https://github.com/Marvisak/VIctory)** por Marvisak e contribuidores.
+- **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, ícones de botões, câmera com mouse) e **MrEikka/jaxe** (correções RX 6000).
+- Comunidade e colaboradores do projeto original e dos forks que inspiraram recursos do launcher.
+
+Licenciado sob **GPL-3.0-or-later**. Veja [LICENSE](LICENSE) e [NOTICE](NOTICE).

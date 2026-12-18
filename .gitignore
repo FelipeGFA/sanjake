@@ -63,16 +63,4 @@ __pycache__/
 /tools/README-tools.md
 
 # Local research notes (not part of the SANJAKE build or user docs).
-/docs/analise-opt-arch-*.md
-/docs/architecture-30fps-alternatives.md
-/docs/auditoria-crates-desempenho-estabilidade-*.md
-/docs/breakthrough-30fps-agent-driven.md
-/docs/boiling-water/
-/docs/otimizacao/0[0-4]-*.md
-/docs/port-candidates.md
-/docs/roadmap-otimizacoes-originais.md
-/docs/scout-graphics/
-/docs/scout-repos/
-/docs/shader-30fps-work-plan.md
-/docs/tradutor/
-local-docs/
+/local-docs/

@@ -1,0 +1,1889 @@
+// SANJAKE - launcher Tauri + HTML.
+// Toda a interface é construída a partir do estado lido pelo backend (options.ini,
+// settings.ini, bindings.ini, launcher.ini, launcher-ui.ini e hardware).
+const T = window.__TAURI__;
+const invoke = (cmd, args) => T.core.invoke(cmd, args);
+const dialogOpen = (opts) => T.dialog.open(opts);
+const getWindow = () => T.window.getCurrentWindow();
+
+const ICONS = {
+  overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5 12 4l8 9.5"/><path d="M6 12v8.5h12V12"/><path d="M10 20.5v-5h4v5"/></svg>',
+  game: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 7.5h9a4.5 4.5 0 0 1 4.4 5.4l-.7 3.4a2.3 2.3 0 0 1-4 1l-1.5-1.8h-5.4l-1.5 1.8a2.3 2.3 0 0 1-4-1l-.7-3.4A4.5 4.5 0 0 1 7.5 7.5Z"/><path d="M8.5 10v4M6.5 12h4"/><circle cx="16" cy="11" r=".8" fill="currentColor" stroke="none"/><circle cx="18" cy="13.2" r=".8" fill="currentColor" stroke="none"/></svg>',
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><circle cx="8.5" cy="10" r="1.6"/><path d="m4 17 5.2-4.8 3.6 3.2 2.7-2.2L20 17.5"/></svg>',
+  quality: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 14.7 9l6 .9-4.35 4.25 1.03 6L12 17.3l-5.38 2.85 1.03-6L3.3 9.9l6-.9L12 3.5Z"/></svg>',
+  world: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.7 12h16.6M12 3.5c2.4 2.3 3.6 5.2 3.6 8.5s-1.2 6.2-3.6 8.5c-2.4-2.3-3.6-5.2-3.6-8.5S9.6 5.8 12 3.5Z"/></svg>',
+  memory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"/><rect x="10" y="10" width="4" height="4" rx=".7"/></svg>',
+  gpu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6.5" width="18" height="10" rx="2"/><circle cx="9.5" cy="11.5" r="2.1"/><path d="M15 9.5h3M15 13.5h3M6 16.5v2.5M18 16.5v2.5"/></svg>',
+  shaders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8l8-4.5Z"/><path d="M4 8l8 4.5L20 8M12 12.5v8"/></svg>',
+  keyboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 9.5h1M9.5 9.5h1M13 9.5h1M16.5 9.5h1M8 13.5h8"/></svg>',
+  tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6.5a3.5 3.5 0 0 0-4.6 4.6L4 17v2.5h2.5l5.9-5.9a3.5 3.5 0 0 0 4.6-4.6l-2.1 2.1-2.4-.6-.6-2.4 2.6-1.6Z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15.2 15.2 4.6 4.6"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.5h6l2 2h9v9.5a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 18V6.5Z"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5L7 4.5Z"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>',
+  save: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M5 4h11l3 3v13H5V4Z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.2 5.5"/><path d="M20 4.5V11h-6.2"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7"/></svg>',
+  gauge: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17a8 8 0 1 1 16 0"/><path d="m12 14 4-5"/><circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none"/></svg>',
+  balance: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M6 7h12M6 7l-3 6h6L6 7ZM18 7l-3 6h6l-3-6Z"/><path d="M8 20h8"/></svg>',
+  star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 14.4 9l5.4.8-3.9 3.8.9 5.4-4.8-2.5L7.2 19l.9-5.4L4.2 9.8 9.6 9 12 4Z"/></svg>',
+  feather: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5c-5 0-10 5-11 12l-2 2"/><path d="M19 5c0 6-4.5 10-10.5 11"/><path d="M11.5 10.5 15 14"/></svg>',
+  layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 4 8l8 4 8-4-8-4Z"/><path d="m4 12 8 4 8-4M4 16l8 4 8-4"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 19 6v5.5c0 4.4-2.7 7.4-7 9-4.3-1.6-7-4.6-7-9V6l7-2.5Z"/></svg>',
+  flame: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5c4.5 4.2 6.5 7.2 6.5 10.5a6.5 6.5 0 1 1-13 0c0-1.8.7-3.3 2.1-5.2.4 2 1.1 3 2.3 3.7-.2-3.4.4-6.1 2.1-9Z"/></svg>',
+  wand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 19.5 11-11 2 2-11 11h-2v-2Z"/><path d="M16.5 4v3M15 5.5h3M20 9v2M19 10h2M8 4v2M7 5h2"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 21 20H3L12 4Z"/><path d="M12 10v4.5M12 17.2v.2"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.2"/></svg>',
+  min: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M1.5 6h9"/></svg>',
+  max: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx=".6"/></svg>',
+  close: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.2 2.2 9.8 9.8M9.8 2.2 2.2 9.8"/></svg>',
+  mark: '<svg viewBox="0 0 40 40"><defs><linearGradient id="sg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2a1a16"/><stop offset="1" stop-color="#4b2417"/></linearGradient></defs><rect x="1" y="1" width="38" height="38" rx="11" fill="url(#sg)" stroke="#6a3827"/><path d="M27 12.2c-4.5-1-10 .3-11.9 4.6-1.7 3.9 2.2 5.4 7.1 6.8 3.8 1.1 4.7 3.4 2.4 5.6-2.4 2.3-7 2.5-11.2 1.2" fill="none" stroke="#ff7948" stroke-width="3.4" stroke-linecap="round"/><path d="M9.5 31.5c5.4 2 13.6 1.2 19.4-2.8" fill="none" stroke="#ffba85" stroke-width="1.3" stroke-linecap="round" opacity=".7"/></svg>',
+};
+function icon(name, cls = '') {
+  const span = document.createElement('span');
+  span.className = 'ico ' + cls;
+  span.innerHTML = ICONS[name] || '';
+  return span;
+}
+
+const NAV = [
+  ['overview', 'Visão geral', 'overview', 'CONFIGURAÇÃO'],
+  ['game', 'Jogo', 'game', null],
+  ['image', 'Imagem', 'image', null],
+  ['quality', 'Qualidade', 'quality', null],
+  ['world', 'Mundo', 'world', null],
+  ['memory', 'Memória e áudio', 'memory', null],
+  ['gpu', 'GPU e CPU', 'gpu', null],
+  ['shaders', 'Shaders', 'shaders', null],
+  ['controls', 'Teclado & controles', 'keyboard', null],
+  ['tools', 'Ferramentas', 'tools', 'SISTEMA'],
+];
+
+const PAGE_TITLES = {
+  overview: 'Visão geral', game: 'Jogo', image: 'Imagem', quality: 'Qualidade', world: 'Mundo',
+  memory: 'Memória e áudio', gpu: 'GPU e CPU', shaders: 'Shaders', controls: 'Teclado & controles', tools: 'Ferramentas',
+};
+
+const LABELS = {
+  default: 'Padrão', on: 'Ligado', off: 'Desligado', auto: 'Automático', full: 'Completo', medium: 'Médio',
+  low: 'Baixo', high: 'Alto', ultra: 'Ultra', small: 'Compacto', exact: 'Exato', all: 'Todos', fast: 'Núcleos rápidos',
+  free: 'Livre (Windows)', title: 'Do jogo', mnk: 'Mouse e teclado', pad: 'Controle', drawn: 'Só os usados antes',
+  keep: 'Manter o TAA do jogo', xbox: 'Xbox (jogo)', playstation: 'PlayStation', keys: 'Teclas do teclado',
+  antilag2: 'AMD Anti-Lag 2', reflex: 'NVIDIA Reflex', boost: 'Reflex + Boost', strong: 'Forte', weak: 'Fraco',
+  dynamic: 'Dinâmica', blue: 'Azul', red: 'Vermelho', amber: 'Âmbar', magenta: 'Magenta', white: 'Branco',
+  'top-left': 'Superior esquerdo', 'top-right': 'Superior direito', 'bottom-left': 'Inferior esquerdo', 'bottom-right': 'Inferior direito',
+  black: 'Preto', plum: 'Ameixa', graphite: 'Grafite', navy: 'Marinho', petrol: 'Petróleo', forest: 'Verde floresta',
+  wine: 'Vinho', violet: 'Violeta', brown: 'Marrom', midnight: 'Meia-noite', map: 'Mapa', split: 'Dividido',
+};
+
+const SPECIAL_LABELS = {
+  controls: { auto: 'Automático', mnk: 'Mouse e teclado', pad: 'Controle' },
+  prompts: { auto: 'Automático', xbox: 'Xbox (jogo)', playstation: 'PlayStation', keys: 'Teclas do teclado' },
+  game_language: {
+    'pt-br': 'Português (Brasil)', 'en-us': 'English (US)', 'es-es': 'Español (España)', 'es-mx': 'Español (México)',
+    'fr-fr': 'Français', 'de-de': 'Deutsch', 'it-it': 'Italiano', 'pl-pl': 'Polski', 'ru-ru': 'Русский', 'ja-jp': '日本語',
+    'ko-kr': '한국어', 'zh-cn': '中文 (简体)', 'zh-tw': '中文 (繁體)',
+  },
+  anisotropy: { default: 'Padrão do jogo', '2': '2x', '4': '4x', '8': '8x', '16': '16x (Ligado)' },
+  ds_lightbar: { dynamic: 'Dinâmica', off: 'Desligada', blue: 'Azul', red: 'Vermelho', amber: 'Âmbar', magenta: 'Magenta', white: 'Branco' },
+  ds_trigger_strength: { strong: 'Forte', medium: 'Médio', weak: 'Fraco', off: 'Desligado' },
+  ds_touchpad: { off: 'Desligado', map: 'Mapa', auto: 'Automático', split: 'Dividido' },
+  fsr_version: { default: 'Padrão (mais nova)', '4.1.2': 'FSR 4.1.2', '3.1.6': 'FSR 3.1.6', '2.3.4': 'FSR 2.3.4' },
+  fsr_fg_version: { default: 'Padrão (mais nova)', '3.1': '3.1', '4.0': '4.0 (RX 9000, experimental)' },
+  dlss_preset: { a: 'A', b: 'B', c: 'C', d: 'D', e: 'E', f: 'F', g: 'G', h: 'H', i: 'I', j: 'J', k: 'K', l: 'L', m: 'M', n: 'N', o: 'O' },
+  panel_corner: { 'top-left': 'Superior esquerdo', 'top-right': 'Superior direito', 'bottom-left': 'Inferior esquerdo', 'bottom-right': 'Inferior direito' },
+  panel_color: { black: 'Preto', plum: 'Ameixa', graphite: 'Grafite', navy: 'Marinho', petrol: 'Petróleo', forest: 'Verde floresta', wine: 'Vinho', violet: 'Violeta', brown: 'Marrom', midnight: 'Meia-noite' },
+  resolution: { default: 'Padrão do jogo' },
+  language: { default: 'Padrão do jogo' },
+  upscaler: { default: 'Padrão (automático)', fsr: 'FSR (AMD)', dlss: 'DLSS (NVIDIA)', off: 'Do jogo (sem geração)' },
+  upscaler_mode: { default: 'Padrão', native: 'Nativa', 'ultra quality': 'Ultra qualidade (77%)', quality: 'Qualidade (67%)', balanced: 'Equilibrado (58%)', performance: 'Desempenho (50%)', 'ultra performance': 'Ultra desempenho (33%)' },
+  texture_detail: { default: 'Padrão do jogo', full: 'Completo', '1 level down': 'Um nível abaixo', '2 levels down': 'Dois níveis abaixo' },
+  motion_blur: { default: 'Padrão do jogo', off: 'Desligado', on: 'Ligado' },
+  first_person: { default: 'Padrão do jogo', off: 'Desligado', on: 'Ligado' },
+  darner_mouse: { default: 'Padrão do jogo', off: 'Desligado (controle)', on: 'Ligado (câmera 1:1)' },
+  borderless: { default: 'Padrão do jogo', off: 'Em janela', on: 'Sem bordas' },
+  language_menu: { default: 'Padrão do jogo', en: 'English', 'pt-BR': 'Português (Brasil)', es: 'Español', de: 'Deutsch', fr: 'Français', it: 'Italiano', pl: 'Polski', tr: 'Türkçe', ru: 'Русский', 'zh-CN': '中文 (简体)', 'zh-TW': '中文 (繁體)' },
+  window_mode: { windowed: 'Em janela', borderless: 'Tela cheia sem bordas', fullscreen: 'Tela cheia' },
+  fg_backend: { default: 'Padrão', ngx: 'Do sanjake (NGX)', streamline: 'NVIDIA Streamline' },
+  dlss_version: { newest: 'Mais nova (transformer / preset M)', '310.5.3': '310.5.3', '3.7.20': '3.7.20 (modelo CNN, mais leve)' },
+  audio_lock: { auto: 'Automático', on: 'Ligado', off: 'Desligado' },
+  frame_generation: {},
+  low_latency: { antilag2: 'AMD Anti-Lag 2', reflex: 'NVIDIA Reflex', boost: 'NVIDIA Reflex + Boost', off: 'Desligado' },
+  frame_gen_ui: {
+    off: 'Desligado', xess2x: 'Intel XeSS 2× (padrão)', xess3x: 'Intel XeSS 3× (Intel Arc, demais 2×)', xess4x: 'Intel XeSS 4× (Intel Arc, demais 2×)',
+    fsr2x: 'FSR 2×', fsr3x: 'FSR 3× (2× se incompatível)', fsr4x: 'FSR 4× (2× se incompatível)',
+    dlss2x: 'DLSS 2× (somente NVIDIA)', dlss3x: 'DLSS 3× (NVIDIA RTX 50)', dlss4x: 'DLSS 4× (NVIDIA RTX 50)',
+    mvfg2x: 'MVFG 2× (do sanjake, qualquer placa)', mvfg3x: 'MVFG 3×', mvfg4x: 'MVFG 4×',
+  },
+  sharpening_ui: { default: 'Padrão', off: 'Desligado', '0.1': '0,1', '0.2': '0,2', '0.3': '0,3', '0.4': '0,4', '0.5': '0,5', '0.6': '0,6', '0.7': '0,7', '0.8': '0,8', '0.9': '0,9', '1': '1,0 (máxima)' },
+  console_ui: { x: 'Xbox Series X', s: 'Xbox Series S' },
+};
+
+const NEW_OPTION_DEFAULTS = {
+  monitor: 'primary', screen_size: 'on', display_size: '', fg_backend: 'ngx', dlss_version: 'newest',
+  amd_texture_distance: 'off', audio_lock: 'auto', weather_fix: 'off', priority: 'on', mmcss: 'on',
+  pipelines_all: 'off', sdl_pads: 'off', upscaler_scale: 'default', rt_omm: 'off',
+};
+
+const RUNTIME_DEFAULTS = {
+  stream_budget: 'default', kept_mips_mb: 'default', subrender_workers: 'default', pipeline_bg_threads: 'default',
+  audio_gain: 'default', audio_reverb: 'on', gpu_debug: 'on', pipeline_wait: 'full', pipeline_hold: 'drawn',
+  fg_proxy: 'off', game_taa: 'auto', heap_first_lane: 'default', fsr_fg_version: 'default', cpu_cores: 'fast',
+  compile_threads: 'default', wave_lanes: 'default', skip_intro: 'on', perf_overlay: 'small', card_times: 'off', mods: 'on',
+  shader_replace: 'on', mesh_counts: 'default', heap_nonuniform: 'default', no_live_quads: 'default',
+  amd_leave_out: 'default', byte_views: 'default', defer_discards: 'off', fg_hudless: 'off',
+};
+
+const RESOLUTIONS = ['default', '3840x2160', '3840x2400', '5120x2160', '3840x1600', '3440x1440', '2560x1440', '2560x1080', '1920x1080', '1600x900', '1680x1050', '1664x936', '1280x800', '1280x720', '5120x1440', '3840x1080'];
+
+const ULTRA_SETTING_KEYS = [
+  'directional_shadow_quality', 'global_illumination_quality', 'lighting_quality', 'local_shadow_quality',
+  'mirror_quality', 'particle_quality', 'reflection_quality', 'subsurface_scatter_quality', 'tessellation',
+  'volumetrics_quality', 'water_quality', 'alpha_transmission', 'bvh_quality', 'decal_quality',
+  'deepsurface_quality', 'fur_display_quality', 'hair_gpu_memory_budget', 'hair_simulation_quality',
+  'texture_streaming_quality', 'people_texture_limit', 'people_props_texture_limit', 'pom_quality',
+  'rt_directional_shadows', 'rt_local_shadows', 'shadow_alpha_shadow_quality', 'shadow_grass_shadows',
+  'shadow_soft_shadows', 'tree_quality', 'imposter_quality', 'vehicle_texture_limit',
+  'volumetrics_lighting_quality', 'water_lighting_quality', 'water_simulation_quality',
+  'water_surface_wave_sim_quality', 'water_tessellation_quality', 'weapon_texture_limit', 'timecycle_quality',
+];
+
+const PLAYER_DEFAULTS = {
+  MoveUp: 'W', MoveDown: 'S', MoveLeft: 'A', MoveRight: 'D', RT: 'Mouse1', LT: 'Mouse2', A: 'Shift, Enter',
+  B: 'R, Backspace', X: 'Space', Y: 'F', LB: 'Tab', RB: 'Q', LS: 'Ctrl', RS: 'Mouse3', Menu: 'Esc', View: 'V',
+  DpadUp: 'Up', DpadDown: 'Down', DpadLeft: 'Left', DpadRight: 'Right',
+};
+
+let state = null;
+let maps = { settingByKey: {}, engineByKey: {}, runtimeByKey: {}, labelByKey: {} };
+let currentPage = 'overview';
+let dirty = false;
+let dirtyEpoch = 0;
+let savingPromise = null;
+let saveTimer = null;
+let gameRunning = false;
+let cacheBytes = null;
+let lastProfile = null;
+let pageSearch = '';
+let lastLaunchError = '';
+
+// ---------- DOM helpers ----------
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k === 'html') node.innerHTML = v;
+      else if (k === 'value') node.value = v;
+      else if (k === 'checked') node.checked = !!v;
+      else if (k === 'disabled') node.disabled = !!v;
+      else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k === 'dataset') Object.assign(node.dataset, v);
+      else if (v === true) node.setAttribute(k, '');
+      else node.setAttribute(k, v);
+    }
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+function toast(message, kind = '') {
+  const root = document.getElementById('toastRoot');
+  if (!root) return;
+  const t = h('div', { class: 'toast ' + kind }, String(message));
+  root.append(t);
+  setTimeout(() => { t.style.opacity = '0'; t.style.transform = 'translateY(5px)'; t.style.transition = 'all .2s'; setTimeout(() => t.remove(), 220); }, 4200);
+}
+
+function confirmModal({ title, message, lines = [], confirmLabel = 'Aplicar', cancelLabel = 'Cancelar', danger = false, cancelHidden = false }) {
+  return new Promise((resolve) => {
+    const root = document.getElementById('modalRoot');
+    clear(root);
+    const close = (answer) => { clear(root); document.removeEventListener('keydown', keyHandler); resolve(answer); };
+    const keyHandler = (e) => {
+      if (e.key === 'Escape') close(false);
+      if (e.key === 'Enter' && !(e.target && e.target.tagName === 'INPUT')) { e.preventDefault(); close(true); }
+    };
+    document.addEventListener('keydown', keyHandler);
+    const body = h('div', { class: 'modal-body' }, message || '');
+    if (lines.length) {
+      const ul = h('ul', { class: 'modal-list' });
+      for (const line of lines) ul.append(h('li', null, line));
+      body.append(ul);
+    }
+    const foot = h('div', { class: 'modal-foot' });
+    if (!cancelHidden) foot.append(h('button', { class: 'btn ghost', onclick: () => close(false) }, cancelLabel));
+    foot.append(h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), onclick: () => close(true) }, confirmLabel));
+    const modal = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' },
+      h('div', { class: 'modal-head' }, h('div', { class: 'modal-title' }, title)),
+      body,
+      foot,
+    );
+    const backdrop = h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target === backdrop) close(false); } }, modal);
+    root.append(backdrop);
+  });
+}
+
+// ---------- State helpers ----------
+const hw = () => state.hardware || {};
+const rawOpt = (k) => state.options[k];
+const rawSet = (k) => state.settings[k];
+const rawPref = (k) => state.prefs[k];
+const opt = (k, fb = '') => (k in state.options && state.options[k] !== '' ? state.options[k] : fb);
+const pref = (k, fb = '') => (k in state.prefs ? state.prefs[k] : fb);
+
+function consoleLabel(c) { return c === 's' ? 'Xbox Series S' : 'Xbox Series X'; }
+function fmtBytes(bytes) {
+  if (bytes == null) return '';
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2).replace('.', ',') + ' GB';
+  return Math.max(0, Math.round(bytes / 1024 / 1024)) + ' MB';
+}
+function labelFor(key, value, choices) {
+  const sp = SPECIAL_LABELS[key];
+  if (sp && Object.prototype.hasOwnProperty.call(sp, value)) return sp[value];
+  if (Array.isArray(choices) && choices.length && choices.every((c) => ['default', '0', '1'].includes(c)) && choices.includes('0') && choices.includes('1')) {
+    if (value === '0') return 'Desligado';
+    if (value === '1') return 'Ligado';
+  }
+  if (Object.prototype.hasOwnProperty.call(LABELS, value)) return LABELS[value];
+  if (key === 'resolution' && value !== 'default') return value.replace('x', ' × ');
+  if (key === 'dstorage_cache_gb') return value === 'default' ? 'Padrão' : `${value} GB`;
+  if (key === 'hdr_paper_white' || key === 'hdr_max_nits') return `${value} nits`;
+  if (key === 'panel_scale' || key === 'panel_opacity') return `${value}%`;
+  if (key === 'pipeline_wait') return value === 'full' ? 'Espera completa' : `${value} ms`;
+  if (key === 'stream_budget' || key === 'kept_mips_mb') return value === 'default' ? 'Padrão' : `${value} MB`;
+  if (key === 'perf_overlay') return { small: 'Compacto', '0': 'Desligado', '1': 'Médio', full: 'Completo' }[value] || value;
+  if (key === 'ds_lightbar' && /^[0-9a-f]{6}$/i.test(value)) return '#' + value.toUpperCase();
+  return String(value);
+}
+function labelOf(key, value) {
+  const d = maps.labelByKey[key];
+  return labelFor(key, value, d && d.choices);
+}
+function optionLabel(key) {
+  const d = maps.labelByKey[key];
+  return d ? d.label : key;
+}
+
+function getSetting(key, fb = 'default') {
+  const v = state.settings[key];
+  return v === undefined || v === '' ? fb : v;
+}
+function setSettingRaw(key, value) { state.settings[key] = String(value); }
+function setOptionRaw(key, value) { state.options[key] = String(value); }
+function setPrefRaw(key, value) { state.prefs[key] = String(value); }
+
+// Derived controls
+function getWindowMode() {
+  const o = state.options.window_mode;
+  if (o && o !== 'default') return o;
+  if (state.settings.borderless === 'on') return 'borderless';
+  if (state.settings.borderless === 'off') return 'windowed';
+  return 'windowed';
+}
+function applyWindowMode(v) {
+  setOptionRaw('window_mode', v);
+  setSettingRaw('borderless', v === 'borderless' ? 'on' : 'off');
+}
+function getFrameRate() {
+  const of = parseInt(state.options.frame_rate, 10);
+  if (!Number.isNaN(of) && of >= 15 && of <= 240) return of;
+  const sf = parseInt(state.settings.frame_rate, 10);
+  if (!Number.isNaN(sf) && sf >= 15 && sf <= 240) return sf;
+  return 60;
+}
+function applyFrameRate(n) {
+  const v = Math.max(15, Math.min(240, Math.round(Number(n) || 60)));
+  if ([30, 40, 60, 120, 240].includes(v)) {
+    setOptionRaw('frame_rate', 'default');
+    setSettingRaw('frame_rate', String(v));
+  } else {
+    setOptionRaw('frame_rate', String(v));
+    setSettingRaw('frame_rate', 'default');
+  }
+}
+function getUpscaler() {
+  const v = state.settings.upscaler;
+  if (v && v !== 'default') return v;
+  if (v === 'default') return 'default';
+  return hw().hasRtx ? 'dlss' : 'fsr';
+}
+function getUpscalerMode() {
+  const mode = state.settings.upscaler_mode || 'default';
+  if (mode === 'quality' && String(state.options.upscaler_scale) === '0.77') return 'ultra quality';
+  return mode;
+}
+function applyUpscalerMode(v) {
+  if (v === 'ultra quality') {
+    setSettingRaw('upscaler_mode', 'quality');
+    setOptionRaw('upscaler_scale', '0.77');
+  } else {
+    setSettingRaw('upscaler_mode', v);
+    setOptionRaw('upscaler_scale', 'default');
+  }
+}
+function getSharpening() {
+  const v = state.settings.upscaler_sharpening;
+  return v === undefined || v === '' ? 'default' : v;
+}
+function readFrameGen() {
+  const x = state.options.xess_fg;
+  if (['2', '3', '4'].includes(x)) return `xess${x}x`;
+  const fac = state.settings.frame_generation;
+  const gen = state.settings.frame_generator;
+  if (fac && fac !== 'off' && fac !== 'default' && gen && gen !== 'default' && ['dlss', 'fsr', 'mvfg', 'xess'].includes(gen)) {
+    return `${gen}${fac}`;
+  }
+  return 'off';
+}
+function applyFrameGen(choice) {
+  if (choice.startsWith('xess')) {
+    const n = choice.slice(4, 5);
+    setOptionRaw('xess_fg', n);
+    setSettingRaw('frame_generation', 'off');
+    if (!state.settings.frame_generator || state.settings.frame_generator === 'default') setSettingRaw('frame_generator', 'fsr');
+  } else if (choice === 'off') {
+    setOptionRaw('xess_fg', 'off');
+    setSettingRaw('frame_generation', 'off');
+    if (!state.settings.frame_generator) setSettingRaw('frame_generator', 'fsr');
+  } else {
+    const m = /^(dlss|fsr|mvfg)(\d)x$/.exec(choice);
+    if (m) {
+      setOptionRaw('xess_fg', 'off');
+      setSettingRaw('frame_generator', m[1]);
+      setSettingRaw('frame_generation', `${m[2]}x`);
+    }
+  }
+}
+function getLowLatency() {
+  const al = state.settings.antilag2;
+  const rx = state.settings.reflex;
+  if (al === 'on' || al === '1') return 'antilag2';
+  if (rx === 'boost') return 'boost';
+  if (rx === 'on' || rx === '1') return 'reflex';
+  if (al === 'off' || al === '0' || rx === 'off' || rx === '0') return 'off';
+  if (hw().hasNvidia) return 'reflex';
+  if (hw().hasAmd) return 'antilag2';
+  return 'off';
+}
+function applyLowLatency(v) {
+  setOptionRaw('antilag2', 'menu');
+  setSettingRaw('antilag2', v === 'antilag2' ? 'on' : 'off');
+  setSettingRaw('reflex', v === 'reflex' ? 'on' : v === 'boost' ? 'boost' : 'off');
+}
+function getPipelinesAll() {
+  const p = state.options.pipelines_all;
+  if (p === 'on' || p === 'off') return p;
+  return state.options.pipeline_hold === 'all' ? 'on' : 'off';
+}
+function applyPipelinesAll(v) {
+  setOptionRaw('pipelines_all', v);
+  setOptionRaw('pipeline_hold', v === 'on' ? 'all' : 'drawn');
+}
+function getAmdTextureDistance() { return opt('amd_texture_distance', 'off') === 'on'; }
+function applyAmdTextureDistance(on) {
+  setOptionRaw('amd_texture_distance', on ? 'on' : 'off');
+  if (on) {
+    if (!state.settings.texture_distance_all || state.settings.texture_distance_all === 'default') setSettingRaw('texture_distance_all', '1.5');
+  } else if (state.settings.texture_distance_all === '1.5') {
+    setSettingRaw('texture_distance_all', 'default');
+  }
+}
+function getQualityUltra() { return pref('quality_ultra', 'off') === 'on'; }
+function applyQualityUltra(on) {
+  setPrefRaw('quality_ultra', on ? 'on' : 'off');
+  for (const key of ULTRA_SETTING_KEYS) {
+    if (!maps.settingByKey[key]) continue;
+    if (on) state.settings[key] = 'ultra';
+    else if (state.settings[key] === 'ultra') state.settings[key] = 'default';
+  }
+}
+
+function initDerived() {
+  const o = state.options;
+  const s = state.settings;
+  // Definições: valores padrão para chaves que faltam nos arquivos.
+  for (const def of state.engineDefs) {
+    if (!(def.key in o)) o[def.key] = def.choices.includes('default') ? 'default' : def.choices[0];
+  }
+  for (const def of state.runtimeDefs) {
+    if (!(def.key in o)) o[def.key] = RUNTIME_DEFAULTS[def.key] ?? (def.choices.includes('default') ? 'default' : def.choices[0]);
+  }
+  for (const def of state.settingsDefs) {
+    if (!(def.key in s) && def.choices.includes('default')) s[def.key] = 'default';
+  }
+  for (const pack of state.storePacks) {
+    if (!(pack.key in o)) o[pack.key] = 'off';
+  }
+  if (!('store_owned' in o)) o.store_owned = '';
+  o.store_owned = String(o.store_owned || '').toUpperCase();
+  for (const [k, v] of Object.entries(NEW_OPTION_DEFAULTS)) {
+    if (!(k in o)) o[k] = v;
+  }
+  if (!o.window_mode || o.window_mode === 'default') {
+    o.window_mode = s.borderless === 'on' ? 'borderless' : 'windowed';
+  }
+  if (!['windowed', 'borderless', 'fullscreen'].includes(o.window_mode)) o.window_mode = 'windowed';
+  if (!['on', 'off'].includes(o.screen_size)) o.screen_size = 'on';
+  if (!['default', 'ngx', 'streamline'].includes(o.fg_backend)) o.fg_backend = 'ngx';
+  if (!['newest', '310.5.3', '3.7.20'].includes(o.dlss_version)) o.dlss_version = 'newest';
+  if (!['on', 'off'].includes(o.amd_texture_distance)) o.amd_texture_distance = 'off';
+  if (!['auto', 'on', 'off'].includes(o.audio_lock)) o.audio_lock = 'auto';
+  if (!['on', 'off'].includes(o.weather_fix)) o.weather_fix = 'off';
+  if (!['on', 'off'].includes(o.priority)) o.priority = 'on';
+  if (!['on', 'off'].includes(o.mmcss)) o.mmcss = 'on';
+  if (!['on', 'off'].includes(o.sdl_pads)) o.sdl_pads = 'off';
+  if (!['on', 'off'].includes(o.rt_omm)) o.rt_omm = 'off';
+  if (!['on', 'off'].includes(o.pipelines_all)) o.pipelines_all = o.pipeline_hold === 'all' ? 'on' : 'off';
+  if (o.upscaler_scale === undefined) o.upscaler_scale = 'default';
+  if (!('console' in state)) state.console = 'x';
+  if (!state.bindings) state.bindings = {};
+  for (const [name] of state.bindingNames) {
+    if (!(name in state.bindings)) state.bindings[name] = '';
+  }
+  // settings centrais do jogo
+  const core = {
+    language: s.language || 'default',
+    resolution: s.resolution || 'default',
+    frame_rate: (() => { const r = getFrameRate(); return [30, 40, 60, 120, 240].includes(r) ? String(r) : 'default'; })(),
+    upscaler: getUpscaler(),
+    upscaler_mode: getUpscalerMode() === 'ultra quality' ? 'quality' : getUpscalerMode(),
+    upscaler_sharpening: getSharpening(),
+    texture_detail: s.texture_detail || 'default',
+    motion_blur: s.motion_blur || 'default',
+    first_person: s.first_person || 'default',
+    darner_mouse: s.darner_mouse || 'off',
+    borderless: o.window_mode === 'borderless' ? 'on' : (s.borderless || 'off'),
+  };
+  for (const [k, v] of Object.entries(core)) {
+    if (!(k in s)) s[k] = v;
+  }
+  // Normaliza geração de quadros e baixa latência no estado (sem marcar sujo).
+  applyFrameGen(readFrameGen());
+  applyLowLatency(getLowLatency());
+  if (!state.prefs || Object.keys(state.prefs).length === 0) state.prefs = {};
+}
+
+function preparePayload() {
+  const o = state.options;
+  const s = state.settings;
+  // display_size / screen_size
+  const screenOn = o.screen_size !== 'off';
+  o.display_size = screenOn && hw().screenW > 0 && hw().screenH > 0 ? `${hw().screenW}x${hw().screenH}` : '';
+  // janela
+  if (['windowed', 'borderless', 'fullscreen'].includes(o.window_mode)) {
+    s.borderless = o.window_mode === 'borderless' ? 'on' : 'off';
+  }
+  // pipelines
+  if (!['on', 'off'].includes(o.pipelines_all)) o.pipelines_all = o.pipeline_hold === 'all' ? 'on' : 'off';
+  // modo do upscaler
+  if (getUpscalerMode() === 'ultra quality') {
+    s.upscaler_mode = 'quality';
+    o.upscaler_scale = '0.77';
+  } else if (s.upscaler_mode) {
+    o.upscaler_scale = 'default';
+  }
+  // Preenche chaves centrais que porventura faltem.
+  const r = getFrameRate();
+  if (!s.language) s.language = 'default';
+  if (!s.resolution) s.resolution = 'default';
+  if (!s.frame_rate) s.frame_rate = [30, 40, 60, 120, 240].includes(r) ? String(r) : 'default';
+  if (!s.upscaler) s.upscaler = getUpscaler();
+  if (!s.upscaler_mode) s.upscaler_mode = 'default';
+  if (!s.upscaler_sharpening) s.upscaler_sharpening = 'default';
+  if (!s.frame_generation) s.frame_generation = 'off';
+  if (!s.frame_generator) s.frame_generator = 'fsr';
+  if (!s.antilag2) s.antilag2 = 'off';
+  if (!s.reflex) s.reflex = 'off';
+  if (!s.texture_detail) s.texture_detail = 'default';
+  if (!s.motion_blur) s.motion_blur = 'default';
+  if (!s.first_person) s.first_person = 'default';
+  if (!s.darner_mouse) s.darner_mouse = 'off';
+  if (!o.antilag2) o.antilag2 = 'menu';
+  // Nada de valores com quebra de linha.
+  for (const map of [o, s, state.bindings, state.prefs]) {
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === 'string') map[k] = v.replace(/[\r\n]+/g, ' ').trimEnd();
+    }
+  }
+  return {
+    options: { ...o },
+    settings: { ...s },
+    bindings: { ...state.bindings },
+    prefs: { ...state.prefs },
+    console: state.console,
+    gameDir: (state.gameDir || '').trim(),
+  };
+}
+
+function markDirty() {
+  dirty = true;
+  dirtyEpoch += 1;
+  updateFooter();
+  if (currentPage === 'overview') refreshOverviewLive();
+  scheduleSave();
+}
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { saveNow(false); }, 550);
+}
+function mutate(fn) {
+  fn();
+  markDirty();
+}
+
+async function saveNow(showToast = false) {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (savingPromise) {
+    const ok = await savingPromise;
+    if (!ok) return false;
+    if (dirty) return saveNow(showToast);
+    return true;
+  }
+  const epoch = dirtyEpoch;
+  const run = (async () => {
+    try {
+      const payload = preparePayload();
+      const boot = await invoke('save_all', { payload });
+      const keep = { hardware: state.hardware, root: state.root, settingsDefs: state.settingsDefs, engineDefs: state.engineDefs, runtimeDefs: state.runtimeDefs, storePacks: state.storePacks, bindingNames: state.bindingNames };
+      if (dirtyEpoch === epoch) {
+        state = boot;
+        Object.assign(state, keep);
+        initDerived();
+        dirty = false;
+      } else {
+        state.paths = boot.paths;
+        state.status = boot.status;
+        state.mods = boot.mods;
+        dirty = true;
+      }
+      updateSidebarDevice();
+      if (showToast) toast('Configuração salva.', 'ok');
+      return true;
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : (e && e.message ? e.message : String(e));
+      toast('Não foi possível salvar: ' + msg, 'err');
+      return false;
+    }
+  })();
+  savingPromise = run;
+  updateFooter();
+  let ok = false;
+  try {
+    ok = await run;
+  } finally {
+    if (savingPromise === run) {
+      savingPromise = null;
+      updateFooter();
+    }
+  }
+  if (ok && dirty) scheduleSave();
+  return ok;
+}
+
+// ---------- Shell ----------
+function bootDOM() {
+  const app = document.getElementById('app');
+  clear(app);
+  const sidebar = h('aside', { class: 'sidebar' },
+    h('div', { class: 'brand' },
+      h('span', { class: 'brand-mark', html: ICONS.mark }),
+      h('div', { class: 'brand-name' }, 'SANJAKE'),
+    ),
+    h('nav', { class: 'nav', id: 'nav' }),
+    h('div', { class: 'sidebar-foot' },
+      h('div', { class: 'sidebar-kicker' }, 'PLACA DE VÍDEO'),
+      h('div', { class: 'sidebar-gpu', id: 'sidebarGpu' }, '—'),
+      h('div', { class: 'sidebar-pc', id: 'sidebarPc' }, ''),
+    ),
+  );
+  const titlebar = h('header', { class: 'titlebar', 'data-tauri-drag-region': true },
+    h('div', { class: 'page-title', id: 'pageTitle', 'data-tauri-drag-region': true }, 'Visão geral'),
+    h('div', { class: 'win-controls' },
+      h('button', { class: 'win-btn', title: 'Minimizar', 'aria-label': 'Minimizar', html: ICONS.min, onclick: () => { try { getWindow().minimize(); } catch {} } }),
+      h('button', { class: 'win-btn', title: 'Maximizar ou restaurar', 'aria-label': 'Maximizar', html: ICONS.max, onclick: () => { try { getWindow().toggleMaximize(); } catch {} } }),
+      h('button', { class: 'win-btn close', title: 'Fechar', 'aria-label': 'Fechar', html: ICONS.close, onclick: () => { try { getWindow().close(); } catch {} } }),
+    ),
+  );
+  const viewport = h('main', { class: 'viewport', id: 'viewport' }, h('div', { class: 'page', id: 'pageContent' }));
+  const footer = h('footer', { class: 'footer' },
+    h('div', { class: 'footer-status' },
+      h('div', { class: 'footer-line', id: 'footerLine' }, h('span', { class: 'dot', id: 'footerDot' }), h('span', { id: 'statusText' }, 'Carregando...')),
+      h('div', { class: 'footer-folder', id: 'folderLine' }, ''),
+    ),
+    h('button', { class: 'btn', id: 'btnSave', onclick: () => saveNow(true) }, icon('save'), 'Salvar'),
+    h('button', { class: 'btn primary btn-lg', id: 'btnPlay', onclick: playGame }, icon('play'), 'Jogar'),
+  );
+  const workspace = h('div', { class: 'workspace' }, titlebar, viewport, footer);
+  app.append(h('div', { class: 'app' }, sidebar, workspace));
+  // modal + toast roots fora do grid
+  document.body.append(h('div', { id: 'modalRoot' }), h('div', { id: 'toastRoot', class: 'toast-root' }));
+
+  const nav = document.getElementById('nav');
+  for (const [id, label, ico, group] of NAV) {
+    if (group) nav.append(h('div', { class: 'nav-group' }, group));
+    const btn = h('button', { class: 'nav-item', dataset: { page: id }, onclick: () => setPage(id) }, icon(ico), h('span', null, label));
+    nav.append(btn);
+  }
+  updateSidebarDevice();
+}
+
+function updateSidebarDevice() {
+  const g = document.getElementById('sidebarGpu');
+  const p = document.getElementById('sidebarPc');
+  if (!g) return;
+  const hwd = hw();
+  g.textContent = hwd.gpu || 'Placa não identificada';
+  const bits = [];
+  if (hwd.vramGb > 0) bits.push(`${Math.round(hwd.vramGb)} GB VRAM`);
+  if (hwd.ramGb > 0) bits.push(`${Math.round(hwd.ramGb)} GB RAM`);
+  p.textContent = bits.join(' · ');
+}
+
+function setPage(id) {
+  currentPage = id;
+  pageSearch = '';
+  document.querySelectorAll('.nav-item').forEach((b) => {
+    const active = b.dataset.page === id;
+    b.classList.toggle('active', active);
+    if (active) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  document.getElementById('pageTitle').textContent = PAGE_TITLES[id] || id;
+  document.getElementById('viewport').scrollTop = 0;
+  renderPage();
+}
+
+function updateFooter() {
+  if (!state) return;
+  const statusEl = document.getElementById('statusText');
+  const dot = document.getElementById('footerDot');
+  const folder = document.getElementById('folderLine');
+  if (!statusEl) return;
+  const ok = !!(state.gameDir && state.status && state.status.gameExeState === 'ok');
+  let text, dotCls;
+  if (savingPromise) { text = 'Salvando...'; dotCls = 'warn'; }
+  else if (dirty) { text = 'Alterações não salvas'; dotCls = 'warn'; }
+  else if (gameRunning) { text = 'Jogo em execução'; dotCls = 'ok'; }
+  else if (ok) { text = 'Jogo localizado'; dotCls = 'ok'; }
+  else { text = 'Pasta do jogo pendente'; dotCls = 'bad'; }
+  statusEl.textContent = text;
+  dot.className = 'dot ' + dotCls;
+  folder.textContent = state.gameDir ? state.gameDir : 'Selecione a pasta em Jogo';
+  folder.title = state.gameDir || '';
+}
+
+function updatePlayButton() {
+  const btn = document.getElementById('btnPlay');
+  if (!btn) return;
+  clear(btn);
+  if (gameRunning) {
+    btn.className = 'btn danger btn-lg';
+    btn.append(icon('stop'), 'Encerrar');
+    btn.title = 'Fecha o jogo aberto (o progresso não salvo se perde)';
+  } else {
+    btn.className = 'btn primary btn-lg';
+    btn.append(icon('play'), 'Jogar');
+    btn.title = 'Abrir o jogo';
+  }
+}
+
+function isReady() {
+  return !!(state.gameDir && state.status && state.status.gameExeState === 'ok' && state.status.sanjakeExe);
+}
+
+// ---------- Controls ----------
+function spacer() { return h('div'); }
+
+function selectControl(key, values, current, onChange, width) {
+  const sel = h('select', { onchange: (e) => onChange(e.target.value) });
+  const all = [...values];
+  if (!all.includes(current)) all.unshift(current);
+  for (const v of all) {
+    const o = h('option', { value: v, selected: v === current }, labelFor(key, v, values));
+    sel.append(o);
+  }
+  const wrap = h('span', { class: 'select-wrap' }, sel);
+  if (width) wrap.style.minWidth = width;
+  return wrap;
+}
+
+function segmentedControl(values, labels, current, onChange) {
+  const wrap = h('div', { class: 'segmented', role: 'group' });
+  values.forEach((v, i) => {
+    const btn = h('button', {
+      type: 'button', class: v === current ? 'on' : '', 'aria-pressed': v === current ? 'true' : 'false',
+      onclick: () => { if (v !== current) onChange(v); },
+    }, labels[i]);
+    wrap.append(btn);
+  });
+  return wrap;
+}
+
+function toggleControl(checked, onChange, onLabel = 'Ligado', offLabel = 'Desligado') {
+  const btn = h('button', { type: 'button', class: 'switch' + (checked ? ' on' : ''), role: 'switch', 'aria-checked': checked ? 'true' : 'false', 'aria-label': checked ? onLabel : offLabel });
+  const txt = h('span', { class: 'switch-state' }, checked ? onLabel : offLabel);
+  btn.addEventListener('click', () => onChange(!btn.classList.contains('on')));
+  return h('span', { class: 'switch-wrap' }, txt, btn);
+}
+
+function isBinaryChoices(choices) {
+  const s = new Set(choices);
+  return (s.size === 2 && (s.has('on') && s.has('off') || s.has('0') && s.has('1'))) || (s.has('off') && s.has('on') && choices.length === 2);
+}
+
+function isNumericSteps(choices) {
+  const nums = choices.filter((c) => /^[-+]?\d+(\.\d+)?$/.test(c));
+  const others = choices.length - nums.length;
+  return nums.length >= 4 && others <= 1 && new Set(nums).size === nums.length;
+}
+
+function sliderControl(key, choices, current, onChange, defaultChoice) {
+  const steps = choices.filter((c) => /^[-+]?\d+(\.\d+)?$/.test(c));
+  const defVal = choices.includes('default') ? 'default' : (defaultChoice !== undefined ? defaultChoice : null);
+  const hasDefault = defVal !== null;
+  const wrap = h('div', { class: 'slider-wrap' });
+  const valueText = h('span', { class: 'slider-value' }, labelFor(key, current, choices));
+  const range = h('input', { type: 'range', min: 0, max: steps.length - 1, step: 1, 'aria-label': optionLabel(key) || key });
+  let idx = steps.indexOf(current);
+  if (idx < 0) idx = Math.max(0, Math.floor(steps.length / 2));
+  range.value = String(idx);
+  let defBtn = null;
+  const showDefault = (visible) => {
+    if (defBtn) defBtn.style.visibility = visible ? 'visible' : 'hidden';
+  };
+  const apply = (i) => {
+    const v = steps[i];
+    valueText.textContent = labelFor(key, v, choices);
+    showDefault(v !== defVal);
+    onChange(v);
+  };
+  range.addEventListener('input', () => apply(Number(range.value)));
+  wrap.append(valueText, range);
+  if (hasDefault) {
+    defBtn = h('button', {
+      type: 'button', class: 'btn-mini', title: 'Voltar ao padrão',
+      onclick: () => {
+        if (defVal !== 'default' && steps.includes(defVal)) range.value = String(steps.indexOf(defVal));
+        valueText.textContent = defVal === 'default' ? 'Padrão' : labelFor(key, defVal, choices);
+        showDefault(false);
+        onChange(defVal);
+      },
+    }, 'Padrão');
+    if (current === defVal) defBtn.style.visibility = 'hidden';
+    wrap.append(defBtn);
+  }
+  return wrap;
+}
+
+function choiceControl(defKey, choices, current, onChange, compact, defaultChoice) {
+  if (isBinaryChoices(choices)) {
+    const onVal = choices.includes('on') ? 'on' : '1';
+    const offVal = choices.includes('off') ? 'off' : '0';
+    const isOn = current === onVal;
+    return toggleControl(isOn, (v) => onChange(v ? onVal : offVal));
+  }
+  if (isNumericSteps(choices)) {
+    return sliderControl(defKey, choices, current, onChange, defaultChoice);
+  }
+  const labels = choices.map((v) => labelFor(defKey, v, choices));
+  if (choices.length <= 3 && labels.every((l) => l.length <= 24)) {
+    return segmentedControl(choices, labels, current, onChange);
+  }
+  return selectControl(defKey, choices, current, onChange);
+}
+
+function rowNode({ key, label, hint, control, compact = false, disabled = false, searchKey }) {
+  const left = h('div', { class: 'row-text' },
+    h('div', { class: 'row-label' }, label, key ? h('span', { class: 'row-key' }, key) : null),
+    hint ? h('div', { class: 'row-hint' }, hint) : null,
+  );
+  const row = h('div', { class: 'row' + (compact ? ' compact' : '') + (disabled ? ' disabled' : '') },
+    left,
+    h('div', { class: 'row-control' + (compact ? '' : (control && control.dataset && control.dataset.wide ? ' wide' : '')) }, control),
+  );
+  row.dataset.search = `${searchKey || key || ''} ${label || ''} ${hint || ''}`.toLowerCase();
+  return row;
+}
+
+function defRow(def, kind) {
+  const isSettings = kind === 'settings';
+  const fallback = kind === 'runtime' ? (RUNTIME_DEFAULTS[def.key] ?? def.choices[0]) : (def.choices.includes('default') ? 'default' : def.choices[0]);
+  const current = isSettings ? (state.settings[def.key] ?? 'default') : (state.options[def.key] ?? fallback);
+  const choices = [...def.choices];
+  if (!choices.includes(current)) choices.push(current);
+  const defaultChoice = isSettings ? 'default' : (def.choices.includes('default') ? 'default' : fallback);
+  const control = choiceControl(def.key, choices, current, (v) => {
+    mutate(() => { if (isSettings) setSettingRaw(def.key, v); else setOptionRaw(def.key, v); });
+  }, false, defaultChoice);
+  return rowNode({ key: def.key, label: def.label, hint: def.hint, control, searchKey: def.key });
+}
+
+function customRow({ key, label, hint, control, compact = false, disabled = false }) {
+  return rowNode({ key, label, hint, control, compact, disabled });
+}
+
+function sectionTitle(title, note) {
+  return h('div', { class: 'section-head' }, h('div', null, h('h2', { class: 'section-title' }, title), note ? h('p', { class: 'section-note' }, note) : null));
+}
+
+function searchBox(placeholder = 'Filtrar opções...') {
+  const input = h('input', { type: 'search', placeholder, 'aria-label': placeholder, value: pageSearch });
+  input.addEventListener('input', () => {
+    pageSearch = input.value.trim().toLowerCase();
+    filterRows();
+  });
+  return h('div', { class: 'page-search' }, h('span', { html: ICONS.search }), input);
+}
+function filterRows() {
+  const content = document.getElementById('pageContent');
+  if (!content) return;
+  content.querySelectorAll('.row').forEach((row) => {
+    const hay = row.dataset.search || '';
+    row.style.display = !pageSearch || hay.includes(pageSearch) ? '' : 'none';
+  });
+}
+
+function banner(text, kind = '') {
+  return h('div', { class: 'banner' + (kind ? ' ' + kind : '') }, h('span', { class: 'bi', html: kind === 'warn' ? ICONS.warn : ICONS.info }), h('span', null, text));
+}
+
+function textInput({ value, onChange, placeholder, mono = false, wide = false, key, upper = false }) {
+  const inp = h('input', { class: 'input' + (mono ? ' mono' : '') + (wide ? ' wide' : ''), type: 'text', value: value || '', placeholder: placeholder || '' });
+  inp.addEventListener('change', () => {
+    let v = inp.value.trim();
+    if (upper) v = v.toUpperCase();
+    inp.classList.remove('invalid');
+    onChange(v);
+  });
+  return inp;
+}
+
+function folderInput(value, placeholder, onPick, onType) {
+  const inp = h('input', { class: 'input mono wide', type: 'text', value: value || '', placeholder: placeholder || '' });
+  inp.addEventListener('change', () => onType(inp.value.trim()));
+  const btn = h('button', { type: 'button', class: 'btn', onclick: onPick }, icon('folder'), 'Procurar');
+  return h('div', { class: 'field-stack' }, inp, btn);
+}
+
+// ---------- Pages ----------
+function renderPage() {
+  const content = document.getElementById('pageContent');
+  clear(content);
+  pageSearch = '';
+  if (currentPage === 'overview') renderOverview(content);
+  else if (currentPage === 'game') renderGame(content);
+  else if (currentPage === 'image') renderImage(content);
+  else if (currentPage === 'quality') renderQuality(content);
+  else if (currentPage === 'world') renderWorld(content);
+  else if (currentPage === 'memory') renderMemory(content);
+  else if (currentPage === 'gpu') renderGpu(content);
+  else if (currentPage === 'shaders') renderShaders(content);
+  else if (currentPage === 'controls') renderControls(content);
+  else renderTools(content);
+  updateFooter();
+}
+
+function heroNode() {
+  const hwd = hw();
+  const ok = isReady();
+  const gameOk = state.status && state.status.gameExeState === 'ok';
+  const pillCls = ok ? 'ok' : 'warn';
+  const pillText = ok ? 'Pronto para jogar' : 'Falta algo para jogar';
+  const title = ok ? 'Pronto para jogar' : 'Falta configurar o essencial';
+  const res = getSetting('resolution', 'default');
+  const resText = res === 'default' ? 'Resolução do jogo' : res.replace('x', ' × ');
+  const mode = getUpscalerMode();
+  const up = getUpscaler();
+  const upText = up === 'off' ? 'TAA do jogo' : `${up.toUpperCase()} ${labelOf('upscaler_mode', mode)}`.replace('Padrão', '').trim();
+  const summary = `${consoleLabel(state.console)}  /  ${resText}  /  ${upText}  /  ${getFrameRate()} FPS`;
+  const facts = [];
+  if (hwd.gpu) facts.push({ cls: '', text: `${hwd.gpu}${hwd.vramGb > 0 ? '  ·  ' + Math.round(hwd.vramGb) + ' GB' : ''}` });
+  if (hwd.ramGb > 0) facts.push({ cls: '', text: `${Math.round(hwd.ramGb)} GB RAM` });
+  if (hwd.screenW > 0) facts.push({ cls: 'sub', text: `${hwd.screenW}×${hwd.screenH}  ${hwd.hz || 60} Hz` });
+  if (hwd.driverMonthYear) facts.push({ cls: hwd.driverOld ? 'warn' : '', text: `Driver ${hwd.driverMonthYear}` });
+  facts.push({ cls: 'sub', text: consoleLabel(state.console) });
+  const factNodes = facts.map((f) => h('span', { class: 'fact ' + f.cls }, h('i'), f.text));
+  const art = h('div', { class: 'hero-art', html: `<svg viewBox="0 0 1000 222" preserveAspectRatio="none" fill="none">
+    <defs>
+      <linearGradient id="heroLine" x1="300" y1="220" x2="1000" y2="20" gradientUnits="userSpaceOnUse">
+        <stop offset="0" stop-color="#ff7948" stop-opacity="0"/><stop offset=".35" stop-color="#ff8b57" stop-opacity=".55"/><stop offset=".75" stop-color="#ffc08a" stop-opacity=".8"/><stop offset="1" stop-color="#ff6b3a" stop-opacity=".55"/>
+      </linearGradient>
+    </defs>
+    ${Array.from({ length: 34 }, (_, i) => {
+      const t = i / 33;
+      const y = 150 + 70 * t;
+      const d = `M${320 + 60 * t},${230 - 40 * t} C${520 + 40 * t},${200 - 120 * t} ${650 + 60 * t},${240 - 160 * t} ${820 + 30 * t},${170 - 100 * t} S${1040 + 40 * t},${120 - 80 * t} ${1120 + 40 * t},${90 - 70 * t}`;
+      return `<path d="${d}" stroke="url(#heroLine)" stroke-width="${1 + t * 0.8}" opacity="${0.35 + 0.5 * Math.sin(t * Math.PI)}"/>`;
+    }).join('')}
+    <path d="M760 218 C880 120 930 90 1060 40" stroke="#ff9a63" stroke-opacity=".25" stroke-width="2"/>
+  </svg>` });
+  const node = h('section', { class: 'hero' },
+    art,
+    h('div', { class: 'hero-content' },
+      h('div', { class: 'hero-top' },
+        h('span', { class: 'status-pill ' + pillCls }, h('span', { class: 'status-dot' }), pillText),
+      ),
+      h('h1', { class: 'hero-title' }, title),
+      h('p', { class: 'hero-sub', id: 'heroSummary' }, summary),
+      h('div', { class: 'hero-facts', id: 'heroFacts' }, factNodes),
+    ),
+    h('div', { class: 'hero-watermark' }, 'SANJAKE'),
+  );
+  return node;
+}
+function refreshOverviewLive() {
+  const sum = document.getElementById('heroSummary');
+  if (!sum) return;
+  const res = getSetting('resolution', 'default');
+  const resText = res === 'default' ? 'Resolução do jogo' : res.replace('x', ' × ');
+  const mode = getUpscalerMode();
+  const up = getUpscaler();
+  const upText = up === 'off' ? 'TAA do jogo' : `${up.toUpperCase()} ${labelOf('upscaler_mode', mode)}`.replace('Padrão', '').trim();
+  sum.textContent = `${consoleLabel(state.console)}  /  ${resText}  /  ${upText}  /  ${getFrameRate()} FPS`;
+}
+
+function statusCard(name, dot, value, title) {
+  const val = h('span', { class: 'status-val', title: title || value || '' }, value || '');
+  return h('div', { class: 'status-card' },
+    h('span', { class: 'status-left' }, h('span', { class: 'dot ' + dot }), h('span', { class: 'status-name' }, name)),
+    val,
+  );
+}
+
+function renderOverview(content) {
+  content.append(heroNode());
+
+  // Perfis
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Perfis gráficos', 'Aplicam um conjunto de opções de uma vez. Você pode ajustar tudo depois.'));
+  sec.append(h('div', { class: 'section-mark' }, 'SANJAKE'));
+  const grid1 = h('div', { class: 'profiles-grid' });
+  for (const p of [
+    ['Desempenho', 'Series S · Performance · texturas 1 nível abaixo', 'gauge'],
+    ['Equilíbrio', 'Series S · Qualidade · texturas completas', 'balance'],
+    ['Qualidade', 'Series X · Nativa · texturas completas', 'star'],
+  ]) {
+    grid1.append(profileCard(p[0], p[1], p[2]));
+  }
+  sec.append(grid1);
+  sec.append(h('div', { class: 'section-mark' }, 'OUTROS PERFIS'));
+  const grid2 = h('div', { class: 'profiles-grid' });
+  for (const p of [
+    ['Leve', 'PC fraco · 30 FPS', 'feather'],
+    ['Balanceado', 'Visual do console · 60 FPS', 'balance'],
+    ['Alto', 'PC forte · mais detalhe', 'layers'],
+    ['PS5 Pro', 'Opções do PS5 Pro · 60 FPS', 'flame'],
+    ['Para este PC', 'Sugestão automática pelo hardware', 'wand'],
+  ]) {
+    grid2.append(profileCard(p[0], p[1], p[2]));
+  }
+  sec.append(grid2);
+  content.append(sec);
+
+  // Recomendação
+  const recoSec = h('section', { class: 'section' });
+  const hwd = hw();
+  const pop = hwd.threads > 0 ? (hwd.threads <= 4 ? '50%' : hwd.threads <= 8 ? '75%' : '100%') : '—';
+  const recoNote = hwd.gpu
+    ? `Para ${hwd.gpu} (${hwd.vramGb > 0 ? Math.round(hwd.vramGb) + ' GB' : 'VRAM ?'}), tela ${hwd.screenW}×${hwd.screenH} a ${hwd.hz || 60} Hz e ${Math.round(hwd.ramGb || 0)} GB de RAM. Processador ${hwd.cpu || '?'} (${hwd.threads || '?'} threads): pedestres e tráfego em ${pop}.`
+    : 'Lendo este PC...';
+  recoSec.append(h('div', { class: 'reco-card' },
+    h('div', null, h('div', { class: 'reco-title' }, 'Configurações recomendadas'), h('div', { class: 'reco-note' }, recoNote)),
+    h('button', { class: 'btn primary', onclick: recommendNow }, icon('wand'), 'Ver sugestão'),
+  ));
+  content.append(recoSec);
+
+  // Ajustes rápidos
+  const quickSec = h('section', { class: 'section' });
+  quickSec.append(sectionTitle('Ajustes rápidos', 'Os mesmos campos de Jogo, para ir direto ao ponto.'));
+  const resChoices = resolutionChoices();
+  const quickGrid = h('div', { class: 'quick-grid' });
+  quickGrid.append(customRow({
+    key: 'resolution', label: 'Resolução', compact: true,
+    control: selectControl('resolution', resChoices, getSetting('resolution', 'default'), (v) => mutate(() => setSettingRaw('resolution', v))),
+  }));
+  quickGrid.append(customRow({
+    key: 'frame_rate', label: 'Limite de FPS', compact: true,
+    control: rateControl(true),
+  }));
+  quickGrid.append(customRow({
+    key: 'upscaler_mode', label: 'Modo do upscaler', compact: true,
+    control: selectControl('upscaler_mode', ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], getUpscalerMode(), (v) => mutate(() => applyUpscalerMode(v))),
+  }));
+  quickGrid.append(customRow({
+    key: 'frame_generation', label: 'Geração de quadros', compact: true,
+    control: frameGenControl(),
+  }));
+  quickSec.append(quickGrid);
+  content.append(quickSec);
+
+  // Status
+  const st = state.status || {};
+  const stSec = h('section', { class: 'section' });
+  stSec.append(sectionTitle('Status', 'Confira se os arquivos necessários estão no lugar.'));
+  const grid = h('div', { class: 'status-grid' });
+  const gameDot = st.gameExeState === 'ok' ? 'ok' : 'bad';
+  const gameVal = st.gameExeState === 'ok' ? 'game_scarlett_master.exe encontrado' : st.gameExeState === 'empty' ? 'arquivo vazio' : state.gameDir ? 'não encontrado' : 'pasta não escolhida';
+  grid.append(statusCard('Pasta do jogo', gameDot, gameVal, state.gameDir));
+  grid.append(statusCard('Camada (bin\\sanjake.exe)', st.sanjakeExe ? 'ok' : 'bad', st.sanjakeExe ? 'encontrado' : 'ausente'));
+  grid.append(statusCard('Direct3D 12 Agility SDK', st.agility ? 'ok' : 'bad', st.agility ? 'encontrado' : 'ausente'));
+  grid.append(statusCard('AMD FidelityFX (FSR)', st.fsr ? 'ok' : 'warn', st.fsr ? 'encontrado' : 'ausente (opcional)'));
+  if (hw().hasNvidia) grid.append(statusCard('NVIDIA DLSS', st.dlss ? (st.dlssRr ? 'ok' : 'warn') : 'warn', st.dlss ? (st.dlssRr ? 'encontrado' : 'sem Ray Reconstruction') : 'ausente (opcional)'));
+  grid.append(statusCard('Intel XeSS (geração de quadros)', st.xess ? 'ok' : 'warn', st.xess ? 'encontrado' : 'ausente (opcional)'));
+  grid.append(statusCard('SDL3 (outros controles)', st.sdl ? 'ok' : 'warn', st.sdl ? 'encontrado' : 'ausente (opcional)'));
+  const cacheEl = h('span', { class: 'status-val', 'data-cache-size': '1' }, cacheBytes == null ? 'Medindo...' : fmtBytes(cacheBytes));
+  grid.append(h('div', { class: 'status-card' }, h('span', { class: 'status-left' }, h('span', { class: 'dot ok' }), h('span', { class: 'status-name' }, 'Cache de shaders')), cacheEl));
+  if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? ' · desatualizado' : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
+  stSec.append(grid);
+  content.append(stSec);
+
+  if (cacheBytes == null) {
+    invoke('measure_cache').then((b) => { cacheBytes = b; updateCacheLabels(); }).catch(() => {});
+  }
+}
+function updateCacheLabels() {
+  document.querySelectorAll('[data-cache-size]').forEach((el) => { el.textContent = cacheBytes == null ? 'Medindo...' : fmtBytes(cacheBytes); });
+}
+function profileCard(name, sub, ico) {
+  const active = lastProfile === name;
+  return h('button', { class: 'profile-card' + (active ? ' active' : ''), onclick: () => chooseProfile(name) },
+    h('span', { class: 'profile-ico', html: ICONS[ico] || ICONS.star }),
+    h('span', null, h('div', { class: 'profile-name' }, name), h('div', { class: 'profile-sub' }, sub)),
+  );
+}
+function resolutionChoices() {
+  const cur = getSetting('resolution', 'default');
+  const list = [...RESOLUTIONS];
+  if (cur && !list.includes(cur)) list.push(cur);
+  return list;
+}
+function rateControl(compact = false) {
+  const value = getFrameRate();
+  const wrap = h('div', { class: 'slider-wrap' });
+  const val = h('span', { class: 'slider-value' }, `${value} FPS`);
+  const range = h('input', { type: 'range', min: 15, max: 240, step: 1, value: String(value), 'aria-label': 'Limite de FPS' });
+  range.addEventListener('input', () => {
+    const n = Number(range.value);
+    val.textContent = `${n} FPS`;
+    mutate(() => applyFrameRate(n));
+  });
+  wrap.append(val, range);
+  if (!compact) {
+    for (const q of [30, 60, 120, 240]) {
+      const def = q === 60;
+      wrap.append(h('button', {
+        type: 'button', class: 'btn-mini', title: def ? 'Voltar ao padrão (60 FPS)' : `${q} FPS`,
+        onclick: () => { range.value = String(q); val.textContent = `${q} FPS`; mutate(() => applyFrameRate(q)); },
+      }, def ? 'Padrão' : String(q)));
+    }
+  } else {
+    wrap.append(h('button', { type: 'button', class: 'btn-mini', title: 'Voltar ao padrão (60 FPS)', onclick: () => { range.value = '60'; val.textContent = '60 FPS'; mutate(() => applyFrameRate(60)); } }, 'Padrão'));
+  }
+  return wrap;
+}
+function frameGenOptions() {
+  return ['off', 'xess2x', 'xess3x', 'xess4x', 'fsr2x', 'fsr3x', 'fsr4x', 'dlss2x', 'dlss3x', 'dlss4x', 'mvfg2x', 'mvfg3x', 'mvfg4x'];
+}
+function frameGenControl() {
+  const cur = readFrameGen();
+  const opts = frameGenOptions();
+  const vals = opts.includes(cur) ? opts : [...opts, cur];
+  const sel = h('select', { onchange: (e) => mutate(() => applyFrameGen(e.target.value)) });
+  for (const v of vals) sel.append(h('option', { value: v, selected: v === cur }, SPECIAL_LABELS.frame_gen_ui[v] || v));
+  return h('span', { class: 'select-wrap' }, sel);
+}
+function sharpeningChoices() { return ['default', 'off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']; }
+
+function folderCard() {
+  const ok = state.status && state.status.gameExeState === 'ok';
+  const stateText = state.status ? state.status.gameExeState : 'missing';
+  const badge = h('span', { class: 'folder-badge ' + (ok ? 'ok' : 'bad') }, ok ? 'game_scarlett_master.exe encontrado' : stateText === 'empty' ? 'arquivo vazio' : 'sem game_scarlett_master.exe');
+  const pick = async () => {
+    try {
+      const picked = await dialogOpen({ directory: true, multiple: false, title: 'Escolha a pasta que contém game_scarlett_master.exe' });
+      const dir = Array.isArray(picked) ? picked[0] : picked;
+      if (dir) {
+        state.gameDir = String(dir);
+        await saveNow(false);
+        if (currentPage === 'game' || currentPage === 'overview') renderPage();
+      }
+    } catch (e) { toast(String(e), 'err'); }
+  };
+  const input = folderInput(state.gameDir, 'Ex.: D:\\Games\\GTA6', pick, async (v) => {
+    state.gameDir = v;
+    await saveNow(false);
+    if (currentPage === 'game' || currentPage === 'overview') renderPage();
+  });
+  const card = h('div', { class: 'folder-card' },
+    h('div', { class: 'folder-head' }, h('span', { class: 'folder-title' }, 'Pasta do jogo'), badge),
+    h('div', { class: 'folder-hint' }, 'A pasta que contém game_scarlett_master.exe (a sua cópia do jogo).'),
+    input,
+  );
+  card.dataset.search = 'pasta do jogo game_dir folder game_scarlett_master.exe';
+  return card;
+}
+
+function renderGame(content) {
+  content.append(folderCard());
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Jogo', 'Console, imagem, controles e opções de inicialização.'));
+  const list = h('div');
+  list.append(customRow({
+    key: 'console', label: 'Console', hint: 'Seleciona o perfil de hardware emulado. Series S e X usam orçamentos de streaming diferentes.',
+    control: segmentedControl(['x', 's'], ['Xbox Series X', 'Xbox Series S'], state.console, (v) => mutate(() => { state.console = v; })),
+  }));
+  list.append(customRow({
+    key: 'resolution', label: 'Resolução', hint: 'Define o tamanho da imagem enviada à tela. A resolução interna depende do modo de reconstrução.',
+    control: selectControl('resolution', resolutionChoices(), getSetting('resolution', 'default'), (v) => mutate(() => setSettingRaw('resolution', v))),
+  }));
+  list.append(customRow({
+    key: 'window_mode', label: 'Modo de janela', hint: 'Alterna entre janela, tela cheia sem bordas e tela cheia. Alt+Enter também alterna durante o jogo.',
+    control: segmentedControl(['windowed', 'borderless', 'fullscreen'], ['Janela', 'Sem bordas', 'Tela cheia'], getWindowMode(), (v) => mutate(() => applyWindowMode(v))),
+  }));
+  const displays = hw().displays || [];
+  if (displays.length > 1) {
+    const monVals = ['primary', ...displays.map((d) => d.device)];
+    const monLabels = ['Principal (o que o Windows escolhe)', ...displays.map((d, i) => `Monitor ${i + 1}: ${d.width} × ${d.height}, ${d.hz} Hz${d.primary ? ' (principal)' : ''}`)];
+    const cur = opt('monitor', 'primary');
+    const wrap = h('div', { class: 'segmented' });
+    // select com rótulos próprios
+    const sel = h('select', { onchange: (e) => mutate(() => setOptionRaw('monitor', e.target.value)) });
+    monVals.forEach((v, i) => sel.append(h('option', { value: v, selected: v === cur }, monLabels[i])));
+    list.append(customRow({
+      key: 'monitor', label: 'Monitor', hint: 'Onde o jogo abre, num PC com dois monitores ou mais.',
+      control: h('span', { class: 'select-wrap' }, sel),
+    }));
+  }
+  list.append(customRow({
+    key: 'screen_size', label: 'Imagem no tamanho da tela', hint: 'Mais nítida abaixo de 4K: informa ao jogo o tamanho real do monitor.',
+    control: toggleControl(opt('screen_size', 'on') === 'on', (v) => mutate(() => setOptionRaw('screen_size', v ? 'on' : 'off'))),
+  }));
+  list.append(customRow({
+    key: 'frame_rate', label: 'Limite de FPS', hint: 'Qualquer número de 15 a 240. 30, 40, 60, 120 e 240 também podem ser trocados no F10; outro número fica fixo durante a sessão.',
+    control: rateControl(false),
+  }));
+  list.append(customRow({
+    key: 'upscaler', label: 'Upscaler', hint: 'Escolhe quem reconstrói a imagem. FSR e DLSS substituem o método interno do jogo.',
+    control: selectControl('upscaler', ['default', 'fsr', 'dlss', 'off'], getUpscaler(), (v) => mutate(() => setSettingRaw('upscaler', v))),
+  }));
+  list.append(customRow({
+    key: 'upscaler_mode', label: 'Qualidade de imagem', hint: 'Define a resolução interna do FSR ou DLSS. Nativa usa 100% de cada dimensão, Qualidade cerca de 67%, Equilibrado 58% e Desempenho 50%.',
+    control: selectControl('upscaler_mode', ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], getUpscalerMode(), (v) => mutate(() => applyUpscalerMode(v))),
+  }));
+  list.append(customRow({
+    key: 'upscaler_sharpening', label: 'Nitidez', hint: 'Realça as bordas depois de ampliar a imagem com FSR ou DLSS.',
+    control: selectControl('upscaler_sharpening', sharpeningChoices(), getSharpening(), (v) => mutate(() => setSettingRaw('upscaler_sharpening', v))),
+  }));
+  list.append(customRow({
+    key: 'frame_generation', label: 'Geração de quadros', hint: 'Insere quadros entre os renderizados. Requer FSR ou DLSS como reconstrutor. O XeSS baixa os componentes da Intel no primeiro uso.',
+    control: frameGenControl(),
+  }));
+  list.append(customRow({
+    key: 'fg_backend', label: 'Backend da geração DLSS', hint: 'O do sanjake (NGX) ou o NVIDIA Streamline. Precisa da geração de quadros DLSS; vale na próxima abertura.',
+    control: selectControl('fg_backend', ['default', 'ngx', 'streamline'], opt('fg_backend', 'ngx'), (v) => mutate(() => setOptionRaw('fg_backend', v))),
+  }));
+  list.append(customRow({
+    key: 'low_latency', label: 'Baixa latência', hint: 'Usa Anti-Lag 2 na AMD ou Reflex na NVIDIA para reduzir o atraso dos comandos. Anti-Lag 2 pausa com geração de quadros.',
+    control: selectControl('low_latency', ['antilag2', 'reflex', 'boost', 'off'], getLowLatency(), (v) => mutate(() => applyLowLatency(v))),
+  }));
+  const tdChoices = ['default', 'full', '1 level down', '2 levels down'];
+  list.append(customRow({
+    key: 'texture_detail', label: 'Detalhe das texturas', hint: 'Reduz o detalhe das texturas carregadas para aliviar o uso de VRAM. Confira a memória pelo F9.',
+    control: selectControl('texture_detail', tdChoices, getSetting('texture_detail', 'default'), (v) => mutate(() => setSettingRaw('texture_detail', v))),
+  }));
+  list.append(customRow({
+    key: 'motion_blur', label: 'Desfoque de movimento', hint: 'Aplica um rastro visual ao movimento. A intensidade e o limite ficam em Imagem.',
+    control: selectControl('motion_blur', ['default', 'off', 'on'], getSetting('motion_blur', 'default'), (v) => mutate(() => setSettingRaw('motion_blur', v))),
+  }));
+  list.append(customRow({
+    key: 'first_person', label: 'Primeira pessoa', hint: 'Usa a câmera pelos olhos do personagem a pé e ao dirigir. F7 também alterna nas versões compatíveis.',
+    control: selectControl('first_person', ['default', 'off', 'on'], getSetting('first_person', 'default'), (v) => mutate(() => setSettingRaw('first_person', v))),
+  }));
+  list.append(customRow({
+    key: 'darner_mouse', label: 'Mouse e teclado', hint: 'Ativa a câmera pelo mouse e as teclas configuradas em Teclado. F6 solta ou recaptura o cursor.',
+    control: selectControl('darner_mouse', ['off', 'on', 'default'], getSetting('darner_mouse', 'off'), (v) => mutate(() => setSettingRaw('darner_mouse', v))),
+  }));
+  const langChoices = ['default', 'pt-BR', 'en', 'es', 'de', 'fr', 'it', 'pl', 'tr', 'ru', 'zh-CN', 'zh-TW'];
+  list.append(customRow({
+    key: 'language', label: 'Idioma do menu', hint: 'Muda o idioma do menu F10, do painel de desempenho e do assistente. O idioma do jogo fica em Imagem.',
+    control: selectControl('language_menu', langChoices, getSetting('language', 'default'), (v) => mutate(() => setSettingRaw('language', v))),
+  }));
+  const skipDef = maps.labelByKey.skip_intro;
+  if (skipDef) list.append(defRow(skipDef, 'runtime'));
+  sec.append(list);
+  content.append(sec);
+
+  // Stores
+  const storeSec = h('section', { class: 'section' });
+  storeSec.append(sectionTitle('Edições e complementos (XStore offline)', 'Simulação offline. Não instala conteúdo nem altera a conta da loja.'));
+  const storeList = h('div');
+  for (const pack of state.storePacks) {
+    const cur = opt(pack.key, 'off') === 'on';
+    storeList.append(customRow({
+      key: pack.key, label: pack.label, hint: pack.hint + ` Store ID: ${pack.id}`,
+      control: toggleControl(cur, (v) => mutate(() => setOptionRaw(pack.key, v ? 'on' : 'off'))),
+    }));
+  }
+  const ownedInput = textInput({
+    value: opt('store_owned', ''), placeholder: 'Ex.: 9NBLGGH4R2V6, 9P1234567890', mono: true, upper: true,
+    onChange: (v) => mutate(() => setOptionRaw('store_owned', v)),
+  });
+  storeList.append(customRow({
+    key: 'store_owned', label: 'IDs adicionais da loja, separados por vírgulas', hint: 'Acrescenta IDs ao XStore offline. Um ID listado aqui continua ativo mesmo com o interruptor do pacote desligado.',
+    control: h('div', { class: 'field-stack', style: 'width:340px;max-width:100%' }, ownedInput),
+  }));
+  storeSec.append(storeList);
+  content.append(storeSec);
+}
+
+function renderDefsSection(content, defs, kind, searchKey) {
+  if (!defs.length) return;
+  const wrap = h('div');
+  for (const def of defs) wrap.append(defRow(def, kind));
+  content.append(wrap);
+}
+
+function renderImage(content) {
+  content.append(searchBox('Filtrar opções de imagem...'));
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Imagem', 'Exposição, gama, HDR, anti-aliasing, upscaler e efeitos. Gravam nos ajustes do jogo.'));
+  const imageSettingDefs = state.settingsDefs.filter((d) => d.section === 'Imagem');
+  const imageEngineDefs = state.engineDefs.filter((d) => d.section === 'Imagem');
+  renderDefsSection(sec, imageSettingDefs, 'settings');
+  // Versão do DLSS
+  sec.append(customRow({
+    key: 'dlss_version', label: 'Versão do DLSS', hint: 'A mais nova tem o modelo transformer (preset M). A 3.7.20 é o modelo CNN, mais leve nas RTX 20 e 30. Requer a pasta bin\\dlss-<versão> para versões antigas.',
+    control: selectControl('dlss_version', ['newest', '310.5.3', '3.7.20'], opt('dlss_version', 'newest'), (v) => mutate(() => setOptionRaw('dlss_version', v))),
+  }));
+  sec.append(customRow({
+    key: 'amd_texture_distance', label: 'Texturas mais nítidas à distância (AMD, 11 GB ou mais)', hint: 'Ligada: distância das texturas em 1,5, mantendo detalhe mais longe com menos pop-in. Custa um pouco de desempenho.',
+    control: toggleControl(getAmdTextureDistance(), (v) => mutate(() => applyAmdTextureDistance(v))),
+  }));
+  renderDefsSection(sec, imageEngineDefs, 'engine');
+  sec.append(banner('Estas opções vão para os ajustes do jogo: no jogo, o F10 ainda as muda; o F9 mostra o painel de desempenho.'));
+  content.append(sec);
+}
+
+function renderQuality(content) {
+  content.append(searchBox('Filtrar opções de qualidade...'));
+  content.append(banner('Ajustes experimentais. Alguns valores podem ser ignorados pelo jogo. Mude uma opção de cada vez e volte ao padrão se algo parecer errado.', 'warn'));
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Qualidade', 'Sombras, iluminação, reflexos, água, efeitos e opções internas do jogo.'));
+  sec.append(customRow({
+    key: 'quality_ultra', label: 'Qualidade ultra (experimental)', hint: 'Coloca as opções gráficas do jogo (sombras, iluminação, reflexos, água, árvores e ray tracing) no nível ultra. Custa FPS e memória da placa. Desligar volta as opções ao padrão.',
+    control: toggleControl(getQualityUltra(), (v) => mutate(() => applyQualityUltra(v))),
+  }));
+  renderDefsSection(sec, state.settingsDefs.filter((d) => d.section === 'Qualidade'), 'settings');
+  content.append(sec);
+}
+
+function renderWorld(content) {
+  content.append(searchBox('Filtrar opções de mundo...'));
+  content.append(banner('Ajustes experimentais de população, distância, vegetação, água, veículos e clima. Alguns valores podem ser ignorados pelo jogo.', 'warn'));
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Mundo', 'População, distâncias de detalhe, água, vegetação, veículos e texturas.'));
+  renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Mundo'), 'engine');
+  renderDefsSection(sec, state.settingsDefs.filter((d) => d.section === 'Mundo'), 'settings');
+  content.append(sec);
+}
+
+function renderMemory(content) {
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Memória e áudio', 'Streaming, DirectStorage, threads de renderização e processamento de som.'));
+  const memKeys = ['stream_budget', 'kept_mips_mb', 'subrender_workers', 'pipeline_bg_threads'];
+  const runtime = maps.runtimeByKey;
+  for (const k of memKeys) if (runtime[k]) sec.append(defRow(runtime[k], 'runtime'));
+  renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Memória e áudio'), 'engine');
+  const audioKeys = ['audio_gain', 'audio_reverb'];
+  for (const k of audioKeys) if (runtime[k]) sec.append(defRow(runtime[k], 'runtime'));
+  sec.append(customRow({
+    key: 'audio_lock', label: 'Manter o áudio do jogo na memória', hint: 'Para som que picota ou engasga em sessões longas; reserva até 1 GB de RAM para ele. Automático: ligado pelo próprio sanjake.',
+    control: selectControl('audio_lock', ['auto', 'on', 'off'], opt('audio_lock', 'auto'), (v) => mutate(() => setOptionRaw('audio_lock', v))),
+  }));
+  content.append(sec);
+}
+
+function renderGpu(content) {
+  content.append(searchBox('Filtrar opções de GPU e CPU...'));
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('GPU e CPU', 'Diagnóstico, pipelines, núcleos e prioridade.'));
+  renderDefsSection(sec, state.runtimeDefs.filter((d) => d.section === 'GPU e CPU'), 'runtime');
+  sec.append(h('div', { class: 'section-mark' }, 'Avançado'));
+  sec.append(customRow({
+    key: 'pipelines_all', label: 'Criar todos os pipelines conhecidos na abertura', hint: 'Menos engasgos; abre mais devagar e usa mais memória. Em placas com menos de 10 GB pode faltar memória.',
+    control: toggleControl(getPipelinesAll() === 'on', (v) => mutate(() => applyPipelinesAll(v ? 'on' : 'off'))),
+  }));
+  sec.append(customRow({
+    key: 'priority', label: 'Prioridade acima do normal', hint: 'Põe o jogo à frente dos outros programas abertos, nunca à frente do próprio Windows. Vale na próxima abertura.',
+    control: toggleControl(opt('priority', 'on') === 'on', (v) => mutate(() => setOptionRaw('priority', v ? 'on' : 'off'))),
+  }));
+  sec.append(customRow({
+    key: 'mmcss', label: 'Prioridade de jogo do Windows (MMCSS)', hint: 'Põe a thread que mostra os quadros na categoria Games do Windows. Sem outros programas abertos, não deu ganho. Vale na próxima abertura.',
+    control: toggleControl(opt('mmcss', 'on') === 'on', (v) => mutate(() => setOptionRaw('mmcss', v ? 'on' : 'off'))),
+  }));
+  sec.append(customRow({
+    key: 'weather_fix', label: 'Correção do clima (experimental)', hint: 'Clima preso num tipo só e estação fora de época: solta o clima e faz a estação acompanhar a história. Vale ao abrir. Faça backup dos saves.',
+    control: toggleControl(opt('weather_fix', 'off') === 'on', (v) => mutate(() => setOptionRaw('weather_fix', v ? 'on' : 'off'))),
+  }));
+  sec.append(customRow({
+    key: 'rt_omm', label: 'Opacity micromaps (OMM)', hint: 'Não disponível nesta versão do sanjake: exigiria ray tracing DXR 1.2 com hardware de micromaps, que o sanjake não implementa.',
+    disabled: true,
+    control: toggleControl(false, () => {}),
+  }));
+  content.append(sec);
+}
+
+function renderShaders(content) {
+  const st = state.status || {};
+  content.append(banner(`${st.shaderCount || 0} arquivos DXIL instalados em bin\\shader-replace. Alterações podem exigir recompilação.`));
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Shaders', 'Substituições, tradução de shaders e correções específicas de GPU.'));
+  renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Shaders'), 'engine');
+  renderDefsSection(sec, state.runtimeDefs.filter((d) => d.section === 'Shaders'), 'runtime');
+  sec.append(h('div', { class: 'tool-card wide', style: 'margin-top:14px' },
+    h('div', { class: 'tool-title' }, 'Cache de shaders'),
+    h('div', { class: 'tool-note' }, 'Shaders traduzidos e pipelines compilados. O tamanho é medido em Ferramentas.'),
+    h('div', { class: 'tool-actions' }, h('button', { class: 'btn', onclick: () => doOpen('cache') }, icon('folder'), 'Abrir pasta do cache')),
+  ));
+  content.append(sec);
+}
+
+function validateBindingValue(value) {
+  const keys = value.split(',').map((s) => s.trim()).filter(Boolean);
+  const re = /^([A-Za-z0-9]|Space|Enter|Esc|Tab|Shift|Ctrl|Alt|Backspace|Up|Down|Left|Right|Mouse[1-5])$/;
+  return keys.every((k) => re.test(k));
+}
+
+function renderControls(content) {
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Teclado & controles', 'Entrada, mouse, controle, ícones e teclas do mouse/teclado.'));
+  renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Teclado'), 'engine');
+  sec.append(customRow({
+    key: 'sdl_pads', label: 'Controles Nintendo e outros (SDL3)', hint: 'Para controles que o Windows não lê como de Xbox: Switch Pro, 8BitDo e outros. Usa o SDL3.dll da pasta bin. Com isto ligado, o DualSense fica sem gatilhos adaptativos e sem barra de luz.',
+    control: toggleControl(opt('sdl_pads', 'off') === 'on', (v) => mutate(() => setOptionRaw('sdl_pads', v ? 'on' : 'off'))),
+  }));
+  content.append(sec);
+
+  const keysSec = h('section', { class: 'section' });
+  keysSec.append(sectionTitle('Teclas do mouse e teclado (bindings.ini)', 'Separe várias teclas por vírgula (ex.: Space, Mouse1). Para usar, ative Mouse e teclado em Jogo.'));
+  const grid = h('div', { class: 'bindings-grid' });
+  for (const [name, label] of state.bindingNames) {
+    const inp = h('input', { class: 'input', type: 'text', value: state.bindings[name] || '', placeholder: '—', 'aria-label': label });
+    inp.addEventListener('change', () => {
+      const v = inp.value.trim();
+      if (!validateBindingValue(v)) {
+        inp.classList.add('invalid');
+        toast(`${label}: tecla inválida. Use letras, dígitos, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, setas ou Mouse1–Mouse5.`, 'err');
+        return;
+      }
+      inp.classList.remove('invalid');
+      mutate(() => { state.bindings[name] = v; });
+    });
+    grid.append(h('div', { class: 'binding-row' }, h('span', { class: 'binding-label' }, label), inp));
+  }
+  keysSec.append(grid);
+  keysSec.append(h('div', { class: 'tool-actions', style: 'margin-top:10px' },
+    h('button', { class: 'btn btn-sm', onclick: () => { mutate(() => { for (const [k, v] of Object.entries(PLAYER_DEFAULTS)) state.bindings[k] = v; }); renderPage(); } }, 'Restaurar teclas padrão'),
+  ));
+  content.append(keysSec);
+}
+
+function renderTools(content) {
+  const st = state.status || {};
+  // Benchmark
+  const bench = h('section', { class: 'section' });
+  bench.append(sectionTitle('Benchmark e histórico', 'Teste automático em Series S com CardTimes; aguarda 90 segundos no mundo, sem capturas nem XeSS FG.'));
+  const benchCard = h('div', { class: 'tool-card wide' },
+    h('div', { class: 'tool-title' }, 'Benchmark Series S  •  90 s  •  CardTimes'),
+    h('div', { class: 'tool-note' }, 'Salva os ajustes e inicia o teste automático. O resultado fica em logs\\auto-*.log.'),
+  );
+  if (st.benchmarkHistory && st.benchmarkHistory.length) {
+    const list = h('div', { class: 'bench-list' });
+    for (const e of st.benchmarkHistory) {
+      const outcome = e.reason === 'WORLD_OK' ? 'Concluído' : e.reason === 'EXITED' ? 'Encerrado' : e.reason === 'TIMEOUT' ? 'Tempo esgotado' : e.reason;
+      list.append(h('div', { class: 'bench-item' },
+        h('span', { class: 'when' }, e.name),
+        h('span', null, `${e.world || '?'} s no mundo  /  ${e.elapsed || '?'} s no total`),
+        h('span', { class: 'bench-outcome ' + (e.reason === 'WORLD_OK' ? 'ok' : 'warn') }, outcome),
+      ));
+    }
+    benchCard.append(list);
+  }
+  benchCard.append(h('div', { class: 'tool-actions' },
+    h('button', { class: 'btn primary', disabled: !st.benchmarkReady, onclick: runBenchmark }, icon('flame'), 'Salvar e executar'),
+  ));
+  if (!st.benchmarkReady) benchCard.append(h('div', { class: 'tool-note' }, 'Indisponível: scripts\\run-rx6650xt-auto.ps1 não encontrado.'));
+  bench.append(benchCard);
+  content.append(bench);
+
+  // Logs / cache
+  const diag = h('section', { class: 'section' });
+  diag.append(sectionTitle('Logs, cache e pastas', 'Arquivos locais da execução e diagnóstico.'));
+  const dataDir = (state.paths && state.paths.dataDir) || '';
+  const dataCard = h('div', { class: 'tool-card wide', style: 'margin-bottom:10px' });
+  const dataInput = h('input', { class: 'input mono wide', type: 'text', value: dataDir, placeholder: 'Padrão do Windows', 'aria-label': 'Pasta dos saves' });
+  const commitDataDir = async () => {
+    const value = dataInput.value.trim();
+    if (!value) { dataInput.value = dataDir; return; }
+    await applyDataDir(value);
+  };
+  dataInput.addEventListener('change', commitDataDir);
+  dataInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dataInput.blur(); commitDataDir(); } });
+  const browseDataDir = async () => {
+    try {
+      const picked = await dialogOpen({ directory: true, multiple: false, title: 'Escolha a pasta dos saves (outra instalação do SANJAKE ou a pasta data dela)', defaultPath: dataDir || undefined });
+      const dir = Array.isArray(picked) ? picked[0] : picked;
+      if (dir) await applyDataDir(String(dir));
+    } catch (e) { toast(String(e), 'err'); }
+  };
+  dataCard.append(
+    h('div', { class: 'tool-title' }, 'Pasta dos saves'),
+    h('div', { class: 'tool-note' }, 'Onde ficam os saves do jogo e as configurações dele. Escolha a pasta de outra instalação do SANJAKE (ou a pasta data dela) para jogar com os mesmos saves em todas as versões, sem importar nada. O jogo precisa estar fechado para mudar.'),
+    h('div', { class: 'field-stack', style: 'margin-top:10px' },
+      dataInput,
+      h('button', { class: 'btn btn-sm', onclick: browseDataDir }, icon('folder'), 'Procurar'),
+      h('button', { class: 'btn btn-sm ghost', onclick: () => applyDataDir(null) }, 'Padrão'),
+    ),
+  );
+  diag.append(dataCard);
+  const grid = h('div', { class: 'tool-grid' });
+  grid.append(h('div', { class: 'tool-card' },
+    h('div', { class: 'tool-title' }, 'Logs da execução'),
+    h('div', { class: 'tool-note' }, 'play.log é o log da última sessão. O relatório ZIP tira o seu usuário do Windows dos arquivos.'),
+    h('div', { class: 'tool-actions' },
+      h('button', { class: 'btn btn-sm', onclick: () => doOpen('logs') }, icon('folder'), 'Abrir logs'),
+      h('button', { class: 'btn btn-sm', onclick: exportLogs }, 'Exportar ZIP'),
+    ),
+  ));
+  grid.append(h('div', { class: 'tool-card' },
+    h('div', { class: 'tool-title' }, 'Pasta de dados'),
+    h('div', { class: 'tool-note' }, 'Saves, settings.ini e crashes.log do jogo.'),
+    h('div', { class: 'tool-note mono', style: 'word-break:break-all' }, dataDir),
+    h('div', { class: 'tool-actions' },
+      h('button', { class: 'btn btn-sm', onclick: () => doOpen('saves') }, icon('folder'), 'Abrir saves'),
+      h('button', { class: 'btn btn-sm', onclick: () => doOpen('settings') }, icon('folder'), 'Abrir dados'),
+      h('button', { class: 'btn btn-sm', onclick: () => doOpen('backups') }, icon('folder'), 'Backups'),
+    ),
+  ));
+  grid.append(h('div', { class: 'tool-card' },
+    h('div', { class: 'tool-title' }, 'Cache de shaders'),
+    h('div', { class: 'tool-note' }, 'O tamanho é medido no disco. Limpar só é necessário depois de uma atualização que o quebre.'),
+    h('div', { class: 'tool-note', 'data-cache-size': '1' }, cacheBytes == null ? 'Tamanho: medindo...' : `Tamanho: ${fmtBytes(cacheBytes)}`),
+    h('div', { class: 'tool-actions' },
+      h('button', { class: 'btn btn-sm', onclick: measureCacheNow }, 'Medir tamanho'),
+      h('button', { class: 'btn btn-sm', onclick: () => doOpen('cache') }, icon('folder'), 'Abrir pasta'),
+      h('button', { class: 'btn btn-sm danger', onclick: clearCacheNow }, icon('trash'), 'Limpar cache'),
+    ),
+  ));
+  grid.append(h('div', { class: 'tool-card' },
+    h('div', { class: 'tool-title' }, 'Shaders substituídos'),
+    h('div', { class: 'tool-note' }, `${st.shaderCount || 0} arquivos DXIL em bin\\shader-replace.`),
+    h('div', { class: 'tool-actions' }, h('button', { class: 'btn btn-sm', onclick: () => doOpen('shaders') }, icon('folder'), 'Abrir pasta')),
+  ));
+  diag.append(grid);
+  content.append(diag);
+
+  // Mods
+  const modsSec = h('section', { class: 'section' });
+  modsSec.append(sectionTitle('Mods DLL / ASI', 'Um mod roda o próprio código dentro do jogo. Só instale mods de fontes confiáveis.'));
+  const modCard = h('div', { class: 'tool-card wide' });
+  const modDef = maps.runtimeByKey.mods;
+  if (modDef) {
+    const cur = opt('mods', 'on') === 'on';
+    modCard.append(h('div', { class: 'row-control', style: 'justify-content:space-between;max-width:100%;width:100%;min-width:0' },
+      h('div', { class: 'row-text' }, h('div', { class: 'row-label' }, 'Carregar mods DLL / ASI'), h('div', { class: 'row-hint' }, modDef.hint)),
+      toggleControl(cur, (v) => mutate(() => { setOptionRaw('mods', v ? 'on' : 'off'); renderPage(); })),
+    ));
+  }
+  const modList = h('div', { class: 'mod-list' });
+  if (!state.mods || state.mods.length === 0) {
+    modList.append(h('div', { class: 'tool-note' }, 'Nenhum mod na pasta mods. Coloque o .dll ou .asi de um mod nela.'));
+  } else {
+    for (const m of state.mods) {
+      const mb = m.size >= 1024 * 1024 ? (m.size / 1024 / 1024).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.ceil(m.size / 1024)) + ' KB';
+      modList.append(h('div', { class: 'mod-row' },
+        h('span', null, h('span', { class: 'mod-name' }, m.name), h('span', { class: 'mod-meta' }, mb)),
+        toggleControl(m.on, async (on) => {
+          try {
+            const list = await invoke('toggle_mod', { name: m.name, on });
+            state.mods = list;
+            renderPage();
+          } catch (e) { toast(String(e), 'err'); }
+        }, 'Ligado', 'Desligado'),
+      ));
+    }
+  }
+  modCard.append(modList);
+  modCard.append(h('div', { class: 'tool-actions' },
+    h('button', { class: 'btn btn-sm', onclick: () => doOpen('mods') }, icon('folder'), 'Abrir pasta de mods'),
+    h('button', { class: 'btn btn-sm', onclick: async () => { state.mods = await invoke('list_mods'); renderPage(); } }, icon('refresh'), 'Atualizar lista'),
+  ));
+  modsSec.append(modCard);
+  content.append(modsSec);
+
+  // Panel F9 / engine tools options
+  const panelSec = h('section', { class: 'section' });
+  panelSec.append(sectionTitle('Painel F9 e log', 'Escolhas de inicialização do painel de desempenho e da gravação de tempos.'));
+  const toolOptionKeys = ['perf_overlay', 'panel_scale', 'panel_corner', 'panel_opacity', 'panel_color', 'panel_small_detail', 'card_times'];
+  for (const k of toolOptionKeys) {
+    const def = maps.engineByKey[k] || maps.runtimeByKey[k];
+    if (!def) continue;
+    panelSec.append(defRow(def, maps.engineByKey[k] ? 'engine' : 'runtime'));
+  }
+  content.append(panelSec);
+
+  // Launcher prefs
+  const prefsSec = h('section', { class: 'section' });
+  prefsSec.append(sectionTitle('Saves, pastas e este launcher', 'Backup de saves, checagem de memória, fechar ao jogar e pastas personalizadas.'));
+  const prefList = h('div');
+  prefList.append(customRow({
+    key: 'save_backup', label: 'Backup dos saves antes de jogar', hint: 'Copia os saves para a pasta backups antes de cada abertura e guarda os cinco últimos (poucos MB).',
+    control: toggleControl(pref('save_backup', 'on') === 'on', (v) => mutate(() => setPrefRaw('save_backup', v ? 'on' : 'off'))),
+  }));
+  prefList.append(customRow({
+    key: 'memory_check', label: 'Checagem de memória', hint: 'Mostra um aviso quando RAM e arquivo de paginação juntos ficam abaixo do recomendado. Desligada: sem checagem.',
+    control: toggleControl(pref('memory_check', 'on') === 'on', (v) => mutate(() => setPrefRaw('memory_check', v ? 'on' : 'off'))),
+  }));
+  prefList.append(customRow({
+    key: 'close_on_play', label: 'Fechar esta janela quando o jogo abrir', hint: 'Desligado: o launcher fica aberto enquanto o jogo roda.',
+    control: toggleControl(pref('close_on_play', 'off') === 'on', (v) => mutate(() => setPrefRaw('close_on_play', v ? 'on' : 'off'))),
+  }));
+  const pickDir = async (key, title) => {
+    try {
+      const picked = await dialogOpen({ directory: true, multiple: false, title });
+      const dir = Array.isArray(picked) ? picked[0] : picked;
+      if (dir) {
+        mutate(() => setPrefRaw(key, String(dir)));
+        await saveNow(false);
+        if (currentPage === 'tools') renderPage();
+      }
+    } catch (e) { toast(String(e), 'err'); }
+  };
+  for (const [key, label, hint] of [
+    ['cache_dir', 'Pasta do cache de shaders (cache_dir)', 'Onde ficam os shaders traduzidos e os pipelines compilados. Vazio usa %LOCALAPPDATA%\\sanjake\\cache.'],
+  ]) {
+    const cur = pref(key, '');
+    const inp = h('input', { class: 'input mono wide', type: 'text', value: cur, placeholder: 'Padrão do Windows' });
+    inp.addEventListener('change', () => mutate(() => setPrefRaw(key, inp.value.trim())));
+    const stack = h('div', { class: 'field-stack' },
+      inp,
+      h('button', { class: 'btn btn-sm', onclick: () => pickDir(key, hint) }, icon('folder'), 'Procurar'),
+      h('button', { class: 'btn btn-sm ghost', onclick: () => { inp.value = ''; mutate(() => setPrefRaw(key, '')); } }, 'Padrão'),
+    );
+    prefList.append(customRow({ key, label, hint, control: stack }));
+  }
+  prefList.append(customRow({
+    key: 'extra', label: 'Variáveis de ambiente extras', hint: 'No formato NOME=valor; NOME2=valor2. Use o prefixo SANJAKE_. Ex.: SANJAKE_REFRESH=1; SANJAKE_DEBUG=1.',
+    control: (() => {
+      const inp = h('input', { class: 'input mono wide', type: 'text', value: pref('extra', ''), placeholder: 'SANJAKE_NOME=valor; SANJAKE_OUTRO=valor' });
+      inp.addEventListener('change', () => mutate(() => setPrefRaw('extra', inp.value.trim())));
+      return h('div', { class: 'field-stack', style: 'width:460px;max-width:100%' }, inp);
+    })(),
+  }));
+  prefsSec.append(prefList);
+  content.append(prefsSec);
+}
+
+// ---------- Actions ----------
+function fmtDateTime(ms) {
+  if (!ms) return '';
+  try { return new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+  catch { return ''; }
+}
+
+async function applyDataDir(picked) {
+  try {
+    const res = await invoke('change_data_dir', { picked });
+    if (!res.changed) {
+      if (currentPage === 'tools') renderPage();
+      return;
+    }
+    mutate(() => setPrefRaw('data_dir', res.pref));
+    const saved = await saveNow(false);
+    if (!saved) {
+      if (currentPage === 'tools') renderPage();
+      return;
+    }
+    if (currentPage === 'tools') renderPage();
+    const files = (n) => `${n} ${n === 1 ? 'arquivo' : 'arquivos'} de save`;
+    if (res.newSaves > 0) {
+      await confirmModal({
+        title: 'Pasta dos saves alterada',
+        message: `O jogo agora usa os saves de:\n\n${res.dataDir}\n(${files(res.newSaves)}, o mais novo de ${fmtDateTime(res.newestMs)})\n\nOs saves da pasta usada antes continuam onde estão.`,
+        confirmLabel: 'OK',
+        cancelHidden: true,
+      });
+    } else if (res.oldSaves > 0) {
+      const ok = await confirmModal({
+        title: 'Copiar saves para a nova pasta?',
+        message: `A nova pasta ainda não tem saves. Copiar ${files(res.oldSaves)} da pasta usada antes para ${res.dataDir}? Se não, o jogo começa lá sem saves; os antigos continuam onde estão.`,
+        confirmLabel: 'Copiar saves',
+        cancelLabel: 'Não copiar',
+      });
+      if (ok) {
+        try {
+          await invoke('copy_data', { from: res.previous, to: res.dataDir });
+          toast('Saves copiados. Abra o jogo normalmente e carregue o seu progresso.', 'ok');
+        } catch (e) { toast(typeof e === 'string' ? e : (e && e.message ? e.message : String(e)), 'err'); }
+      }
+    } else {
+      toast(`Os saves do jogo vão ficar em ${res.dataDir}.`, 'ok');
+    }
+  } catch (e) {
+    toast(typeof e === 'string' ? e : (e && e.message ? e.message : String(e)), 'err');
+    if (currentPage === 'tools') renderPage();
+  }
+}
+
+function describeChanges(cs) {
+  const lines = [];
+  if (cs.console) lines.push(`Console: ${consoleLabel(cs.console)}`);
+  for (const [k, v] of Object.entries(cs.options || {})) {
+    if (k === 'frame_rate' && v === 'default') continue;
+    if (k === 'upscaler_scale' && v === 'default') continue;
+    if (k === 'pipeline_hold' && (cs.options && cs.options.pipelines_all)) continue;
+    lines.push(`${optionLabel(k)}: ${labelOf(k, v)}`);
+  }
+  for (const [k, v] of Object.entries(cs.settings || {})) {
+    if (k === 'frame_rate' && cs.options && cs.options.frame_rate && cs.options.frame_rate !== 'default') continue;
+    lines.push(`${optionLabel(k)}: ${labelOf(k, v)}`);
+  }
+  for (const [k, v] of Object.entries(cs.prefs || {})) {
+    const labels = { quality_ultra: 'Qualidade ultra', close_on_play: 'Fechar ao jogar', memory_check: 'Checagem de memória', save_backup: 'Backup dos saves' };
+    lines.push(`${labels[k] || k}: ${v === 'on' ? 'Ligado' : v === 'off' ? 'Desligado' : v}`);
+  }
+  return lines;
+}
+
+function applyChanges(cs) {
+  if (cs.console) state.console = cs.console;
+  for (const [k, v] of Object.entries(cs.options || {})) state.options[k] = v;
+  for (const [k, v] of Object.entries(cs.settings || {})) state.settings[k] = v;
+  for (const [k, v] of Object.entries(cs.prefs || {})) state.prefs[k] = v;
+  if (cs.options && cs.options.pipelines_all && !cs.options.pipeline_hold) {
+    state.options.pipeline_hold = cs.options.pipelines_all === 'on' ? 'all' : 'drawn';
+  }
+  if (cs.options && cs.options.amd_texture_distance === 'on') {
+    if (!cs.settings || !('texture_distance_all' in cs.settings)) {
+      if (!state.settings.texture_distance_all || state.settings.texture_distance_all === 'default') state.settings.texture_distance_all = '1.5';
+    }
+  }
+  // Normaliza a geração de quadros e baixa latência se as mudanças tocaram nelas.
+  if (cs.options || cs.settings) {
+    applyFrameGen(readFrameGen());
+    applyLowLatency(getLowLatency());
+  }
+}
+
+async function chooseProfile(name) {
+  try {
+    const cs = await invoke('profile_changes', { name });
+    const lines = describeChanges(cs);
+    if (!lines.length) {
+      toast(`O perfil ${name} já é o que está configurado.`, 'warn');
+      lastProfile = name;
+      renderPage();
+      return;
+    }
+    const ok = await confirmModal({
+      title: `Aplicar o perfil ${name}?`,
+      message: `Ele ajusta estas opções para ${name}. Você pode mudar qualquer coisa depois.`,
+      lines,
+      confirmLabel: 'Aplicar perfil',
+    });
+    if (!ok) return;
+    applyChanges(cs);
+    lastProfile = name;
+    dirty = true;
+    renderPage();
+    await saveNow(false);
+    toast(`Perfil ${name} aplicado.`, 'ok');
+  } catch (e) { toast('Perfil: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
+}
+
+async function recommendNow() {
+  try {
+    const cs = await invoke('recommendation_changes');
+    const lines = describeChanges(cs);
+    if (!lines.length) {
+      toast('As configurações já correspondem à sugestão para este PC.', 'warn');
+      return;
+    }
+    const hwd = hw();
+    const ok = await confirmModal({
+      title: 'Aplicar a sugestão para este PC?',
+      message: `${hwd.gpu || 'Placa não identificada'}${hwd.vramGb > 0 ? ' (' + Math.round(hwd.vramGb) + ' GB)' : ''}. Um ponto de partida pela memória da placa e pela tela; dá para mudar qualquer coisa depois.`,
+      lines,
+      confirmLabel: 'Aplicar sugestão',
+    });
+    if (!ok) return;
+    applyChanges(cs);
+    dirty = true;
+    renderPage();
+    await saveNow(false);
+    toast('Sugestão aplicada para este PC.', 'ok');
+  } catch (e) { toast('Sugestão: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
+}
+
+async function refreshGameRunning() {
+  try {
+    const running = await invoke('game_running');
+    if (running !== gameRunning) {
+      gameRunning = running;
+      updatePlayButton();
+      updateFooter();
+    }
+  } catch {}
+}
+
+async function endGame() {
+  const ok = await confirmModal({
+    title: 'Encerrar o jogo?',
+    message: 'Fechar o jogo aberto? O progresso desde o último save se perde.',
+    confirmLabel: 'Encerrar jogo', danger: true,
+  });
+  if (!ok) return;
+  const btn = document.getElementById('btnPlay');
+  if (btn) btn.disabled = true;
+  try {
+    await invoke('end_game');
+    gameRunning = false;
+    updatePlayButton();
+    updateFooter();
+    toast('Jogo encerrado.', 'ok');
+  } catch (e) {
+    const msg = typeof e === 'string' ? e : (e && e.message ? e.message : String(e));
+    toast(msg, 'err');
+    await refreshGameRunning();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function playGame() {
+  if (gameRunning) { await endGame(); return; }
+  const btn = document.getElementById('btnPlay');
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; }
+  try {
+    const saved = await saveNow(false);
+    if (!saved) return;
+    if (!state.gameDir || !state.status || state.status.gameExeState !== 'ok') {
+      toast('Escolha a pasta do jogo com game_scarlett_master.exe antes de jogar.', 'warn');
+      setPage('game');
+      return;
+    }
+    const msg = await invoke('launch', { mode: 'normal' });
+    toast(msg, 'ok');
+    setTimeout(refreshGameRunning, 700);
+    if (pref('close_on_play', 'off') === 'on') {
+      setTimeout(() => { try { getWindow().close(); } catch {} }, 700);
+    }
+  } catch (e) {
+    const msg = typeof e === 'string' ? e : e.message || String(e);
+    lastLaunchError = msg;
+    toast(msg, 'err');
+    await refreshGameRunning();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runBenchmark() {
+  try {
+    const saved = await saveNow(false);
+    if (!saved) return;
+    if (!state.gameDir || !state.status || state.status.gameExeState !== 'ok') {
+      toast('Escolha a pasta do jogo antes do benchmark.', 'warn');
+      setPage('game');
+      return;
+    }
+    const msg = await invoke('launch', { mode: 'benchmark' });
+    toast(msg, 'ok');
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function doOpen(kind) {
+  try {
+    const path = await invoke('open_folder', { kind });
+    void path;
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function exportLogs() {
+  try {
+    const path = await invoke('export_logs_zip');
+    toast(`ZIP gerado: ${path}`, 'ok');
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function measureCacheNow() {
+  try {
+    cacheBytes = await invoke('measure_cache');
+    updateCacheLabels();
+    if (currentPage === 'tools') renderPage();
+    toast(`Cache de shaders: ${fmtBytes(cacheBytes)}`, 'ok');
+  } catch (e) { toast(String(e), 'err'); }
+}
+
+async function clearCacheNow() {
+  const ok = await confirmModal({
+    title: 'Limpar o cache de shaders?',
+    message: `Serão apagados ${cacheBytes == null ? 'os arquivos' : fmtBytes(cacheBytes)} de cache. A próxima abertura compila todos os shaders de novo (10 minutos ou mais).`,
+    confirmLabel: 'Limpar cache', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await invoke('clear_cache');
+    cacheBytes = await invoke('measure_cache');
+    updateCacheLabels();
+    renderPage();
+    toast('Cache de shaders limpo.', 'ok');
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+// ---------- Boot ----------
+async function start() {
+  const app = document.getElementById('app');
+  app.innerHTML = '<div class="boot-screen"><div class="boot-card"><span class="spinner" style="border-color:rgba(255,121,72,.25);border-top-color:#ff7948"></span>Lendo a configuração do SANJAKE...</div></div>';
+  try {
+    const boot = await invoke('bootstrap');
+    state = boot;
+    maps = {
+      settingByKey: Object.fromEntries((boot.settingsDefs || []).map((d) => [d.key, d])),
+      engineByKey: Object.fromEntries((boot.engineDefs || []).map((d) => [d.key, d])),
+      runtimeByKey: Object.fromEntries((boot.runtimeDefs || []).map((d) => [d.key, d])),
+      labelByKey: {},
+    };
+    for (const list of [boot.settingsDefs, boot.engineDefs, boot.runtimeDefs]) {
+      for (const d of list || []) maps.labelByKey[d.key] = d;
+    }
+    for (const p of boot.storePacks || []) maps.labelByKey[p.key] = { ...p, choices: ['off', 'on'] };
+    maps.labelByKey.console = { label: 'Console', choices: ['x', 's'] };
+    maps.labelByKey.low_latency = { label: 'Baixa latência' };
+    maps.labelByKey.frame_generation = { label: 'Geração de quadros' };
+    initDerived();
+    bootDOM();
+    setPage('overview');
+    updatePlayButton();
+    refreshGameRunning();
+    setInterval(refreshGameRunning, 1000);
+    invoke('measure_cache').then((b) => { cacheBytes = b; updateCacheLabels(); }).catch(() => {});
+  } catch (e) {
+    app.innerHTML = '';
+    const msg = typeof e === 'string' ? e : e && e.message ? e.message : String(e);
+    app.append(h('div', { class: 'boot-screen' }, h('div', { class: 'boot-card', style: 'flex-direction:column;max-width:620px;text-align:center;color:#ffb5bc' },
+      h('strong', null, 'Não foi possível abrir o launcher SANJAKE'),
+      h('span', { style: 'color:#a8a6b2;line-height:1.5' }, msg),
+    )));
+  }
+}
+
+window.addEventListener('DOMContentLoaded', start);

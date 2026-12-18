@@ -1,0 +1,88 @@
+﻿exposure|Exposição (EV)|default,-2.0,-1.5,-1.0,-0.75,-0.5,-0.25,0.0,+0.25,+0.5,+0.75,+1.0,+1.5,+2.0|Clareia ou escurece a imagem final. Valores positivos aumentam a exposição em EV.
+scaling_mode|Escala de renderização|default,1/1,1/2,2/3,3/4,4/5,5/6,7/8,9/10,11/12,14/15,29/30|Define a fração da resolução usada pelo jogo. FSR e DLSS usam a própria escala.
+taa|Anti-aliasing temporal|default,0,1,2|Suaviza bordas usando quadros anteriores. Zero desliga o TAA do jogo.
+motion_blur_limit|Limite do desfoque|default,4,8,12,16,24,32|Limita o comprimento máximo do rastro de movimento. O jogo usa 16 por padrão.
+motion_blur_scale|Escala de desfoque|default,0.25,0.5,0.75,1,1.5,2|Multiplica o comprimento do rastro. O valor 1 mantém a intensidade original.
+gamma|Gama|default,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30|Ajusta a curva de luminosidade. O valor 15 corresponde à gama 2,4.
+sync_interval|Intervalo de sincronização|default,1,2,3,4|Define quantas atualizações do monitor duram um quadro. Só controla a taxa com o limite de FPS em zero.
+desired_fps|FPS desejados|default,30,40,60|Valor separado do limite de FPS. Não foi confirmado que o jogo o utilize.
+directional_shadow_quality|Sombras do sol|default,low,medium,high,ultra|Ajusta o detalhe das sombras projetadas pelo sol.
+global_illumination_quality|Iluminação global|default,low,medium,high,ultra|Controla a qualidade da luz indireta que chega às superfícies.
+graphics_quality_preset|Predefinição gráfica|default,0,1,2,3|Número do perfil interno do jogo. Não foi confirmado que seja usado.
+lighting_quality|Iluminação|default,low,medium,high,ultra|Ajusta a qualidade geral da iluminação da cena.
+local_shadow_quality|Sombras locais|default,low,medium,high,ultra|Controla as sombras de fontes próximas, como lâmpadas.
+mirror_quality|Espelhos|default,low,medium,high,ultra|Define o detalhe da imagem refletida em espelhos.
+particle_quality|Partículas|default,low,medium,high,ultra|Ajusta a qualidade de efeitos compostos por partículas.
+reflection_quality|Reflexos|default,low,medium,high,ultra|Controla o detalhe dos reflexos nas superfícies.
+subsurface_scatter_quality|Dispersão subsuperficial|default,low,medium,high,ultra|Ajusta a luz que se espalha sob superfícies como a pele.
+tessellation|Tesselação|default,low,medium,high,ultra|Ajusta a subdivisão da geometria para representar detalhes de superfície.
+texture_quality|Texturas|default,low,medium,high,ultra|Define a qualidade interna das texturas. O ajuste de streaming fica em Jogo.
+volumetrics_quality|Efeitos volumétricos|default,low,medium,high,ultra|Controla a qualidade de efeitos que ocupam um volume, como neblina.
+water_quality|Água|default,low,medium,high,ultra|Ajusta o nível geral de detalhe da água.
+async_compute_enabled|Computação assíncrona|default,off,on|Permite ao jogo usar uma fila assíncrona. A fila do SANJAKE tem um ajuste separado em Memória e áudio.
+alpha_transmission|Luz por superfícies finas|default,low,medium,high,ultra|Controla como a luz atravessa materiais finos, como folhas e tecidos.
+bvh_quality|Estrutura de ray tracing|default,low,medium,high,ultra|Ajusta as estruturas usadas para localizar interseções dos raios. Não liga nem desliga todo o RT.
+damage_models_enabled|Modelos de danos|default,off,on|Controla o uso de modelos de danos em veículos e objetos.
+decal_quality|Decalques|default,low,medium,high,ultra|Ajusta a qualidade de marcas aplicadas sobre superfícies.
+decoration_texture_shift|Texturas de decoração|default,0,1,2,3|Cada nível reduz pela metade a resolução das texturas de decoração.
+deepsurface_quality|Superfícies profundas|default,low,medium,high,ultra|Ajusta superfícies que se deformam, como lama, areia e neve.
+directional_screen_space_shadow_quality|Sombras solares em espaço de tela|default,0,1,2,3|Controla as sombras solares calculadas com dados visíveis na tela.
+fur_display_quality|Pelos|default,low,medium,high,ultra|Define a qualidade visual da pelagem.
+grass_lod|Distância de detalhe da grama|default,0.25,0.5,0.75,1,1.5,2,4|Ajusta até onde a grama mantém os detalhes.
+hair_gpu_memory_budget|Memória de cabelo|default,low,medium,high,ultra|Limita a memória da placa de vídeo destinada ao cabelo.
+hair_simulation_quality|Simulação de cabelo|default,low,medium,high,ultra|Controla o detalhe da simulação do movimento do cabelo.
+object_detail_distance|Distância de detalhe dos objetos|default,0.25,0.5,0.75,1,1.5,2,4|Ajusta a distância em que os objetos mantêm mais detalhes.
+texture_distance_all|Texturas • distância geral|default,0.25,0.5,0.75,1,1.5,2,4|Multiplica a distância de detalhe de todas as texturas.
+texture_distance_high_mat|Texturas • material alto|default,0.0625,0.125,0.1875,0.25,0.375,0.5,1|Ajusta o alcance das texturas de materiais de qualidade alta.
+texture_distance_medium_mat|Texturas • material médio|default,0.125,0.25,0.375,0.5,0.75,1,2|Ajusta o alcance das texturas de materiais de qualidade média.
+texture_distance_low_mat|Texturas • material baixo|default,0.25,0.5,0.75,1,1.5,2,4|Ajusta o alcance das texturas de materiais de qualidade baixa.
+texture_distance_buildings|Texturas • prédios|default,0.25,0.5,0.75,1,1.5,2,4|Define até onde os prédios usam texturas detalhadas.
+texture_distance_objects|Texturas • objetos|default,0.25,0.5,0.75,1,1.5,2,4|Define até onde os objetos usam texturas detalhadas.
+texture_distance_hd_models|Texturas • modelos HD|default,0.25,0.5,0.75,1,1.5,2,4|Ajusta o alcance das texturas de modelos de alta definição.
+texture_distance_lone_hd|Texturas • HD isolado|default,0.25,0.5,0.75,1,1.5,2,4|Ajusta o alcance das texturas de modelos HD isolados.
+texture_distance_distant|Texturas • distantes|default,0.5,1,1.5,2,3,4,8|Controla a distância de detalhe das texturas de modelos distantes.
+texture_distance_far_1|Texturas • distância 1|default,1,2,3,4,6,8,16|Ajusta o alcance das texturas dos modelos distantes de nível 1.
+texture_distance_far_2|Texturas • distância 2|default,2,4,6,8,12,16,32|Ajusta o alcance das texturas dos modelos distantes de nível 2.
+texture_distance_far_3|Texturas • distância 3|default,4,8,12,16,24,32,64|Ajusta o alcance das texturas dos modelos distantes de nível 3.
+texture_distance_far_4|Texturas • distância 4|default,8,16,24,32,48,64,128|Ajusta o alcance das texturas dos modelos distantes de nível 4.
+small_cull_threshold|Descarte de pequenos objetos|default,0,0.5,1,2,4|Objetos menores que esse limite deixam de ser desenhados.
+texture_upgrades_a_frame|Texturas atualizadas por quadro|default,1,2,5,10,20,40|Limita quantas texturas podem ganhar um nível de detalhe por quadro.
+texture_streaming_quality|Streaming de texturas|default,low,medium,high,ultra|Ajusta a qualidade das texturas carregadas conforme a cena muda.
+lens_flares_screen_res_div_exponent|Resolução de reflexos de lente|default,0,1,2,3,4|Cada nível divide por dois a resolução dos efeitos de brilho da lente.
+people_texture_limit|Limite de texturas de pessoas|default,low,medium,high,ultra|Limita o detalhe máximo das texturas dos personagens.
+people_props_texture_limit|Texturas de acessórios|default,low,medium,high,ultra|Limita o detalhe máximo das texturas dos acessórios dos personagens.
+pom_quality|Oclusão por paralaxe|default,low,medium,high,ultra|Ajusta o relevo aparente das superfícies por oclusão de paralaxe.
+rt_directional_shadows|RT • sombras solares|default,low,medium,high,ultra|Usa raios para calcular as sombras projetadas pelo sol.
+rt_local_shadows|RT • sombras locais|default,low,medium,high,ultra|Usa raios para calcular as sombras das luzes próximas.
+rt_lod_light_shadows|RT • luzes distantes|default,off,on|Usa raios para calcular as sombras de luzes distantes.
+rt_dynamic_shadows|RT • sombras em movimento|default,off,on|Usa raios para calcular sombras de objetos em movimento.
+shadow_alpha_shadow_quality|Sombras transparentes|default,low,medium,high,ultra|Ajusta as sombras de materiais parcialmente transparentes.
+shadow_alpha_tinted_shadows|Sombras transparentes coloridas|default,off,on|Permite que superfícies transparentes deem cor às sombras.
+shadow_grass_shadows|Sombras da grama|default,low,medium,high,ultra|Controla o detalhe das sombras projetadas pela grama.
+shadow_long_shadows|Sombras longas|default,off,on|Permite sombras alongadas quando a luz incide em ângulo baixo.
+shadow_particle_shadows|Sombras de partículas|default,off,on|Controla se as partículas projetam sombras.
+shadow_soft_shadows|Sombras suaves|default,low,medium,high,ultra|Suaviza a transição nas bordas das sombras.
+sharpen_intensity|Intensidade de nitidez|default,0,0.25,0.5,0.75,1,1.25,1.5,2|Segundo controle interno de nitidez. Não foi confirmado que o jogo o utilize.
+ssro_sample_count|Amostras em espaço de tela|default,1,2,4,8|Define quantas amostras alimentam reflexos e oclusão em espaço de tela.
+transfer_queues_enabled|Filas de transferência|default,off,on|Permite ao jogo usar filas para transferir dados.
+tree_quality|Árvores|default,low,medium,high,ultra|Ajusta o detalhe visual das árvores.
+tree_tessellation_enabled|Tesselação de árvores|default,off,on|Subdivide a geometria das árvores para aumentar o detalhe.
+imposter_quality|Impostores|default,low,medium,high,ultra|Ajusta as imagens planas que substituem objetos distantes.
+vehicle_lod_bias|Nível de detalhe dos veículos|default,-1,-0.5,0,0.5,1|Altera a seleção do nível de detalhe dos veículos.
+vehicle_texture_limit|Limite de texturas de veículos|default,low,medium,high,ultra|Limita o detalhe máximo das texturas de veículos.
+vehicle_hd_count|Veículos em alta definição|default,0,1,2,3,4,6,8|Limita quantos veículos podem aparecer em alta definição ao mesmo tempo.
+volumetrics_lighting_quality|Iluminação volumétrica|default,low,medium,high,ultra|Ajusta a luz nos efeitos volumétricos, como névoa iluminada.
+volumetrics_raymarch_resolution_unclamped|Volumetria em resolução total|default,off,on|Remove o limite de resolução do cálculo de raios nos volumes.
+water_lighting_quality|Iluminação da água|default,low,medium,high,ultra|Controla a qualidade da iluminação da água.
+water_reflection_res_x|Largura dos reflexos na água|default,256,512,1024,2048|Define a resolução horizontal da imagem refletida na água.
+water_reflection_res_y|Altura dos reflexos na água|default,128,256,512,1024|Define a resolução vertical da imagem refletida na água.
+water_reflection_ssr|Reflexos na água em espaço de tela|default,off,on|Usa a imagem visível na tela para calcular reflexos na água.
+water_simulation_quality|Simulação da água|default,low,medium,high,ultra|Ajusta a qualidade da simulação do movimento da água.
+water_surface_wave_sim_quality|Simulação de ondas|default,low,medium,high,ultra|Controla o detalhe da simulação de ondas na superfície.
+water_tessellation_quality|Tesselação da água|default,low,medium,high,ultra|Subdivide a geometria da água para representar detalhes na superfície.
+weapon_texture_limit|Limite de texturas de armas|default,low,medium,high,ultra|Limita o detalhe máximo das texturas de armas.
+world_height_shadow_quality|Sombras do mapa de altura|default,0,1,2,3|Ajusta as sombras calculadas a partir das alturas do terreno.
+map_msaa|MSAA do mapa|default,off,on|Usa várias amostras por pixel para suavizar as bordas no mapa.
+vrs_enabled|Sombreamento variável (VRS)|default,off,on|Permite variar a taxa de sombreamento entre regiões da imagem.
+timecycle_quality|Ciclo do dia|default,low,medium,high,ultra|Controla o detalhe dos efeitos que mudam ao longo do dia.
+texture_level_bias|Viés de detalhe das texturas|default,-2,-1,-0.5,0,0.5,1|Valores negativos deixam as texturas mais nítidas. Positivos deixam a imagem mais suave.

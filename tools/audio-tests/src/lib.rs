@@ -1,10 +1,10 @@
-//! Native tests of the actual HLE audio module, including its XMA decoder.
+﻿//! Native tests of the actual HLE audio module, including its XMA decoder.
 //! Only export registration, HRESULT constants, and the diagnostic sleep are
 //! stand-ins. Audio scheduling, context memory, locks and codecs are unchanged.
 #![allow(dead_code)]
 
 #[cfg(windows)]
-compile_error!("On Windows, run cargo test -p larp-hle modules::audio instead");
+compile_error!("On Windows, run cargo test -p sanjake-hle modules::audio instead");
 
 #[derive(Debug)]
 pub struct HleExport {
@@ -66,7 +66,7 @@ pub mod Win32 {
     }
 }
 
-#[path = "../../../crates/larp-hle/src/modules/audio.rs"]
+#[path = "../../../crates/sanjake-hle/src/modules/audio.rs"]
 mod audio;
 
 // One existing ABI test references the main workspace module path.

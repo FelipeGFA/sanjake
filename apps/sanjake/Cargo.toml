@@ -1,0 +1,49 @@
+[package]
+name = "sanjake"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sanjake-core.workspace = true
+sanjake-pe.workspace = true
+sanjake-loader.workspace = true
+sanjake-hle.workspace = true
+sanjake-shader = { workspace = true, features = ["host"] }
+sanjake-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+sanjake-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+sanjake-tracy.workspace = true
+sanjake-ultrawide.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "sanjake-core/diagnostics",
+    "sanjake-gpu/diagnostics",
+    "sanjake-hle/diagnostics",
+    "sanjake-loader/diagnostics",
+    "sanjake-shader/diagnostics",
+]
+# A Tracy profiler client (`sanjake-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["sanjake-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`sanjake-gpu` `aftermath.rs`, `SANJAKE_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["sanjake-hle/aftermath"]
+
+[lints]
+workspace = true

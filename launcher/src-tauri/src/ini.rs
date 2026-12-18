@@ -89,16 +89,19 @@ pub fn parse_settings(text: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Confere `chave = ...` sem fatiar a linha em um byte no meio de um caractere UTF-8.
+fn line_has_key(line: &str, key: &str) -> bool {
+    let t = line.trim_start();
+    t.get(..key.len()).is_some_and(|head| head.eq_ignore_ascii_case(key))
+        && t.get(key.len()..).is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
 /// Atualiza/insere `chave = valor` mantendo as demais linhas (comentários, chaves desconhecidas).
 pub fn upsert_lines(lines: &mut Vec<String>, key: &str, value: &str) {
     let line = format!("{key} = {value}");
     let mut at = None;
     for (i, l) in lines.iter().enumerate() {
-        let t = l.trim_start();
-        if t.len() >= key.len()
-            && t[..key.len()].eq_ignore_ascii_case(key)
-            && t[key.len()..].trim_start().starts_with('=')
-        {
+        if line_has_key(l, key) {
             at = Some(i);
             break;
         }
@@ -178,11 +181,7 @@ pub fn write_settings<F: Fn(&str) -> bool>(
         let line = format!("{key} = {v}");
         let mut at = None;
         for (i, l) in lines.iter().enumerate() {
-            let t = l.trim_start();
-            if t.len() >= key.len()
-                && t[..key.len()].eq_ignore_ascii_case(&key)
-                && t[key.len()..].trim_start().starts_with('=')
-            {
+            if line_has_key(l, &key) {
                 at = Some(i);
                 break;
             }
@@ -295,8 +294,7 @@ pub fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>, write_wh
         let set = format!("{name} = {}", keys.join(", "));
         let mut at = None;
         for (i, l) in lines.iter().enumerate() {
-            let t = l.trim_start();
-            if t.len() >= name.len() && t[..name.len()].eq_ignore_ascii_case(name) && t[name.len()..].trim_start().starts_with('=') {
+            if line_has_key(l, name) {
                 at = Some(i);
                 break;
             }
@@ -372,5 +370,53 @@ mod tests {
         assert_eq!(decode(&utf16), "a=1\n");
         assert!(valid_key("Space") && valid_key("A") && valid_key("Mouse5"));
         assert!(!valid_key("Mouse6") && !valid_key("AB"));
+    }
+
+    #[test]
+    fn key_matching_never_slices_inside_utf8() {
+        let line = "; opções de inicialização çãéíóú";
+        for n in 1..=40 {
+            assert!(!line_has_key(line, &"x".repeat(n)), "n={n}");
+        }
+        assert!(line_has_key("  Frame_Rate = 60", "frame_rate"));
+        assert!(line_has_key("A = Shift", "A"));
+        assert!(!line_has_key("AB = 1", "A"));
+    }
+
+    #[test]
+    fn writes_survive_accented_headers_inside_multibyte_boundaries() {
+        let dir = std::env::temp_dir().join(format!("sanjake-ini-utf8-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let options = dir.join("options.ini");
+        let mut o = BTreeMap::new();
+        o.insert("store_vice_city".into(), "on".into());
+        write_options(&options, &o).unwrap();
+        let text = read_text(&options).unwrap();
+        assert!(text.contains("opções de inicialização"));
+        assert!(text.contains("store_vice_city = on"));
+
+        let prefs = dir.join("launcher-ui.ini");
+        let mut p = BTreeMap::new();
+        p.insert("chave_com_18_bytes".into(), "on".into());
+        write_prefs(&prefs, &p).unwrap();
+        assert!(read_text(&prefs).unwrap().contains("chave_com_18_bytes = on"));
+
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "[picture]\n; çç\nresolution = 1920x1080\n").unwrap();
+        let mut s = BTreeMap::new();
+        s.insert("abc".into(), "on".into());
+        write_settings(&settings, &s, &[], |_| false).unwrap();
+        assert!(read_text(&settings).unwrap().contains("abc = on"));
+
+        let bindings = dir.join("bindings.ini");
+        std::fs::write(&bindings, ";x ç\r\n").unwrap();
+        let mut b = BTreeMap::new();
+        b.insert("A".into(), "W".into());
+        write_bindings(&bindings, &b, true).unwrap();
+        assert!(read_text(&bindings).unwrap().contains("A = W"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

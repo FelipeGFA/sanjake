@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v0.0.1)"
         required: true
 
 permissions:
@@ -58,8 +58,10 @@ jobs:
           $tag = "${{ github.event.inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "invalid release tag: $tag" }
+          $version = $tag -replace '^v', ''
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Release tag: $tag"
+          "SANJAKE_RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release tag: $tag (engine version $version)"
 
       - name: Build engine
         run: cargo build --locked --release -p sanjake

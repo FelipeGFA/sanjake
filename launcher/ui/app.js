@@ -47,22 +47,13 @@ function icon(name, cls = '') {
 }
 
 const NAV = [
-  ['overview', 'Visão geral', 'overview', 'CONFIGURAÇÃO'],
-  ['game', 'Jogo', 'game', null],
-  ['image', 'Imagem', 'image', null],
-  ['quality', 'Qualidade', 'quality', null],
-  ['world', 'Mundo', 'world', null],
-  ['memory', 'Memória e áudio', 'memory', null],
-  ['gpu', 'GPU e CPU', 'gpu', null],
-  ['shaders', 'Shaders', 'shaders', null],
-  ['controls', 'Teclado & controles', 'keyboard', null],
-  ['tools', 'Ferramentas', 'tools', 'SISTEMA'],
+  ['overview', 'Início', 'overview'], ['profiles', 'Perfis', 'balance'],
+  ['game', 'Ajustes', 'quality'], ['controls', 'Controles', 'keyboard'], ['tools', 'Suporte', 'tools'],
 ];
-
-const PAGE_TITLES = {
-  overview: 'Visão geral', game: 'Jogo', image: 'Imagem', quality: 'Qualidade', world: 'Mundo',
-  memory: 'Memória e áudio', gpu: 'GPU e CPU', shaders: 'Shaders', controls: 'Teclado & controles', tools: 'Ferramentas',
-};
+const SETTINGS = [
+  ['game', 'Básico'], ['image', 'Imagem'], ['quality', 'Detalhes'], ['world', 'Mundo'],
+  ['memory', 'Som e memória'], ['gpu', 'Desempenho'], ['shaders', 'Shaders'],
+];
 
 const LABELS = {
   default: 'Padrão', on: 'Ligado', off: 'Desligado', auto: 'Automático', full: 'Completo', medium: 'Médio',
@@ -205,28 +196,29 @@ function confirmModal({ title, message, lines = [], confirmLabel = 'Aplicar', ca
   return new Promise((resolve) => {
     const root = document.getElementById('modalRoot');
     clear(root);
-    const close = (answer) => { clear(root); document.removeEventListener('keydown', keyHandler); resolve(answer); };
-    const keyHandler = (e) => {
-      if (e.key === 'Escape') close(false);
-      if (e.key === 'Enter' && !(e.target && e.target.tagName === 'INPUT')) { e.preventDefault(); close(true); }
-    };
+    const previous = document.activeElement;
+    const app = document.getElementById('app');
+    app.inert = true;
+    const close = (answer) => { app.inert = false; clear(root); previous?.focus(); document.removeEventListener('keydown', keyHandler); resolve(answer); };
+    const keyHandler = (e) => { if (e.key === 'Escape') close(false); };
     document.addEventListener('keydown', keyHandler);
     const body = h('div', { class: 'modal-body' }, message || '');
     if (lines.length) {
       const ul = h('ul', { class: 'modal-list' });
       for (const line of lines) ul.append(h('li', null, line));
-      body.append(ul);
+      body.append(h('details', null, h('summary', null, 'Ver alterações (' + lines.length + ')'), ul));
     }
     const foot = h('div', { class: 'modal-foot' });
     if (!cancelHidden) foot.append(h('button', { class: 'btn ghost', onclick: () => close(false) }, cancelLabel));
     foot.append(h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), onclick: () => close(true) }, confirmLabel));
-    const modal = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' },
+    const modal = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('div', { class: 'modal-head' }, h('div', { class: 'modal-title' }, title)),
       body,
       foot,
     );
     const backdrop = h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target === backdrop) close(false); } }, modal);
     root.append(backdrop);
+    foot.querySelector('button').focus();
   });
 }
 
@@ -526,7 +518,7 @@ function markDirty() {
   dirty = true;
   dirtyEpoch += 1;
   updateFooter();
-  if (currentPage === 'overview') refreshOverviewLive();
+  lastProfile = '';
   scheduleSave();
 }
 function scheduleSave() {
@@ -564,7 +556,7 @@ async function saveNow(showToast = false) {
         state.mods = boot.mods;
         dirty = true;
       }
-      updateSidebarDevice();
+
       if (showToast) toast('Configuração salva.', 'ok');
       return true;
     } catch (e) {
@@ -592,20 +584,10 @@ async function saveNow(showToast = false) {
 function bootDOM() {
   const app = document.getElementById('app');
   clear(app);
-  const sidebar = h('aside', { class: 'sidebar' },
-    h('div', { class: 'brand' },
-      h('span', { class: 'brand-mark', html: ICONS.mark }),
-      h('div', { class: 'brand-name' }, 'SANJAKE'),
-    ),
-    h('nav', { class: 'nav', id: 'nav' }),
-    h('div', { class: 'sidebar-foot' },
-      h('div', { class: 'sidebar-kicker' }, 'PLACA DE VÍDEO'),
-      h('div', { class: 'sidebar-gpu', id: 'sidebarGpu' }, '—'),
-      h('div', { class: 'sidebar-pc', id: 'sidebarPc' }, ''),
-    ),
-  );
+  const brand = h('button', { class: 'brand', onclick: () => setPage('overview'), 'aria-label': 'Sanjake, início' },
+    h('span', { class: 'brand-mark', html: ICONS.mark }), 'SANJAKE');
   const titlebar = h('header', { class: 'titlebar', 'data-tauri-drag-region': true },
-    h('div', { class: 'page-title', id: 'pageTitle', 'data-tauri-drag-region': true }, 'Visão geral'),
+    brand, h('nav', { class: 'nav', id: 'nav', 'aria-label': 'Navegação principal' }),
     h('div', { class: 'win-controls' },
       h('button', { class: 'win-btn', title: 'Minimizar', 'aria-label': 'Minimizar', html: ICONS.min, onclick: () => { try { getWindow().minimize(); } catch {} } }),
       h('button', { class: 'win-btn', title: 'Maximizar ou restaurar', 'aria-label': 'Maximizar', html: ICONS.max, onclick: () => { try { getWindow().toggleMaximize(); } catch {} } }),
@@ -622,40 +604,27 @@ function bootDOM() {
     h('button', { class: 'btn primary btn-lg', id: 'btnPlay', onclick: playGame }, icon('play'), 'Jogar'),
   );
   const workspace = h('div', { class: 'workspace' }, titlebar, viewport, footer);
-  app.append(h('div', { class: 'app' }, sidebar, workspace));
+  app.append(h('div', { class: 'app' }, workspace));
   // modal + toast roots fora do grid
-  document.body.append(h('div', { id: 'modalRoot' }), h('div', { id: 'toastRoot', class: 'toast-root' }));
+  document.body.append(h('div', { id: 'modalRoot' }), h('div', { id: 'toastRoot', class: 'toast-root', 'aria-live': 'polite' }));
 
   const nav = document.getElementById('nav');
-  for (const [id, label, ico, group] of NAV) {
-    if (group) nav.append(h('div', { class: 'nav-group' }, group));
+  for (const [id, label, ico] of NAV) {
     const btn = h('button', { class: 'nav-item', dataset: { page: id }, onclick: () => setPage(id) }, icon(ico), h('span', null, label));
     nav.append(btn);
   }
-  updateSidebarDevice();
-}
 
-function updateSidebarDevice() {
-  const g = document.getElementById('sidebarGpu');
-  const p = document.getElementById('sidebarPc');
-  if (!g) return;
-  const hwd = hw();
-  g.textContent = hwd.gpu || 'Placa não identificada';
-  const bits = [];
-  if (hwd.vramGb > 0) bits.push(`${Math.round(hwd.vramGb)} GB VRAM`);
-  if (hwd.ramGb > 0) bits.push(`${Math.round(hwd.ramGb)} GB RAM`);
-  p.textContent = bits.join(' · ');
 }
 
 function setPage(id) {
   currentPage = id;
   pageSearch = '';
   document.querySelectorAll('.nav-item').forEach((b) => {
-    const active = b.dataset.page === id;
+    const active = b.dataset.page === (SETTINGS.some(([key]) => key === id) ? 'game' : id);
     b.classList.toggle('active', active);
     if (active) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
-  document.getElementById('pageTitle').textContent = PAGE_TITLES[id] || id;
+  document.querySelector('.workspace').classList.toggle('home', id === 'overview');
   document.getElementById('viewport').scrollTop = 0;
   renderPage();
 }
@@ -666,16 +635,16 @@ function updateFooter() {
   const dot = document.getElementById('footerDot');
   const folder = document.getElementById('folderLine');
   if (!statusEl) return;
-  const ok = !!(state.gameDir && state.status && state.status.gameExeState === 'ok');
+  const ok = isReady();
   let text, dotCls;
   if (savingPromise) { text = 'Salvando...'; dotCls = 'warn'; }
   else if (dirty) { text = 'Alterações não salvas'; dotCls = 'warn'; }
   else if (gameRunning) { text = 'Jogo em execução'; dotCls = 'ok'; }
   else if (ok) { text = 'Jogo localizado'; dotCls = 'ok'; }
-  else { text = 'Pasta do jogo pendente'; dotCls = 'bad'; }
+  else { text = state.status?.sanjakeExe ? 'Escolha a pasta do jogo' : 'Instalação incompleta'; dotCls = 'bad'; }
   statusEl.textContent = text;
   dot.className = 'dot ' + dotCls;
-  folder.textContent = state.gameDir ? state.gameDir : 'Selecione a pasta em Jogo';
+  folder.textContent = dirty ? 'Salvamento automático pendente' : 'As alterações são salvas automaticamente.';
   folder.title = state.gameDir || '';
 }
 
@@ -689,8 +658,8 @@ function updatePlayButton() {
     btn.title = 'Fecha o jogo aberto (o progresso não salvo se perde)';
   } else {
     btn.className = 'btn primary btn-lg';
-    btn.append(icon('play'), 'Jogar');
-    btn.title = 'Abrir o jogo';
+    btn.append(icon(isReady() ? 'play' : 'folder'), isReady() ? 'Jogar' : 'Ver pendência');
+    btn.title = isReady() ? 'Abrir o jogo' : 'Ver o que falta para jogar';
   }
 }
 
@@ -719,7 +688,15 @@ function segmentedControl(values, labels, current, onChange) {
   values.forEach((v, i) => {
     const btn = h('button', {
       type: 'button', class: v === current ? 'on' : '', 'aria-pressed': v === current ? 'true' : 'false',
-      onclick: () => { if (v !== current) onChange(v); },
+      onclick: () => {
+        if (v === current) return;
+        current = v;
+        for (const item of wrap.children) {
+          item.classList.toggle('on', item === btn);
+          item.setAttribute('aria-pressed', String(item === btn));
+        }
+        onChange(v);
+      },
     }, labels[i]);
     wrap.append(btn);
   });
@@ -729,7 +706,18 @@ function segmentedControl(values, labels, current, onChange) {
 function toggleControl(checked, onChange, onLabel = 'Ligado', offLabel = 'Desligado') {
   const btn = h('button', { type: 'button', class: 'switch' + (checked ? ' on' : ''), role: 'switch', 'aria-checked': checked ? 'true' : 'false', 'aria-label': checked ? onLabel : offLabel });
   const txt = h('span', { class: 'switch-state' }, checked ? onLabel : offLabel);
-  btn.addEventListener('click', () => onChange(!btn.classList.contains('on')));
+  btn.addEventListener('click', () => {
+    const next = !btn.classList.contains('on');
+    const result = onChange(next);
+    if (result instanceof Promise) {
+      btn.disabled = true;
+      result.finally(() => { btn.disabled = false; });
+      return;
+    }
+    btn.classList.toggle('on', next);
+    btn.setAttribute('aria-checked', String(next));
+    txt.textContent = next ? onLabel : offLabel;
+  });
   return h('span', { class: 'switch-wrap' }, txt, btn);
 }
 
@@ -801,13 +789,18 @@ function choiceControl(defKey, choices, current, onChange, compact, defaultChoic
 
 function rowNode({ key, label, hint, control, compact = false, disabled = false, searchKey }) {
   const left = h('div', { class: 'row-text' },
-    h('div', { class: 'row-label' }, label, key ? h('span', { class: 'row-key' }, key) : null),
+    h('div', { class: 'row-label' }, label),
     hint ? h('div', { class: 'row-hint' }, hint) : null,
   );
   const row = h('div', { class: 'row' + (compact ? ' compact' : '') + (disabled ? ' disabled' : '') },
     left,
     h('div', { class: 'row-control' + (compact ? '' : (control && control.dataset && control.dataset.wide ? ' wide' : '')) }, control),
   );
+  row.dataset.key = key || '';
+  for (const field of row.querySelectorAll('select, input, [role="switch"], [role="group"]')) {
+    field.setAttribute('aria-label', label);
+    if (disabled && 'disabled' in field) field.disabled = true;
+  }
   row.dataset.search = `${searchKey || key || ''} ${label || ''} ${hint || ''}`.toLowerCase();
   return row;
 }
@@ -875,9 +868,17 @@ function folderInput(value, placeholder, onPick, onType) {
 // ---------- Pages ----------
 function renderPage() {
   const content = document.getElementById('pageContent');
+  const openSections = new Set([...content.querySelectorAll('details[open] > summary')].map(item => item.textContent));
+  const retainSections = content.dataset.page === currentPage;
+  content.dataset.page = currentPage;
   clear(content);
   pageSearch = '';
+  if (SETTINGS.some(([id]) => id === currentPage)) {
+    content.append(h('nav', { class: 'tabs', 'aria-label': 'Categorias de ajustes' },
+      SETTINGS.map(([id, name]) => h('button', { onclick: () => setPage(id), 'aria-current': id === currentPage ? 'page' : null }, name))));
+  }
   if (currentPage === 'overview') renderOverview(content);
+  else if (currentPage === 'profiles') renderProfiles(content);
   else if (currentPage === 'game') renderGame(content);
   else if (currentPage === 'image') renderImage(content);
   else if (currentPage === 'quality') renderQuality(content);
@@ -887,66 +888,46 @@ function renderPage() {
   else if (currentPage === 'shaders') renderShaders(content);
   else if (currentPage === 'controls') renderControls(content);
   else renderTools(content);
+  if (retainSections) {
+    for (const item of content.querySelectorAll('details')) item.open = openSections.has(item.querySelector('summary').textContent);
+  }
+  updatePlayButton();
   updateFooter();
 }
 
-function heroNode() {
-  const hwd = hw();
-  const ok = isReady();
-  const gameOk = state.status && state.status.gameExeState === 'ok';
-  const pillCls = ok ? 'ok' : 'warn';
-  const pillText = ok ? 'Pronto para jogar' : 'Falta algo para jogar';
-  const title = ok ? 'Pronto para jogar' : 'Falta configurar o essencial';
+function renderOverview(content) {
+  const ready = isReady();
+  const missing = !state.status?.sanjakeExe;
+  const title = gameRunning ? 'Jogo em andamento' : missing ? 'Instalação incompleta' : ready ? 'Tudo pronto para jogar' : 'Onde está o jogo?';
+  const note = gameRunning ? 'Volte à janela do jogo para continuar.' : missing
+    ? 'Falta o arquivo sanjake.exe na pasta bin. Restaure os arquivos da instalação antes de jogar.'
+    : ready ? 'Use os ajustes atuais ou veja a sugestão para o seu computador.'
+    : 'Escolha a pasta que contém o arquivo game_scarlett_master.exe. O Sanjake vai lembrar dela.';
+  const action = gameRunning || ready
+    ? h('button', { class: 'btn launch ' + (gameRunning ? 'danger' : 'primary'), onclick: playGame }, icon(gameRunning ? 'stop' : 'play'), gameRunning ? 'Encerrar jogo' : 'Jogar agora')
+    : h('button', { class: 'btn primary launch', onclick: missing ? () => setPage('tools') : pickGameFolder },
+      icon(missing ? 'tools' : 'folder'), missing ? 'Ver instalação' : 'Escolher pasta');
+  content.append(h('section', { class: 'hero' },
+    h('div', { class: 'hero-copy' },
+      h('h1', null, title), h('p', null, note), action)));
+  if (!ready && !missing && state.gameDir) content.append(banner(state.status?.gameExeState === 'empty'
+    ? 'O arquivo do jogo está vazio. Verifique se a instalação terminou.'
+    : 'Não encontrei o jogo em ' + state.gameDir + '. Escolha a pasta que contém o executável.', 'warn'));
+  if (lastLaunchError) content.append(banner(lastLaunchError, 'warn'));
+  const shortcuts = [
+    ['wand', 'Ajustar para este PC', 'Veja a sugestão antes de aplicar.', recommendNow],
+    ['balance', 'Escolher um perfil', 'Priorize fluidez ou qualidade visual.', () => setPage('profiles')],
+    ['keyboard', 'Configurar controles', 'Escolha as teclas e o controle.', () => setPage('controls')],
+  ];
+  content.append(h('h2', { class: 'home-title' }, 'Personalize sua experiência'),
+    h('div', { class: 'shortcuts' }, shortcuts.map(([ico, name, hint, action]) =>
+      h('button', { class: 'shortcut', onclick: action }, icon(ico), h('strong', null, name), h('span', null, hint)))));
   const res = getSetting('resolution', 'default');
-  const resText = res === 'default' ? 'Resolução do jogo' : res.replace('x', ' × ');
-  const mode = getUpscalerMode();
-  const up = getUpscaler();
-  const upText = up === 'off' ? 'TAA do jogo' : `${up.toUpperCase()} ${labelOf('upscaler_mode', mode)}`.replace('Padrão', '').trim();
-  const summary = `${consoleLabel(state.console)}  /  ${resText}  /  ${upText}  /  ${getFrameRate()} FPS`;
-  const facts = [];
-  if (hwd.gpu) facts.push({ cls: '', text: `${hwd.gpu}${hwd.vramGb > 0 ? '  ·  ' + Math.round(hwd.vramGb) + ' GB' : ''}` });
-  if (hwd.ramGb > 0) facts.push({ cls: '', text: `${Math.round(hwd.ramGb)} GB RAM` });
-  if (hwd.screenW > 0) facts.push({ cls: 'sub', text: `${hwd.screenW}×${hwd.screenH}  ${hwd.hz || 60} Hz` });
-  if (hwd.driverMonthYear) facts.push({ cls: hwd.driverOld ? 'warn' : '', text: `Driver ${hwd.driverMonthYear}` });
-  facts.push({ cls: 'sub', text: consoleLabel(state.console) });
-  const factNodes = facts.map((f) => h('span', { class: 'fact ' + f.cls }, h('i'), f.text));
-  const art = h('div', { class: 'hero-art', html: `<svg viewBox="0 0 1000 222" preserveAspectRatio="none" fill="none">
-    <defs>
-      <linearGradient id="heroLine" x1="300" y1="220" x2="1000" y2="20" gradientUnits="userSpaceOnUse">
-        <stop offset="0" stop-color="#ff7948" stop-opacity="0"/><stop offset=".35" stop-color="#ff8b57" stop-opacity=".55"/><stop offset=".75" stop-color="#ffc08a" stop-opacity=".8"/><stop offset="1" stop-color="#ff6b3a" stop-opacity=".55"/>
-      </linearGradient>
-    </defs>
-    ${Array.from({ length: 34 }, (_, i) => {
-      const t = i / 33;
-      const y = 150 + 70 * t;
-      const d = `M${320 + 60 * t},${230 - 40 * t} C${520 + 40 * t},${200 - 120 * t} ${650 + 60 * t},${240 - 160 * t} ${820 + 30 * t},${170 - 100 * t} S${1040 + 40 * t},${120 - 80 * t} ${1120 + 40 * t},${90 - 70 * t}`;
-      return `<path d="${d}" stroke="url(#heroLine)" stroke-width="${1 + t * 0.8}" opacity="${0.35 + 0.5 * Math.sin(t * Math.PI)}"/>`;
-    }).join('')}
-    <path d="M760 218 C880 120 930 90 1060 40" stroke="#ff9a63" stroke-opacity=".25" stroke-width="2"/>
-  </svg>` });
-  const node = h('section', { class: 'hero' },
-    art,
-    h('div', { class: 'hero-content' },
-      h('div', { class: 'hero-top' },
-        h('span', { class: 'status-pill ' + pillCls }, h('span', { class: 'status-dot' }), pillText),
-      ),
-      h('h1', { class: 'hero-title' }, title),
-      h('p', { class: 'hero-sub', id: 'heroSummary' }, summary),
-      h('div', { class: 'hero-facts', id: 'heroFacts' }, factNodes),
-    ),
-    h('div', { class: 'hero-watermark' }, 'SANJAKE'),
-  );
-  return node;
-}
-function refreshOverviewLive() {
-  const sum = document.getElementById('heroSummary');
-  if (!sum) return;
-  const res = getSetting('resolution', 'default');
-  const resText = res === 'default' ? 'Resolução do jogo' : res.replace('x', ' × ');
-  const mode = getUpscalerMode();
-  const up = getUpscaler();
-  const upText = up === 'off' ? 'TAA do jogo' : `${up.toUpperCase()} ${labelOf('upscaler_mode', mode)}`.replace('Padrão', '').trim();
-  sum.textContent = `${consoleLabel(state.console)}  /  ${resText}  /  ${upText}  /  ${getFrameRate()} FPS`;
+  const facts = [['Resolução', res === 'default' ? 'Padrão do jogo' : res.replace('x', ' × ')],
+    ['Limite de quadros', getFrameRate() + ' FPS'], ['Exibição', labelOf('window_mode', getWindowMode())]];
+  content.append(h('div', { class: 'summary' }, facts.map(([name, value]) =>
+    h('div', null, h('span', null, name), h('strong', null, value))),
+    h('button', { class: 'btn', onclick: () => setPage('game') }, icon('quality'), 'Alterar ajustes')));
 }
 
 function statusCard(name, dot, value, title) {
@@ -957,82 +938,49 @@ function statusCard(name, dot, value, title) {
   );
 }
 
-function renderOverview(content) {
-  content.append(heroNode());
-
-  // Perfis
+function renderProfiles(content) {
+  content.append(h('div', { class: 'reco-card' },
+    h('div', null, h('div', { class: 'reco-title' }, 'Qual perfil escolher?'),
+      h('div', { class: 'reco-note' }, 'Se tiver dúvida, veja a sugestão baseada na sua tela e na placa de vídeo. Você decide se quer aplicar.')),
+    h('button', { class: 'btn primary', onclick: recommendNow }, icon('wand'), 'Ver sugestão')));
   const sec = h('section', { class: 'section' });
   sec.append(sectionTitle('Perfis gráficos', 'Aplicam um conjunto de opções de uma vez. Você pode ajustar tudo depois.'));
-  sec.append(h('div', { class: 'section-mark' }, 'SANJAKE'));
+
   const grid1 = h('div', { class: 'profiles-grid' });
   for (const p of [
-    ['Desempenho', 'Series S · Performance · texturas 1 nível abaixo', 'gauge'],
-    ['Equilíbrio', 'Series S · Qualidade · texturas completas', 'balance'],
-    ['Qualidade', 'Series X · Nativa · texturas completas', 'star'],
+    ['Desempenho', 'Mais fluidez, com menos detalhes nas superfícies.', 'gauge'],
+    ['Equilíbrio', 'Combina boa imagem com movimentos suaves.', 'balance'],
+    ['Qualidade', 'Prioriza nitidez e exige mais do computador.', 'star'],
   ]) {
     grid1.append(profileCard(p[0], p[1], p[2]));
   }
   sec.append(grid1);
-  sec.append(h('div', { class: 'section-mark' }, 'OUTROS PERFIS'));
+
   const grid2 = h('div', { class: 'profiles-grid' });
   for (const p of [
-    ['Leve', 'PC fraco · 30 FPS', 'feather'],
+    ['Leve', 'Para computadores mais simples. Limite de 30 FPS.', 'feather'],
     ['Balanceado', 'Visual do console · 60 FPS', 'balance'],
-    ['Alto', 'PC forte · mais detalhe', 'layers'],
+    ['Alto', 'Mais detalhes em computadores potentes.', 'layers'],
     ['PS5 Pro', 'Opções do PS5 Pro · 60 FPS', 'flame'],
-    ['Para este PC', 'Sugestão automática pelo hardware', 'wand'],
+    ['Para este PC', 'Usa a configuração do seu computador.', 'wand'],
   ]) {
     grid2.append(profileCard(p[0], p[1], p[2]));
   }
-  sec.append(grid2);
+  sec.append(h('details', null, h('summary', null, 'Outros perfis'), grid2));
   content.append(sec);
 
-  // Recomendação
-  const recoSec = h('section', { class: 'section' });
+}
+
+function renderStatus(content) {
   const hwd = hw();
-  const pop = hwd.threads > 0 ? (hwd.threads <= 4 ? '50%' : hwd.threads <= 8 ? '75%' : '100%') : '—';
-  const recoNote = hwd.gpu
-    ? `Para ${hwd.gpu} (${hwd.vramGb > 0 ? Math.round(hwd.vramGb) + ' GB' : 'VRAM ?'}), tela ${hwd.screenW}×${hwd.screenH} a ${hwd.hz || 60} Hz e ${Math.round(hwd.ramGb || 0)} GB de RAM. Processador ${hwd.cpu || '?'} (${hwd.threads || '?'} threads): pedestres e tráfego em ${pop}.`
-    : 'Lendo este PC...';
-  recoSec.append(h('div', { class: 'reco-card' },
-    h('div', null, h('div', { class: 'reco-title' }, 'Configurações recomendadas'), h('div', { class: 'reco-note' }, recoNote)),
-    h('button', { class: 'btn primary', onclick: recommendNow }, icon('wand'), 'Ver sugestão'),
-  ));
-  content.append(recoSec);
-
-  // Ajustes rápidos
-  const quickSec = h('section', { class: 'section' });
-  quickSec.append(sectionTitle('Ajustes rápidos', 'Os mesmos campos de Jogo, para ir direto ao ponto.'));
-  const resChoices = resolutionChoices();
-  const quickGrid = h('div', { class: 'quick-grid' });
-  quickGrid.append(customRow({
-    key: 'resolution', label: 'Resolução', compact: true,
-    control: selectControl('resolution', resChoices, getSetting('resolution', 'default'), (v) => mutate(() => setSettingRaw('resolution', v))),
-  }));
-  quickGrid.append(customRow({
-    key: 'frame_rate', label: 'Limite de FPS', compact: true,
-    control: rateControl(true),
-  }));
-  quickGrid.append(customRow({
-    key: 'upscaler_mode', label: 'Modo do upscaler', compact: true,
-    control: selectControl('upscaler_mode', ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], getUpscalerMode(), (v) => mutate(() => applyUpscalerMode(v))),
-  }));
-  quickGrid.append(customRow({
-    key: 'frame_generation', label: 'Geração de quadros', compact: true,
-    control: frameGenControl(),
-  }));
-  quickSec.append(quickGrid);
-  content.append(quickSec);
-
-  // Status
   const st = state.status || {};
   const stSec = h('section', { class: 'section' });
-  stSec.append(sectionTitle('Status', 'Confira se os arquivos necessários estão no lugar.'));
+  stSec.append(sectionTitle('Suporte', 'Confira a instalação, encontre seus arquivos ou faça um teste de desempenho.'));
   const grid = h('div', { class: 'status-grid' });
   const gameDot = st.gameExeState === 'ok' ? 'ok' : 'bad';
-  const gameVal = st.gameExeState === 'ok' ? 'game_scarlett_master.exe encontrado' : st.gameExeState === 'empty' ? 'arquivo vazio' : state.gameDir ? 'não encontrado' : 'pasta não escolhida';
+  const gameVal = st.gameExeState === 'ok' ? 'Jogo encontrado' : st.gameExeState === 'empty' ? 'arquivo vazio' : state.gameDir ? 'não encontrado' : 'pasta não escolhida';
   grid.append(statusCard('Pasta do jogo', gameDot, gameVal, state.gameDir));
-  grid.append(statusCard('Camada (bin\\sanjake.exe)', st.sanjakeExe ? 'ok' : 'bad', st.sanjakeExe ? 'encontrado' : 'ausente'));
+  grid.append(statusCard('Programa do Sanjake', st.sanjakeExe ? 'ok' : 'bad', st.sanjakeExe ? 'encontrado' : 'ausente'));
   grid.append(statusCard('Direct3D 12 Agility SDK', st.agility ? 'ok' : 'bad', st.agility ? 'encontrado' : 'ausente'));
   grid.append(statusCard('AMD FidelityFX (FSR)', st.fsr ? 'ok' : 'warn', st.fsr ? 'encontrado' : 'ausente (opcional)'));
   if (hw().hasNvidia) grid.append(statusCard('NVIDIA DLSS', st.dlss ? (st.dlssRr ? 'ok' : 'warn') : 'warn', st.dlss ? (st.dlssRr ? 'encontrado' : 'sem Ray Reconstruction') : 'ausente (opcional)'));
@@ -1041,7 +989,8 @@ function renderOverview(content) {
   const cacheEl = h('span', { class: 'status-val', 'data-cache-size': '1' }, cacheBytes == null ? 'Medindo...' : fmtBytes(cacheBytes));
   grid.append(h('div', { class: 'status-card' }, h('span', { class: 'status-left' }, h('span', { class: 'dot ok' }), h('span', { class: 'status-name' }, 'Cache de shaders')), cacheEl));
   if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? ' · desatualizado' : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
-  stSec.append(grid);
+  if (hwd.gpu) grid.prepend(statusCard('Placa de vídeo', 'ok', hwd.gpu));
+  stSec.append(h('details', { open: !isReady() }, h('summary', null, 'Verificar instalação e componentes'), grid));
   content.append(stSec);
 
   if (cacheBytes == null) {
@@ -1101,29 +1050,32 @@ function frameGenControl() {
 }
 function sharpeningChoices() { return ['default', 'off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']; }
 
-function folderCard() {
-  const ok = state.status && state.status.gameExeState === 'ok';
-  const stateText = state.status ? state.status.gameExeState : 'missing';
-  const badge = h('span', { class: 'folder-badge ' + (ok ? 'ok' : 'bad') }, ok ? 'game_scarlett_master.exe encontrado' : stateText === 'empty' ? 'arquivo vazio' : 'sem game_scarlett_master.exe');
-  const pick = async () => {
+async function pickGameFolder() {
     try {
       const picked = await dialogOpen({ directory: true, multiple: false, title: 'Escolha a pasta que contém game_scarlett_master.exe' });
       const dir = Array.isArray(picked) ? picked[0] : picked;
       if (dir) {
         state.gameDir = String(dir);
+        markDirty();
         await saveNow(false);
         if (currentPage === 'game' || currentPage === 'overview') renderPage();
       }
     } catch (e) { toast(String(e), 'err'); }
-  };
-  const input = folderInput(state.gameDir, 'Ex.: D:\\Games\\GTA6', pick, async (v) => {
+}
+
+function folderCard() {
+  const ok = state.status && state.status.gameExeState === 'ok';
+  const stateText = state.status ? state.status.gameExeState : 'missing';
+  const badge = h('span', { class: 'folder-badge ' + (ok ? 'ok' : 'bad') }, ok ? 'Jogo encontrado' : stateText === 'empty' ? 'Arquivo vazio' : 'Jogo não encontrado');
+  const input = folderInput(state.gameDir, 'Ex.: D:\\Games\\GTA6', pickGameFolder, async (v) => {
     state.gameDir = v;
+    markDirty();
     await saveNow(false);
     if (currentPage === 'game' || currentPage === 'overview') renderPage();
   });
   const card = h('div', { class: 'folder-card' },
     h('div', { class: 'folder-head' }, h('span', { class: 'folder-title' }, 'Pasta do jogo'), badge),
-    h('div', { class: 'folder-hint' }, 'A pasta que contém game_scarlett_master.exe (a sua cópia do jogo).'),
+    h('div', { class: 'folder-hint' }, 'Use Procurar para escolher a pasta onde está o arquivo game_scarlett_master.exe.'),
     input,
   );
   card.dataset.search = 'pasta do jogo game_dir folder game_scarlett_master.exe';
@@ -1133,14 +1085,14 @@ function folderCard() {
 function renderGame(content) {
   content.append(folderCard());
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Jogo', 'Console, imagem, controles e opções de inicialização.'));
+  sec.append(sectionTitle('Jogo', 'Ajuste a tela, o idioma e como você quer jogar.'));
   const list = h('div');
   list.append(customRow({
-    key: 'console', label: 'Console', hint: 'Seleciona o perfil de hardware emulado. Series S e X usam orçamentos de streaming diferentes.',
+    key: 'console', label: 'Console', hint: 'A opção Series S usa menos recursos. A Series X prioriza a qualidade visual.',
     control: segmentedControl(['x', 's'], ['Xbox Series X', 'Xbox Series S'], state.console, (v) => mutate(() => { state.console = v; })),
   }));
   list.append(customRow({
-    key: 'resolution', label: 'Resolução', hint: 'Define o tamanho da imagem enviada à tela. A resolução interna depende do modo de reconstrução.',
+    key: 'resolution', label: 'Resolução', hint: 'Define o tamanho da imagem enviada à tela. Se o jogo ficar lento, experimente uma resolução menor.',
     control: selectControl('resolution', resolutionChoices(), getSetting('resolution', 'default'), (v) => mutate(() => setSettingRaw('resolution', v))),
   }));
   list.append(customRow({
@@ -1166,11 +1118,11 @@ function renderGame(content) {
     control: toggleControl(opt('screen_size', 'on') === 'on', (v) => mutate(() => setOptionRaw('screen_size', v ? 'on' : 'off'))),
   }));
   list.append(customRow({
-    key: 'frame_rate', label: 'Limite de FPS', hint: 'Qualquer número de 15 a 240. 30, 40, 60, 120 e 240 também podem ser trocados no F10; outro número fica fixo durante a sessão.',
+    key: 'frame_rate', label: 'Limite de quadros por segundo', hint: 'Escolha 60 para movimentos mais suaves ou 30 para exigir menos do computador.',
     control: rateControl(false),
   }));
   list.append(customRow({
-    key: 'upscaler', label: 'Upscaler', hint: 'Escolhe quem reconstrói a imagem. FSR e DLSS substituem o método interno do jogo.',
+    key: 'upscaler', label: 'Reconstrução da imagem', hint: 'Escolhe quem reconstrói a imagem. FSR e DLSS substituem o método interno do jogo.',
     control: selectControl('upscaler', ['default', 'fsr', 'dlss', 'off'], getUpscaler(), (v) => mutate(() => setSettingRaw('upscaler', v))),
   }));
   list.append(customRow({
@@ -1206,18 +1158,18 @@ function renderGame(content) {
     key: 'first_person', label: 'Primeira pessoa', hint: 'Usa a câmera pelos olhos do personagem a pé e ao dirigir. F7 também alterna nas versões compatíveis.',
     control: selectControl('first_person', ['default', 'off', 'on'], getSetting('first_person', 'default'), (v) => mutate(() => setSettingRaw('first_person', v))),
   }));
-  list.append(customRow({
-    key: 'darner_mouse', label: 'Mouse e teclado', hint: 'Ativa a câmera pelo mouse e as teclas configuradas em Teclado. F6 solta ou recaptura o cursor.',
-    control: selectControl('darner_mouse', ['off', 'on', 'default'], getSetting('darner_mouse', 'off'), (v) => mutate(() => setSettingRaw('darner_mouse', v))),
-  }));
   const langChoices = ['default', 'pt-BR', 'en', 'es', 'de', 'fr', 'it', 'pl', 'tr', 'ru', 'zh-CN', 'zh-TW'];
   list.append(customRow({
-    key: 'language', label: 'Idioma do menu', hint: 'Muda o idioma do menu F10, do painel de desempenho e do assistente. O idioma do jogo fica em Imagem.',
+    key: 'language', label: 'Idioma do menu', hint: 'Altera os menus F9 e F10. Para mudar o idioma do jogo, abra Ajustes → Imagem.',
     control: selectControl('language_menu', langChoices, getSetting('language', 'default'), (v) => mutate(() => setSettingRaw('language', v))),
   }));
   const skipDef = maps.labelByKey.skip_intro;
   if (skipDef) list.append(defRow(skipDef, 'runtime'));
-  sec.append(list);
+  const extra = h('details', null, h('summary', null, 'Mais opções de imagem e desempenho'));
+  for (const row of [...list.children]) {
+    if (['console','upscaler','upscaler_mode','upscaler_sharpening','fg_backend','frame_generation','low_latency','texture_detail'].includes(row.dataset.key)) extra.append(row);
+  }
+  sec.append(list, extra);
   content.append(sec);
 
   // Stores
@@ -1240,7 +1192,7 @@ function renderGame(content) {
     control: h('div', { class: 'field-stack', style: 'width:340px;max-width:100%' }, ownedInput),
   }));
   storeSec.append(storeList);
-  content.append(storeSec);
+  content.append(h('details', null, h('summary', null, 'Edições e complementos'), storeSec));
 }
 
 function renderDefsSection(content, defs, kind, searchKey) {
@@ -1253,7 +1205,7 @@ function renderDefsSection(content, defs, kind, searchKey) {
 function renderImage(content) {
   content.append(searchBox('Filtrar opções de imagem...'));
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Imagem', 'Exposição, gama, HDR, anti-aliasing, upscaler e efeitos. Gravam nos ajustes do jogo.'));
+  sec.append(sectionTitle('Imagem', 'Ajuste o brilho, as cores, os efeitos e o idioma do jogo.'));
   const imageSettingDefs = state.settingsDefs.filter((d) => d.section === 'Imagem');
   const imageEngineDefs = state.engineDefs.filter((d) => d.section === 'Imagem');
   renderDefsSection(sec, imageSettingDefs, 'settings');
@@ -1296,7 +1248,7 @@ function renderWorld(content) {
 
 function renderMemory(content) {
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Memória e áudio', 'Streaming, DirectStorage, threads de renderização e processamento de som.'));
+  sec.append(sectionTitle('Memória e áudio', 'Ajuste o som e o carregamento do cenário. Em caso de dúvida, mantenha os valores padrão.'));
   const memKeys = ['stream_budget', 'kept_mips_mb', 'subrender_workers', 'pipeline_bg_threads'];
   const runtime = maps.runtimeByKey;
   for (const k of memKeys) if (runtime[k]) sec.append(defRow(runtime[k], 'runtime'));
@@ -1313,7 +1265,7 @@ function renderMemory(content) {
 function renderGpu(content) {
   content.append(searchBox('Filtrar opções de GPU e CPU...'));
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('GPU e CPU', 'Diagnóstico, pipelines, núcleos e prioridade.'));
+  sec.append(sectionTitle('GPU e CPU', 'Opções avançadas de processamento. Altere uma por vez para avaliar o resultado.'));
   renderDefsSection(sec, state.runtimeDefs.filter((d) => d.section === 'GPU e CPU'), 'runtime');
   sec.append(h('div', { class: 'section-mark' }, 'Avançado'));
   sec.append(customRow({
@@ -1344,7 +1296,7 @@ function renderShaders(content) {
   const st = state.status || {};
   content.append(banner(`${st.shaderCount || 0} arquivos DXIL instalados em bin\\shader-replace. Alterações podem exigir recompilação.`));
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Shaders', 'Substituições, tradução de shaders e correções específicas de GPU.'));
+  sec.append(sectionTitle('Shaders', 'Os shaders controlam como a imagem é desenhada. Use esta área para corrigir problemas gráficos.'));
   renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Shaders'), 'engine');
   renderDefsSection(sec, state.runtimeDefs.filter((d) => d.section === 'Shaders'), 'runtime');
   sec.append(h('div', { class: 'tool-card wide', style: 'margin-top:14px' },
@@ -1363,7 +1315,11 @@ function validateBindingValue(value) {
 
 function renderControls(content) {
   const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Teclado & controles', 'Entrada, mouse, controle, ícones e teclas do mouse/teclado.'));
+  sec.append(sectionTitle('Controles', 'Escolha como jogar e personalize as teclas abaixo.'));
+  sec.append(customRow({
+    key: 'darner_mouse', label: 'Mouse e teclado', hint: 'Ativa a câmera pelo mouse e as teclas configuradas abaixo. F6 solta ou recaptura o cursor.',
+    control: selectControl('darner_mouse', ['off', 'on', 'default'], getSetting('darner_mouse', 'off'), (v) => mutate(() => setSettingRaw('darner_mouse', v))),
+  }));
   renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Teclado'), 'engine');
   sec.append(customRow({
     key: 'sdl_pads', label: 'Controles Nintendo e outros (SDL3)', hint: 'Para controles que o Windows não lê como de Xbox: Switch Pro, 8BitDo e outros. Usa o SDL3.dll da pasta bin. Com isto ligado, o DualSense fica sem gatilhos adaptativos e sem barra de luz.',
@@ -1372,7 +1328,7 @@ function renderControls(content) {
   content.append(sec);
 
   const keysSec = h('section', { class: 'section' });
-  keysSec.append(sectionTitle('Teclas do mouse e teclado (bindings.ini)', 'Separe várias teclas por vírgula (ex.: Space, Mouse1). Para usar, ative Mouse e teclado em Jogo.'));
+  keysSec.append(sectionTitle('Atalhos do teclado e do mouse', 'Separe várias teclas por vírgula (ex.: Space, Mouse1). Para usar, ative Mouse e teclado acima.'));
   const grid = h('div', { class: 'bindings-grid' });
   for (const [name, label] of state.bindingNames) {
     const inp = h('input', { class: 'input', type: 'text', value: state.bindings[name] || '', placeholder: '—', 'aria-label': label });
@@ -1399,7 +1355,7 @@ function renderTools(content) {
   const st = state.status || {};
   // Benchmark
   const bench = h('section', { class: 'section' });
-  bench.append(sectionTitle('Benchmark e histórico', 'Teste automático em Series S com CardTimes; aguarda 90 segundos no mundo, sem capturas nem XeSS FG.'));
+  bench.append(sectionTitle('Teste de desempenho e resultados', 'O jogo abre no modo Series S e mede o desempenho por 90 segundos após entrar no mundo.'));
   const benchCard = h('div', { class: 'tool-card wide' },
     h('div', { class: 'tool-title' }, 'Benchmark Series S  •  90 s  •  CardTimes'),
     h('div', { class: 'tool-note' }, 'Salva os ajustes e inicia o teste automático. O resultado fica em logs\\auto-*.log.'),
@@ -1421,7 +1377,7 @@ function renderTools(content) {
   ));
   if (!st.benchmarkReady) benchCard.append(h('div', { class: 'tool-note' }, 'Indisponível: scripts\\run-rx6650xt-auto.ps1 não encontrado.'));
   bench.append(benchCard);
-  content.append(bench);
+  renderStatus(content);
 
   // Logs / cache
   const diag = h('section', { class: 'section' });
@@ -1435,7 +1391,7 @@ function renderTools(content) {
     await applyDataDir(value);
   };
   dataInput.addEventListener('change', commitDataDir);
-  dataInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dataInput.blur(); commitDataDir(); } });
+  dataInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dataInput.blur(); } });
   const browseDataDir = async () => {
     try {
       const picked = await dialogOpen({ directory: true, multiple: false, title: 'Escolha a pasta dos saves (outra instalação do SANJAKE ou a pasta data dela)', defaultPath: dataDir || undefined });
@@ -1488,7 +1444,7 @@ function renderTools(content) {
     h('div', { class: 'tool-actions' }, h('button', { class: 'btn btn-sm', onclick: () => doOpen('shaders') }, icon('folder'), 'Abrir pasta')),
   ));
   diag.append(grid);
-  content.append(diag);
+
 
   // Mods
   const modsSec = h('section', { class: 'section' });
@@ -1526,7 +1482,7 @@ function renderTools(content) {
     h('button', { class: 'btn btn-sm', onclick: async () => { state.mods = await invoke('list_mods'); renderPage(); } }, icon('refresh'), 'Atualizar lista'),
   ));
   modsSec.append(modCard);
-  content.append(modsSec);
+
 
   // Panel F9 / engine tools options
   const panelSec = h('section', { class: 'section' });
@@ -1537,7 +1493,7 @@ function renderTools(content) {
     if (!def) continue;
     panelSec.append(defRow(def, maps.engineByKey[k] ? 'engine' : 'runtime'));
   }
-  content.append(panelSec);
+
 
   // Launcher prefs
   const prefsSec = h('section', { class: 'section' });
@@ -1588,7 +1544,10 @@ function renderTools(content) {
     })(),
   }));
   prefsSec.append(prefList);
-  content.append(prefsSec);
+  for (const [name, section] of [['Arquivos salvos e preferências', prefsSec], ['Pastas, registros e espaço em disco', diag],
+    ['Painel de desempenho (F9)', panelSec], ['Teste de desempenho', bench], ['Modificações do jogo', modsSec]]) {
+    content.append(h('details', { open: section === prefsSec }, h('summary', null, name), section));
+  }
 }
 
 // ---------- Actions ----------
@@ -1700,10 +1659,10 @@ async function chooseProfile(name) {
     });
     if (!ok) return;
     applyChanges(cs);
+    markDirty();
     lastProfile = name;
-    dirty = true;
     renderPage();
-    await saveNow(false);
+    if (!await saveNow(false)) return;
     toast(`Perfil ${name} aplicado.`, 'ok');
   } catch (e) { toast('Perfil: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
 }
@@ -1719,15 +1678,15 @@ async function recommendNow() {
     const hwd = hw();
     const ok = await confirmModal({
       title: 'Aplicar a sugestão para este PC?',
-      message: `${hwd.gpu || 'Placa não identificada'}${hwd.vramGb > 0 ? ' (' + Math.round(hwd.vramGb) + ' GB)' : ''}. Um ponto de partida pela memória da placa e pela tela; dá para mudar qualquer coisa depois.`,
+      message: `${hwd.gpu || 'Placa não identificada'}${hwd.vramGb > 0 ? ' (' + Math.round(hwd.vramGb) + ' GB)' : ''}. A sugestão considera a memória da placa e a tela. Você pode ajustar as opções depois.`,
       lines,
       confirmLabel: 'Aplicar sugestão',
     });
     if (!ok) return;
     applyChanges(cs);
-    dirty = true;
+    markDirty();
     renderPage();
-    await saveNow(false);
+    if (!await saveNow(false)) return;
     toast('Sugestão aplicada para este PC.', 'ok');
   } catch (e) { toast('Sugestão: ' + (typeof e === 'string' ? e : e.message || e), 'err'); }
 }
@@ -1737,6 +1696,7 @@ async function refreshGameRunning() {
     const running = await invoke('game_running');
     if (running !== gameRunning) {
       gameRunning = running;
+      if (currentPage === 'overview') renderPage();
       updatePlayButton();
       updateFooter();
     }
@@ -1755,6 +1715,7 @@ async function endGame() {
   try {
     await invoke('end_game');
     gameRunning = false;
+    if (currentPage === 'overview') renderPage();
     updatePlayButton();
     updateFooter();
     toast('Jogo encerrado.', 'ok');
@@ -1769,8 +1730,11 @@ async function endGame() {
 
 async function playGame() {
   if (gameRunning) { await endGame(); return; }
+  if (!isReady()) { setPage('overview'); return; }
   const btn = document.getElementById('btnPlay');
   if (btn && btn.disabled) return;
+  const launch = document.querySelector('.hero .launch');
+  if (launch) { launch.disabled = true; launch.textContent = 'Abrindo o jogo…'; }
   if (btn) { btn.disabled = true; }
   try {
     const saved = await saveNow(false);
@@ -1780,6 +1744,7 @@ async function playGame() {
       setPage('game');
       return;
     }
+    lastLaunchError = '';
     const msg = await invoke('launch', { mode: 'normal' });
     toast(msg, 'ok');
     setTimeout(refreshGameRunning, 700);
@@ -1789,10 +1754,12 @@ async function playGame() {
   } catch (e) {
     const msg = typeof e === 'string' ? e : e.message || String(e);
     lastLaunchError = msg;
-    toast(msg, 'err');
+    if (currentPage === 'overview') renderPage();
+    else toast(msg, 'err');
     await refreshGameRunning();
   } finally {
     if (btn) btn.disabled = false;
+    if (launch?.isConnected) renderPage();
   }
 }
 

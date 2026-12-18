@@ -149,9 +149,9 @@ pub fn end_game() -> Result<(), String> {
         let out = hidden_command("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/F"])
             .output()
-            .map_err(|e| format!("N?o foi poss?vel encerrar o jogo: {e}"))?;
+            .map_err(|e| format!("Não foi possível encerrar o jogo: {e}"))?;
         if !out.status.success() {
-            return Err("N?o foi poss?vel encerrar o jogo.".into());
+            return Err("Não foi possível encerrar o jogo.".into());
         }
     }
     for _ in 0..25 {
@@ -160,7 +160,7 @@ pub fn end_game() -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    Err("N?o deu para fechar o jogo. Feche o sanjake.exe no Gerenciador de Tarefas (Ctrl+Shift+Esc).".into())
+    Err("Não deu para fechar o jogo. Feche o sanjake.exe no Gerenciador de Tarefas (Ctrl+Shift+Esc).".into())
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -260,6 +260,9 @@ options: {}
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { sanjake_hle::speeddrop::install(&hash, image.base()) };
     crate::hooks::first_person(&hash, image.base());
     let density = |key| match std::env::var(key).as_deref() {
         Ok("50") => Some(0.5),

@@ -2231,6 +2231,33 @@ pub fn settings(blake3_hex: &str, base: usize) {
     sanjake_hle::settings::hooked(m, live);
 }
 
+/// Holds the title's world LOD scale at the value the layer's
+/// `object_detail_distance` option asks for, in the image at `base`. The
+/// title's LOD start-up stores 1.0 into it (+0x1df504d) and a subsystem init
+/// stores 0.0 (+0x5c7c855), while the per-frame consumer divides by it, so
+/// either would leave the setting ignored for the session. The check runs at
+/// the settings manager update's condition (every frame in the world); when
+/// that is not hooked, a thread every half second instead. Call before the
+/// title runs, after `settings`.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    let Some(r) = sanjake_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale) else {
+        tracing::warn!("hook: none for this build (lod scale hold): the title's LOD start-up wins after it runs");
+        return;
+    };
+    sanjake_hle::settings::lod_scale_at(base + r.scale);
+    if sanjake_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("sanjake-lod".to_owned()).spawn(|| loop {
+        sanjake_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`sanjake_game::hooks::FirstPerson`).

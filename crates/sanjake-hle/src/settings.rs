@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use sanjake_game::hooks::SettingsManager;
 use sanjake_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -159,6 +159,83 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The title's world LOD scale option and its hold: the title's LOD start-up
+/// stores 1.0 into the global (and a subsystem init 0.0), so a chosen
+/// `object_detail_distance` would be ignored for the rest of the session.
+const LOD_KEY: &str = "object_detail_distance";
+/// The value `LOD_KEY` asks this run for, as f32 bits (`0` = nothing asked).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps its world LOD scale, in the image, plus the base.
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections logged so far (sixteen lines a run, then silence).
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the settings manager's update condition is hooked: live changes
+/// apply at once and [`asking`] runs every frame.
+pub fn live() -> bool {
+    state().as_ref().is_some_and(|s| s.live)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`sanjake_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the title's
+/// own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.key == LOD_KEY).and_then(Opt::written)
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at`, a f32 read
+    // and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; same width and alignment the title stores it with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+fn lod_say() -> bool {
+    let n = LOD_SAID.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    LOD_SAID.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: puts the option's value back
+/// whenever the title has replaced it. Called every frame at the settings
+/// manager update's condition ([`asking`]), and from a thread when that
+/// condition is not hooked.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say() {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
+    }
+}
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -1124,6 +1201,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("{RT_STRUCTURES} 0 (host ray tracing off, nothing builds the structures)"));
         }
     }
+    lod_want(lod_want_value(&s.opts));
     if first {
         write_title_values(s);
         println!(
@@ -1168,6 +1246,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1224,6 +1303,7 @@ pub unsafe fn asking(manager: usize) {
             live_frame_rate = Some(None);
         }
     }
+    lod_want(lod_want_value(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1372,6 +1452,30 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value() {
+        let mut value = 1.0f32;
+        let at = std::ptr::addr_of_mut!(value) as usize;
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(value, 2.0);
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == LOD_KEY)
+            .expect("the LOD hold's option exists");
+        assert!(def.page == sanjake_game::settings::Page::Picture);
+        assert_eq!(lod_want_value(&[Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(1.0),
+            env: Some(("1.5".to_owned(), 1.5)),
+        }]), Some(1.5));
     }
 
     #[test]

@@ -2259,9 +2259,16 @@ function describeChanges(cs) {
     if (k === 'pipeline_hold' && (cs.options && cs.options.pipelines_all)) continue;
     lines.push(`${t(optionLabel(k))}: ${t(labelOf(k, v))}`);
   }
+  let restored = 0;
   for (const [k, v] of Object.entries(cs.settings || {})) {
     if (k === 'frame_rate' && cs.options && cs.options.frame_rate && cs.options.frame_rate !== 'default') continue;
+    if (v === 'default') { restored++; continue; }
     lines.push(`${t(optionLabel(k))}: ${t(labelOf(k, v))}`);
+  }
+  if (restored > 0) {
+    lines.push(locale === 'en'
+      ? `${restored} game settings restored to the title defaults`
+      : `${restored} ajustes do jogo restaurados para o padrão do título`);
   }
   for (const [k, v] of Object.entries(cs.prefs || {})) {
     const labels = { quality_ultra: 'Qualidade ultra', close_on_play: 'Fechar ao jogar', memory_check: 'Checagem de memória', save_backup: 'Backup dos saves' };

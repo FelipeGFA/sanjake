@@ -203,8 +203,16 @@ fn ps5_pro_fallback() -> Vec<(String, String)> {
     PAIRS.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
 }
 
+fn reset_ps5_pro_overrides(cs: &mut ChangeSet) {
+    for (key, _) in ps5_pro_fallback() {
+        cs.set(&key, "default");
+    }
+}
+
 pub fn profile_changes(hw: &Hardware, name: &str, root: &Path) -> Result<ChangeSet, String> {
     let mut cs = ChangeSet::default();
+    // PS5 Pro overrides stay in settings.ini after another profile is chosen unless cleared here.
+    reset_ps5_pro_overrides(&mut cs);
     let by = provider(hw);
     match name {
         "Desempenho" => {
@@ -312,6 +320,7 @@ pub fn recommendation_changes(hw: &Hardware) -> ChangeSet {
     if hw.gpu.is_empty() && hw.screen_w == 0 {
         return cs;
     }
+    reset_ps5_pro_overrides(&mut cs);
     const RES_SIZES: [&str; 12] = [
         "3840x2160", "2560x1440", "1920x1080", "1664x936", "1600x900", "1280x720", "5120x2160", "3840x1600", "3440x1440",
         "2560x1080", "5120x1440", "3840x1080",
@@ -454,6 +463,8 @@ mod tests {
         assert_eq!(high.console.as_deref(), Some("x"));
         let legacy = profile_changes(&rx, "Qualidade", std::path::Path::new(".")).unwrap();
         assert_eq!(legacy.settings["upscaler_mode"], "native");
+        assert_eq!(legacy.settings["global_illumination_quality"], "default");
+        assert_eq!(legacy.settings["bvh_quality"], "default");
         assert!(profile_changes(&rx, "Nope", std::path::Path::new(".")).is_err());
     }
 
@@ -467,6 +478,7 @@ mod tests {
         assert_eq!(r.options["crowd_density"], "100");
         assert_eq!(r.settings["frame_rate"], "30");
         assert_eq!(r.settings["motion_blur"], "off");
+        assert_eq!(r.settings["global_illumination_quality"], "default");
         assert_eq!(r.options["pipeline_hold"], "drawn");
     }
 }

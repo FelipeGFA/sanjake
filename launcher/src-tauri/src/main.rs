@@ -484,7 +484,7 @@ fn read_console_or_x(root: &Path) -> String {
 }
 
 #[tauri::command]
-fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String> {
+async fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String> {
     let root = &launcher.root;
     if tools::game_running() {
         return Err("O SANJAKE já está em execução.".into());
@@ -522,8 +522,41 @@ fn launch(launcher: State<'_, Launcher>, mode: String) -> Result<String, String>
     if console == "s" {
         cmd.arg("-SeriesS");
     }
-    cmd.spawn().map_err(|e| format!("Não foi possível iniciar o jogo: {e}"))?;
+    cmd.arg("-ReportStart").stderr(std::process::Stdio::piped());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut child = cmd.spawn().map_err(|e| format!("Não foi possível iniciar o jogo: {e}"))?;
+        let stderr = child.stderr.take().ok_or("Sem resposta do PowerShell.")?;
+        confirm_launch(std::io::BufReader::new(stderr))
+    })
+    .await
+    .map_err(|e| format!("Falha ao aguardar o jogo: {e}"))??;
     Ok("Jogo iniciado. Acompanhe em logs\\play.log.".into())
+}
+
+fn confirm_launch(stderr: impl std::io::BufRead) -> Result<(), String> {
+    let mut detail = String::new();
+    for line in stderr.split(b'\n') {
+        let bytes = line.map_err(|e| format!("Falha ao ler o retorno do PowerShell: {e}"))?;
+        let line = String::from_utf8_lossy(&bytes);
+        if line.trim() == "SANJAKE_STARTED" {
+            return Ok(());
+        }
+        if detail.len() < 600 {
+            detail.extend(line.chars().take(600));
+            detail.push(' ');
+        }
+    }
+    if detail.trim().is_empty() {
+        return Err("O jogo fechou durante a inicialização. Consulte logs\\play.log.".into());
+    }
+    Err(format!("Não foi possível iniciar o jogo: {}", detail.trim()))
+}
+
+#[test]
+fn launch_requires_start_confirmation() {
+    assert!(confirm_launch(&b"SANJAKE_STARTED\r\n"[..]).is_ok());
+    assert!(confirm_launch(&b""[..]).is_err());
+    assert!(confirm_launch(&b"invalid options.ini\r\n"[..]).unwrap_err().contains("options.ini"));
 }
 
 fn bench_error_text(e: &str) -> String {

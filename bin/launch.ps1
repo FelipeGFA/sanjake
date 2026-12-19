@@ -9,9 +9,11 @@
 param(
     [switch]$Intro,
     [switch]$SeriesS,
+    [switch]$ReportStart,
     [ValidateSet('', 'record', 'replay')][string]$BenchMode = '',
     [int]$BenchSeconds = -1,
     [int]$BenchRoute = 0,
+    [string]$BenchLog = '',
     [string]$FrameTimes = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -19,10 +21,10 @@ $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
 
 $gameFile = Join-Path $here 'game-dir.txt'
-if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
-$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
+if (-not (Test-Path -LiteralPath $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
+$gameDir = (Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1).Trim()
 $title = Join-Path $gameDir 'game_scarlett_master.exe'
-if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
+if (-not (Test-Path -LiteralPath $title -PathType Leaf)) { throw "no game at ${title}: run configure.cmd again" }
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
@@ -50,8 +52,8 @@ foreach ($key in $engineSettings.Keys) { $opt[$key] = 'default' }
 # Preferências do launcher (launcher-ui.ini): variáveis extras e pastas de dados/cache.
 $prefsFile = Join-Path $here 'launcher-ui.ini'
 $prefs = @{ extra = ''; data_dir = ''; cache_dir = '' }
-if (Test-Path $prefsFile) {
-    foreach ($line in Get-Content $prefsFile) {
+if (Test-Path -LiteralPath $prefsFile) {
+    foreach ($line in Get-Content -LiteralPath $prefsFile -Encoding UTF8) {
         $t = $line.Trim()
         if (-not $t -or $t.StartsWith(';') -or $t.StartsWith('#')) { continue }
         $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim() }
@@ -59,8 +61,8 @@ if (Test-Path $prefsFile) {
         if ($null -ne $v -and $prefs.ContainsKey($k)) { $prefs[$k] = $v }
     }
 }
-if (Test-Path $ini) {
-    foreach ($line in Get-Content $ini) {
+if (Test-Path -LiteralPath $ini) {
+    foreach ($line in Get-Content -LiteralPath $ini -Encoding UTF8) {
         $t = ($line -replace '[;#].*$', '').Trim()
         if (-not $t) { continue }
         $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
@@ -272,6 +274,7 @@ if ($opt['shader_replace'] -eq 'off') { $env:SANJAKE_SHADER_REPLACE = '0' }
 if ($opt['subrender_workers'] -ne 'default') { $env:SANJAKE_SUBRENDER_WORKERS = $opt['subrender_workers'] }
 if ($opt['kept_mips_mb'] -ne 'default') { $env:SANJAKE_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($opt['pipeline_bg_threads'] -ne 'default') { $env:SANJAKE_PIPELINE_BACKGROUND_THREADS = $opt['pipeline_bg_threads'] }
+$env:SANJAKE_NO_SPEED_DROP = '1'
 $env:SANJAKE_STREAM_PRESSURE = '1'
 $env:SANJAKE_PERF_OVERLAY = $opt.perf_overlay
 if ($opt.card_times -eq 'on') { $env:SANJAKE_CARD_TIMES = '1' }
@@ -297,6 +300,7 @@ if ($BenchMode -eq 'record') {
     $env:SANJAKE_BENCH_RUNS = '1'
     $env:SANJAKE_BENCH_ROUTE = "$BenchRoute"
 }
+if ($BenchMode -and -not $env:SANJAKE_LOG) { $env:SANJAKE_LOG = 'info' }
 if ($FrameTimes) {
     $parent = Split-Path -Parent $FrameTimes
     if ($parent) { New-Item -ItemType Directory -Force $parent | Out-Null }
@@ -306,6 +310,7 @@ if ($FrameTimes) {
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:SANJAKE_CACHE_DIR, $env:SANJAKE_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'
+if ($BenchMode -and $BenchLog) { $log = $BenchLog }
 
 # logs\system.log: the hardware and Windows of this PC, for bug reports (no user or machine names).
 try {
@@ -340,6 +345,9 @@ if ((Test-Path $builtExe) -and ((-not (Test-Path $binExe)) -or ((Get-Item $built
 $p = Start-Process -FilePath $binExe -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
+if ($ReportStart -and -not $p.WaitForExit(1000)) {
+    [Console]::Error.WriteLine('SANJAKE_STARTED')
+}
 $p.WaitForExit()
 Get-Content "$log.err" | Add-Content $log
 Remove-Item -LiteralPath "$log.err"

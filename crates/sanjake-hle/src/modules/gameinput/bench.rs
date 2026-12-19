@@ -80,6 +80,13 @@ const LONGEST: Duration = Duration::from_secs(900);
 /// collision around him is loaded, at most that long.
 const HOLD_LEAST: Duration = Duration::from_secs(3);
 const HOLD_MOST: Duration = Duration::from_secs(20);
+/// A route whose game clock stays still this long while presents keep coming is blocked.
+const STALL_AFTER: Duration = Duration::from_secs(4);
+const STALL_PRESENTS: usize = 10;
+
+fn stalled(quiet: Duration, presents: usize) -> bool {
+    quiet >= STALL_AFTER && presents >= STALL_PRESENTS
+}
 
 /// One game frame of a route: when, the camera (where, how turned, in the title's unit
 /// (radians), its field of view) and where the player was.
@@ -153,6 +160,9 @@ struct Bench {
     /// The times between the title's presents during the run, in ms.
     frames: Vec<f32>,
     presented: Option<Instant>,
+    /// When the route's game clock last moved and the presents counted then.
+    clock_at: Instant,
+    frames_at_clock: usize,
     /// The ride's time at which its camera first leaves where the route starts: frames count from then.
     moves_from: Duration,
     /// The longest of them: its ms, the route it was in and the second of that route.
@@ -506,6 +516,8 @@ fn new_bench(route: usize, record: bool, (shots, length): Route, rest: Vec<(usiz
         off_most: 0.0,
         frames: Vec::with_capacity(if record { 0 } else { 16 * 1024 }),
         presented: None,
+        clock_at: Instant::now(),
+        frames_at_clock: 0,
         longest: (0.0, 0, 0.0),
         noticed: None,
     }
@@ -615,6 +627,13 @@ pub(super) fn watch(keys: &[KeyState]) -> bool {
                 }
                 None => Some(finished(b)),
             }
+        } else if mode == RUNNING && stalled(b.clock_at.elapsed(), b.frames.len().saturating_sub(b.frames_at_clock)) {
+            tracing::warn!(
+                seconds = b.clock.as_secs_f32(),
+                frames = b.frames.len().saturating_sub(b.frames_at_clock),
+                "benchmark: the route's clock stopped while frames continued; the run is ended without a result"
+            );
+            Some(sanjake_core::i18n::text("bench.note.stopped").to_owned())
         } else {
             None
         };
@@ -1000,6 +1019,8 @@ pub(crate) fn frame() {
             b.noticed = None;
             b.next = 0;
             b.clock = Duration::ZERO;
+            b.clock_at = Instant::now();
+            b.frames_at_clock = b.frames.len();
             b.moves_from = moves_from(&b.shots);
             tracing::info!(route = b.route + 1, seconds = b.moves_from.as_secs_f32(), "benchmark: frames count from where the route's camera first moves");
             b.rode_from = frame;
@@ -1009,6 +1030,10 @@ pub(crate) fn frame() {
     }
     // This frame is drawn a step of the game's clock after the one before.
     b.clock += step;
+    if !step.is_zero() {
+        b.clock_at = Instant::now();
+        b.frames_at_clock = b.frames.len();
+    }
     if let Some(shot) = shot_at(&b.shots, &mut b.next, b.clock) {
         show(camera, &shot, what);
         b.shown = Some(shot.camera);
@@ -1474,6 +1499,13 @@ mod tests {
         assert_eq!(joaat("a"), 0xCA2E_9442);
         assert_eq!(joaat("AM_Sunny"), joaat("am_sunny"));
         assert_ne!(joaat("am_sunny"), joaat("am_clear"));
+    }
+
+    #[test]
+    fn a_route_clock_that_stops_while_frames_continue_is_stalled() {
+        assert!(!stalled(Duration::from_secs(3), 100));
+        assert!(!stalled(Duration::from_secs(5), 9));
+        assert!(stalled(Duration::from_secs(4), 10));
     }
 
     #[test]

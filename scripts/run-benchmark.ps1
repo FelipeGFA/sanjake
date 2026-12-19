@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $repoRoot 'bin'
 $launcher = Join-Path $bin 'launch.ps1'
-if (-not (Test-Path -LiteralPath $launcher)) { throw "bin\launch.ps1 não encontrado em $repoRoot" }
+if (-not (Test-Path -LiteralPath $launcher)) { throw "bin\launch.ps1 nÃ£o encontrado em $repoRoot" }
 $gameExe = Join-Path $bin 'sanjake.exe'
 
 function Get-SanjakeGame {
@@ -28,7 +28,7 @@ function Get-SanjakeGame {
         try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq $wanted) } catch { $false }
     } | Select-Object -First 1
 }
-if (Get-SanjakeGame) { throw 'O SANJAKE já está em execução. Feche o jogo antes do benchmark.' }
+if (Get-SanjakeGame) { throw 'O SANJAKE jÃ¡ estÃ¡ em execuÃ§Ã£o. Feche o jogo antes do benchmark.' }
 
 if (-not $Tag) { $Tag = 'bench-' + (Get-Date -Format 'yyyyMMdd-HHmmss') }
 if (-not $RunDir) { $RunDir = Join-Path $repoRoot (Join-Path 'logs\benchmark' $Tag) }
@@ -95,9 +95,9 @@ function Get-LastRouteNumber {
 $routeBefore = Get-LastRouteNumber
 $routeFile = $null
 if ($Mode -eq 'replay') {
-    if ($Route -lt 1) { throw 'Rota de benchmark inválida.' }
+    if ($Route -lt 1) { throw 'Rota de benchmark invÃ¡lida.' }
     $routeFile = Find-RouteFile $Route
-    if (-not $routeFile) { throw "Rota $Route não encontrada em benchmark\." }
+    if (-not $routeFile) { throw "Rota $Route nÃ£o encontrada em benchmark\." }
 }
 
 $started = [DateTime]::UtcNow
@@ -133,11 +133,14 @@ if (Test-Path -LiteralPath $sampler) {
 # The game itself: launch.ps1 owns the option/env translation and waits for the game to exit.
 $launchOut = Join-Path $RunDir 'launch.log'
 $launchErr = Join-Path $RunDir 'launch.log.err'
+# Never read a previous session's BENCH_RESULT while the launcher is starting.
+$gameLog = Join-Path $RunDir ("play-" + [guid]::NewGuid().ToString('N') + ".log")
+$gameErr = "$gameLog.err"
 Remove-Item -LiteralPath $launchOut, $launchErr -Force -ErrorAction SilentlyContinue
 $launchArgs = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$launcher`"",
     '-BenchMode', $Mode, '-BenchSeconds', "$RecordSeconds", '-BenchRoute', "$Route",
-    '-FrameTimes', "`"$frameTimes`""
+    '-BenchLog', "`"$gameLog`"", '-FrameTimes', "`"$frameTimes`""
 )
 if ($isSeriesS) { $launchArgs += '-SeriesS' }
 $launchProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $launchArgs -WorkingDirectory $repoRoot `
@@ -156,8 +159,8 @@ public static class SanjakeBenchInput {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    public static void PressEnter(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) return;
+    public static bool PressEnter(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return false;
         uint pid;
         uint fgThread = GetCurrentThreadId();
         IntPtr fg = GetForegroundWindow();
@@ -175,10 +178,11 @@ public static class SanjakeBenchInput {
             ShowWindow(hwnd, 9);
             SetForegroundWindow(hwnd);
         }
-        if (GetForegroundWindow() != hwnd) return;
+        if (GetForegroundWindow() != hwnd) return false;
         keybd_event(0x0D, 0x1C, 0, UIntPtr.Zero);
         System.Threading.Thread.Sleep(140);
         keybd_event(0x0D, 0x1C, 2, UIntPtr.Zero);
+        return true;
     }
 }
 "@
@@ -194,13 +198,10 @@ function Read-SharedText([string]$path) {
     } catch { return '' }
 }
 
-$gameLog = Join-Path $repoRoot 'logs\play.log'
-$gameErr = Join-Path $repoRoot 'logs\play.log.err'
 $ansi = [regex]'\x1b\[[0-9;]*m'
 $reason = ''
 $inputReadyAt = $null
-$lastEnterAt = [DateTime]::MinValue
-$enterAttempts = 0
+$enterSent = $false
 $benchStarted = $false
 $sawResult = $false
 
@@ -241,15 +242,14 @@ while ($true) {
                 break
             }
             if ($content -match 'benchmark: (SANJAKE_BENCH_RUNS, but no run can start|no run)') { $reason = 'NO_RUN'; break }
+            if ($content -match "benchmark: the route's clock stopped") { $reason = 'CLOCK_STALLED'; break }
         }
         if ($content -match 'benchmark: stopped') { $reason = 'STOPPED'; break }
-        if (-not $benchStarted -and $inputReadyAt -and (($now - $inputReadyAt).TotalSeconds -ge 12.0) `
-                -and (($now - $lastEnterAt).TotalSeconds -ge 5.0) -and $enterAttempts -lt 15) {
+        if (-not $benchStarted -and -not $enterSent -and $inputReadyAt -and (($now - $inputReadyAt).TotalSeconds -ge 12.0)) {
             $gp = Get-SanjakeGame
             if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
-                [SanjakeBenchInput]::PressEnter($gp.MainWindowHandle)
-                $enterAttempts++
-                $lastEnterAt = $now
+                $enterSent = [SanjakeBenchInput]::PressEnter($gp.MainWindowHandle)
+                if ($enterSent) { Write-Host "Benchmark: Enter sent once at $elapsed s" }
             }
         }
     }
@@ -261,6 +261,7 @@ while ($true) {
         if ($Mode -eq 'record' -and $content -match 'benchmark: route recorded') { $reason = 'RECORDED' }
         elseif ($Mode -eq 'replay' -and $content -match 'BENCH_RESULT mode=run') { $reason = 'RUN_OK' }
         elseif ($content -match 'benchmark: the recording was too short') { $reason = 'TOO_SHORT' }
+        elseif ($content -match "benchmark: the route's clock stopped") { $reason = 'CLOCK_STALLED' }
         elseif ($content -match 'benchmark: stopped') { $reason = 'STOPPED' }
         elseif ($Mode -eq 'record') { $reason = if ($content -match 'benchmark: (a recording started|recording a route)') { 'GAME_EXITED' } else { 'NO_START' } }
         else { $reason = 'EXITED' }
@@ -317,7 +318,7 @@ $finished = [DateTime]::UtcNow
 $finishedUtc = $finished.ToString('yyyy-MM-dd HH:mm:ss')
 $gameLogCopy = Join-Path $RunDir 'game.log'
 if (Test-Path -LiteralPath $gameLog) {
-    Copy-Item -LiteralPath $gameLog -Destination $gameLogCopy -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $gameLog -Destination $gameLogCopy -Force
 } else {
     Set-Content -LiteralPath $gameLogCopy -Value '' -Encoding UTF8
 }
@@ -344,12 +345,12 @@ $reportArgs = @{
 try {
     & $reportScript @reportArgs
     if (-not (Test-Path -LiteralPath $ReportFile)) {
-        throw "O relatório não foi gerado em $ReportFile"
+        throw "O relatÃ³rio nÃ£o foi gerado em $ReportFile"
     }
-    Write-Host "Benchmark $Mode terminou ($reason). Relatório: $ReportFile"
+    Write-Host "Benchmark $Mode terminou ($reason). RelatÃ³rio: $ReportFile"
 } catch {
     $err = $_.Exception.Message
-    Write-Host "Benchmark $Mode falhou ao gerar o relatório: $err"
+    Write-Host "Benchmark $Mode falhou ao gerar o relatÃ³rio: $err"
     $minimal = [ordered]@{
         mode = $Mode; tag = $Tag; route = $Route; preset = $Preset; console = $(if ($isSeriesS) { 'Xbox Series S' } else { 'Xbox Series X' })
         startedUtc = $startedUtc; finishedUtc = $finishedUtc; reason = $reason

@@ -565,8 +565,20 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
+        let used = used_bytes(root);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let remaining_quota = QUOTA.saturating_sub(used);
+        tracing::info!(
+            container = %self.name,
+            changes = self.changes.len(),
+            written,
+            replaced,
+            used,
+            free,
+            remaining_quota,
+            "game save: update space"
+        );
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
             return hr;
         }
         let display = self.display.as_deref();
@@ -802,13 +814,32 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    tracing::info!("game save: quota_async enter");
+    let remaining = get(provider).map(|p| p.remaining());
+    let result = remaining.map(|bytes| xasync::bytes(bytes as i64)).ok_or(E_INVALIDARG);
+    let hr = xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result);
+    tracing::info!(
+        remaining = remaining.map_or(-1i64, |bytes| bytes as i64),
+        result = format_args!("{hr:#x}"),
+        "game save: quota_async return"
+    );
+    hr
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
-    xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+    tracing::info!("game save: quota_result enter");
+    let hr = xasync::result(block, (&raw const QUOTA_CALL).cast(), out);
+    let remaining = if hr >= 0 && !out.is_null() {
+        // SAFETY: the async result wrote the quota into the title's output.
+        Some(unsafe { *out })
+    } else {
+        None
+    };
+    tracing::info!(
+        remaining = remaining.map_or(-1i64, |bytes| bytes),
+        result = format_args!("{hr:#x}"),
+        "game save: quota_result return"
+    );
+    hr
 }
 
 extern "system" fn delete_async(
@@ -868,13 +899,19 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
-    let (Some(p), Some(name)) = (get(provider), text(name)) else {
-        return E_INVALIDARG;
+    let name = text(name);
+    tracing::info!(container = name.as_deref().unwrap_or(""), "game save: create_container enter");
+    let hr = match (get(provider), name.as_deref()) {
+        (Some(_), Some(_)) if !valid_container(name.as_deref().unwrap_or("")) => INVALID_CONTAINER_NAME,
+        (Some(p), Some(name)) => put(out, give(p.container(name))),
+        _ => E_INVALIDARG,
     };
-    if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
-    }
-    put(out, give(p.container(&name)))
+    tracing::info!(
+        container = name.as_deref().unwrap_or(""),
+        result = format_args!("{hr:#x}"),
+        "game save: create_container return"
+    );
+    hr
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
@@ -992,18 +1029,22 @@ extern "system" fn create_update(
     display: *const c_char,
     out: *mut *mut Update,
 ) -> HRESULT {
-    let Some(c) = get(container) else {
-        return E_INVALIDARG;
+    let container_name = get(container).map(|c| c.name.clone()).unwrap_or_default();
+    tracing::info!(container = %container_name, "game save: create_update enter");
+    let hr = match get(container) {
+        Some(c) => put(
+            out,
+            give(Update {
+                name: c.name.clone(),
+                dir: c.dir.clone(),
+                display: text(display),
+                changes: Vec::new(),
+            }),
+        ),
+        None => E_INVALIDARG,
     };
-    put(
-        out,
-        give(Update {
-            name: c.name.clone(),
-            dir: c.dir.clone(),
-            display: text(display),
-            changes: Vec::new(),
-        }),
-    )
+    tracing::info!(container = %container_name, result = format_args!("{hr:#x}"), "game save: create_update return");
+    hr
 }
 extern "system" fn close_update(_: This, update: *mut Update) {
     take(update);
@@ -1017,23 +1058,37 @@ extern "system" fn write_blob(
     size: usize,
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
-    let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
-        return E_INVALIDARG;
+    let (update, name) = (unsafe { update.as_mut() }, text(name));
+    let container = update.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+    let blob = name.clone().unwrap_or_default();
+    tracing::info!(container = %container, blob = %blob, size, "game save: write_blob enter");
+    let hr = match (update, name) {
+        (Some(update), Some(name)) => {
+            if name.is_empty() || (data.is_null() && size > 0) {
+                E_INVALIDARG
+            } else if size > MAX_UPDATE {
+                UPDATE_TOO_BIG
+            } else {
+                let data = if size == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: the title passes `size` bytes.
+                    unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+                };
+                update.changes.push((name, Some(data)));
+                S_OK
+            }
+        }
+        _ => E_INVALIDARG,
     };
-    if name.is_empty() || (data.is_null() && size > 0) {
-        return E_INVALIDARG;
-    }
-    if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
-    }
-    let data = if size == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
-    };
-    update.changes.push((name, Some(data)));
-    S_OK
+    tracing::info!(
+        container = %container,
+        blob = %blob,
+        size,
+        result = format_args!("{hr:#x}"),
+        "game save: write_blob return"
+    );
+    hr
 }
 
 extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
@@ -1050,19 +1105,30 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let identity = (&raw const SUBMIT).cast();
     // A copy: the title may close the handle once the call is made.
-    let Some(update) = get(update).cloned() else {
-        return xasync::finished(block, identity, E_INVALIDARG);
+    let copied = get(update).cloned();
+    let container = copied.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+    let changes = copied.as_ref().map_or(0, |u| u.changes.len());
+    let background = async_saves();
+    tracing::info!(container = %container, changes, in_background = background, "game save: submit_async enter");
+    let hr = match copied {
+        None => xasync::finished(block, identity, E_INVALIDARG),
+        Some(update) if !background => xasync::finished(block, identity, write(&update)),
+        Some(update) => {
+            let turn = Turn::take();
+            xasync::pending_with(block, identity, move || {
+                turn.wait();
+                let hr = write(&update);
+                drop(turn);
+                if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+            })
+        }
     };
-    if !async_saves() {
-        return xasync::finished(block, identity, write(&update));
-    }
-    let turn = Turn::take();
-    xasync::pending_with(block, identity, move || {
-        turn.wait();
-        let hr = write(&update);
-        drop(turn);
-        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
-    })
+    tracing::info!(
+        container = %container,
+        result = format_args!("{hr:#x}"),
+        "game save: submit_async return"
+    );
+    hr
 }
 
 /// Writes `update` and says how long it took.
@@ -1070,6 +1136,8 @@ fn write(update: &Update) -> HRESULT {
     let started = std::time::Instant::now();
     let hr = update.submit();
     tracing::info!(
+        container = %update.name,
+        changes = update.changes.len(),
         ms = started.elapsed().as_millis() as u64,
         result = format_args!("{hr:#x}"),
         in_background = async_saves(),
@@ -1088,8 +1156,14 @@ fn async_saves() -> bool {
     *ON.get_or_init(|| std::env::var("SANJAKE_ASYNC_SAVES").map_or(true, |v| v.trim() != "0"))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    tracing::info!("game save: submit_result enter");
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast());
+    if hr < 0 {
+        tracing::warn!(result = format_args!("{hr:#x}"), "game save: submit result");
+    }
+    tracing::info!(result = format_args!("{hr:#x}"), "game save: submit_result return");
+    hr
 }
 
 static VTABLE: Methods<30> = Methods([

@@ -184,7 +184,11 @@ function Read-FrameTimes([string]$path, [double]$windowSeconds) {
     }
 }
 
-if ($null -eq $metrics) {
+$blocked = $Reason -in @('STOPPED', 'EXITED', 'CLOCK_STALLED', 'TIMEOUT', 'GPU_FAILURE')
+if ($blocked) {
+    $metrics = $null
+    $metricsSource = 'none'
+} elseif ($null -eq $metrics -and $Mode -ne 'replay') {
     $window = if ($routeSeconds) { $routeSeconds } elseif ($Mode -eq 'record' -and $RecordSeconds -gt 0) { $RecordSeconds } else { 0 }
     $fallback = Read-FrameTimes $FrameTimes $window
     if ($null -ne $fallback) { $metrics = $fallback; $metricsSource = 'frame-times' }

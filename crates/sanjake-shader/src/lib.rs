@@ -60,6 +60,8 @@ pub const SOURCE_FILES: &str = env!("SANJAKE_SHADER_SOURCE_FILES");
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "SANJAKE_AMD_FAST_FP",
+    "SANJAKE_UNIFORM_FIRST_LANE",
     "SANJAKE_BARRIER_FENCE",
     "SANJAKE_BVH_FENCES",
     "SANJAKE_COHERENT_VIEWS",

@@ -31,7 +31,7 @@
 // The reading of the sites:
 //
 // # Query sites: aeb93e0888250bd3 (Primary_GatherVBuffer) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // three node tests, three sites. 3592426e3e9142d8's sites 5, 6 and 7 without the far structure,
 // laid out as a74a0746279f960d is; so no pair. Each item below was
 // read at this program's addresses. A wave is one probe, a lane one ray along one of its directions [I].
@@ -689,6 +689,7 @@ void comp_main()
                         // The title's stop (console 0xb64-0xb6c): the count past 0xfffe ends the walk with the cap flag
                         // all ones.
                         site1_count = site1_count + 1u;
+                        if (site1_count >= 4095u) { _1085.Abort(); break; }
                         if (site1_count > 65534u)
                         {
                             _1085.Abort();
@@ -1640,6 +1641,7 @@ void comp_main()
                                 // The title's stop (console 0x1bbc-0x1bc4): the count past 0xfffe ends the walk with
                                 // the cap flag all ones.
                                 site2_count = site2_count + 1u;
+                                if (site2_count >= 4095u) { _1696.Abort(); break; }
                                 if (site2_count > 65534u)
                                 {
                                     _1696.Abort();
@@ -3813,6 +3815,7 @@ void comp_main()
                         // The title's stop (console 0x422c-0x4234): the count reaching 0xffffffff ends the walk with
                         // the cap flag all ones.
                         site3_count = site3_count + 1u;
+                        if (site3_count >= 4095u) { _4389.Abort(); break; }
                         if (site3_count == 4294967295u)
                         {
                             _4389.Abort();

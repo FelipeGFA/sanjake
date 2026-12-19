@@ -809,6 +809,7 @@ void comp_main()
                                             // The title's stop: a pass counted (0x8b8, 0xfd4), the walk left where the count has
                                             // reached the cap s52 (`v_cmp_le_u32 s52, v18` at 0x159c).
                                             _q1_count += 1u;
+                                            if (_q1_count >= 4095u) { _q1.Abort(); break; }
                                             if (_971 <= _q1_count)
                                             {
                                                 _q1.Abort();
@@ -1493,6 +1494,7 @@ void comp_main()
                                                 // The title's stop: a pass counted (0x1bb8, 0x22d4), the walk left where the count has reached the
                                                 // cap s52 (`v_cmp_le_u32 s52, v22` at 0x29c4).
                                                 _q2_count += 1u;
+                                                if (_q2_count >= 4095u) { _q2.Abort(); break; }
                                                 if (_971 <= _q2_count)
                                                 {
                                                     _q2.Abort();
@@ -1776,6 +1778,7 @@ void comp_main()
                                                             // The title's stop: a pass counted (0x2bf8, 0x3304), the walk left where the count has reached
                                                             // the cap s52 (`v_cmp_le_u32 s52, v22` at 0x38c4).
                                                             _q3_count += 1u;
+                                                            if (_q3_count >= 4095u) { _q3.Abort(); break; }
                                                             if (_971 <= _q3_count)
                                                             {
                                                                 _q3.Abort();
@@ -2447,6 +2450,7 @@ void comp_main()
                                         // The title's stop: a pass counted (0x3d48, 0x4454), the walk left where the count has reached the cap s52
                                         // (`v_cmp_le_u32 s52, v34` at 0x482c).
                                         _q4_count += 1u;
+                                        if (_q4_count >= 4095u) { _q4.Abort(); break; }
                                         if (_971 <= _q4_count)
                                         {
                                             _q4.Abort();
@@ -2640,6 +2644,7 @@ void comp_main()
                                             // The title's stop: a pass counted (0x4ac0, 0x51cc), the walk left where the count has reached the cap s52
                                             // (`v_cmp_le_u32 s52, v37` at 0x55a4).
                                             _q5_count += 1u;
+                                            if (_q5_count >= 4095u) { _q5.Abort(); break; }
                                             if (_971 <= _q5_count)
                                             {
                                                 _q5.Abort();

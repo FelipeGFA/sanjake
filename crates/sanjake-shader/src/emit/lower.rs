@@ -13062,6 +13062,11 @@ impl<'a> Lower<'a> {
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.
+                    if super::uniform_first_lane() {
+                        let (first, _) = self.first_lane(a, None);
+                        let r = self.helper_reads_own(a, first);
+                        return int(self, r);
+                    }
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);

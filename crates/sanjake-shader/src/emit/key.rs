@@ -52,7 +52,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
     // AMD-native med3/arcp rcp lowering.
-    ("amd_fast_math", 1),
+    ("amd_fast_math", 2),
     ("fast_legacy_mul", 1),
     ("native_half_ops", 1),
     ("native_min_max", 1),

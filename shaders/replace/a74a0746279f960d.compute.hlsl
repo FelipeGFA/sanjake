@@ -31,7 +31,7 @@
 // The reading of the sites:
 //
 // # Query sites: a74a0746279f960d (IrradianceCache_GatherVBuffer) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // three node tests, three sites. b58eb3ca6ee46427's sites 1, 4 and 7: the near
 // structure's two phases and the third view, without the far structure's sites; so no pair. Each item below was read
 // at this program's addresses. A wave is one probe, a lane one ray along one of its directions [I].
@@ -665,6 +665,7 @@ void comp_main()
                         // The title's stop (console 0xa7c-0xa84): the count past 0xfffe ends the walk with the cap flag
                         // all ones.
                         site1_count = site1_count + 1u;
+                        if (site1_count >= 4095u) { _1010.Abort(); break; }
                         if (site1_count > 65534u)
                         {
                             _1010.Abort();
@@ -1589,6 +1590,7 @@ void comp_main()
                                 // The title's stop (console 0x1ad4-0x1adc): the count past 0xfffe ends the walk with
                                 // the cap flag all ones.
                                 site2_count = site2_count + 1u;
+                                if (site2_count >= 4095u) { _1611.Abort(); break; }
                                 if (site2_count > 65534u)
                                 {
                                     _1611.Abort();
@@ -3139,6 +3141,7 @@ void comp_main()
                         // The title's stop (console 0x3a8c-0x3a94): the count reaching 0xffffffff ends the walk with
                         // the cap flag all ones.
                         site3_count = site3_count + 1u;
+                        if (site3_count >= 4095u) { _3611.Abort(); break; }
                         if (site3_count == 4294967295u)
                         {
                             _3611.Abort();

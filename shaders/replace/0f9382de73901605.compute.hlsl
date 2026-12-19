@@ -969,6 +969,7 @@ void comp_main()
                                     // The walk's stop (console 0xa24-0xa4c): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v44 is all ones and the walk leaves.
                                     rq1_passes += 1u;
+                                    if (rq1_passes >= 4095u) { rq1.Abort(); break; }
                                     if (_1165 <= rq1_passes)
                                     {
                                         _1499 = 4294967295u;
@@ -1875,6 +1876,7 @@ void comp_main()
                                 // The walk's stop (console 0x1834-0x1860): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                 // at the cap the flag v46 is all ones and the walk leaves.
                                 rq2_passes += 1u;
+                                if (rq2_passes >= 4095u) { rq2.Abort(); break; }
                                 if (_1165 <= rq2_passes)
                                 {
                                     _5042 = 4294967295u;
@@ -2270,6 +2272,7 @@ void comp_main()
                                     // The walk's stop (console 0x2184-0x21b0): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v48 is all ones and the walk leaves.
                                     rq3_passes += 1u;
+                                    if (rq3_passes >= 4095u) { rq3.Abort(); break; }
                                     if (_1165 <= rq3_passes)
                                     {
                                         _7532 = 4294967295u;

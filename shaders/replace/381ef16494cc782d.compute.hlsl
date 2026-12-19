@@ -1004,6 +1004,7 @@ void comp_main()
                                                         break;
                                                     }
                                                     rq1_n += 1u;
+                                                    if (rq1_n >= 4095u) { rq.Abort(); break; }
                                                     float _18732 = rq.CandidateTriangleRayT();
                                                     uint _18733 = asuint(_18732);
                                                     float _18755 = rq.CandidateTriangleBarycentrics().x;
@@ -2861,6 +2862,7 @@ void comp_main()
                                                             break;
                                                         }
                                                         rq3_n += 1u;
+                                                        if (rq3_n >= 4095u) { rq.Abort(); break; }
                                                         float _24238 = rq.CandidateTriangleRayT();
                                                         uint _24239 = asuint(_24238);
                                                         float _24261 = rq.CandidateTriangleBarycentrics().x;
@@ -3764,6 +3766,7 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                     rq4_n += 1u;
+                                                                    if (rq4_n >= 4095u) { rq.Abort(); break; }
                                                                     float _28567 = rq.CandidateTriangleRayT();
                                                                     uint _28568 = asuint(_28567);
                                                                     float _28590 = rq.CandidateTriangleBarycentrics().x;
@@ -5601,6 +5604,7 @@ void comp_main()
                                                         break;
                                                     }
                                                     rq2_n += 1u;
+                                                    if (rq2_n >= 4095u) { rq.Abort(); break; }
                                                     float _3997 = rq.CandidateTriangleRayT();
                                                     uint _3998 = asuint(_3997);
                                                     float _4021 = rq.CandidateTriangleBarycentrics().x;
@@ -7379,6 +7383,7 @@ void comp_main()
                                                             break;
                                                         }
                                                         rq5_n += 1u;
+                                                        if (rq5_n >= 4095u) { rq.Abort(); break; }
                                                         float _9384 = rq.CandidateTriangleRayT();
                                                         uint _9385 = asuint(_9384);
                                                         float _9407 = rq.CandidateTriangleBarycentrics().x;
@@ -8208,6 +8213,7 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                     rq6_n += 1u;
+                                                                    if (rq6_n >= 4095u) { rq.Abort(); break; }
                                                                     float _13516 = rq.CandidateTriangleRayT();
                                                                     uint _13517 = asuint(_13516);
                                                                     float _13539 = rq.CandidateTriangleBarycentrics().x;
@@ -11091,6 +11097,7 @@ void comp_main()
                                                             break;
                                                         }
                                                         rq7_n += 1u;
+                                                        if (rq7_n >= 4095u) { rq.Abort(); break; }
                                                         float rq_ct = rq.CandidateTriangleRayT();
                                                         if (rq.CandidateTriangleFrontFace())
                                                         {

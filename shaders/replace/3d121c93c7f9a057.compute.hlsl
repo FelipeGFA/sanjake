@@ -30,7 +30,7 @@
 // The reading of the sites:
 //
 // # Query sites: 3d121c93c7f9a057 (GatherAlphaVBuffer) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // two node tests, two sites. 36f04a4ed0ad1d9b's sites 2 and 4, both
 // against 36f0's second view; the far structure's sites are absent, so no pair. Each item below was read at this
 // program's addresses. Per thread a ray from a cell of the view's grid along one of 16 directions, t max a constant
@@ -503,6 +503,7 @@ void comp_main()
                                 // The title's stop (console 0x6dc-0x6e4): the count past 0xfffe ends the walk with the
                                 // cap flag all ones.
                                 site1_count = site1_count + 1u;
+                                if (site1_count >= 4095u) { _736.Abort(); break; }
                                 if (site1_count > 65534u)
                                 {
                                     _736.Abort();
@@ -1452,6 +1453,7 @@ void comp_main()
                             // The title's stop (console 0x2214 counts, 0x221c compares): the count reaching 0xffffffff
                             // ends the walk; nothing after it reads the count.
                             site2_count = site2_count + 1u;
+                            if (site2_count >= 4095u) { _2265.Abort(); break; }
                             if (site2_count == 4294967295u)
                             {
                                 _2265.Abort();

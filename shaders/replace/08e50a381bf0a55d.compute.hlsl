@@ -779,6 +779,7 @@ void comp_main()
                                                     break;
                                                 }
                                                 rq1_n += 1u;
+                                                if (rq1_n >= 4095u) { rq.Abort(); break; }
                                                 // The candidate: t, its range test against the committed t, barycentrics, kind; culling is the flag's.
                                                 float _9223 = rq.CandidateTriangleRayT();
                                                 uint _9224 = asuint(_9223);
@@ -2485,6 +2486,7 @@ void comp_main()
                                                     break;
                                                 }
                                                 rq2_n += 1u;
+                                                if (rq2_n >= 4095u) { rq.Abort(); break; }
                                                 // The candidate: t, its range test against the committed t, barycentrics, kind; culling is the flag's.
                                                 float _3791 = rq.CandidateTriangleRayT();
                                                 uint _3792 = asuint(_3791);
@@ -5265,6 +5267,7 @@ void comp_main()
                                                         break;
                                                     }
                                                     rq3_n += 1u;
+                                                    if (rq3_n >= 4095u) { rq.Abort(); break; }
                                                     float rq_ct = rq.CandidateTriangleRayT();
                                                     // The walk takes a candidate only in [0, the committed t); the query may offer one at it.
                                                     float rq_ctmax = (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? rq.CommittedRayT() : rq_tmax;

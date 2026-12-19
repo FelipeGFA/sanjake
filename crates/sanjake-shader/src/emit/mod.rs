@@ -229,6 +229,34 @@ fn on_wine() -> bool {
     })
 }
 
+/// Keep the wave broadcast visible to AMD's scalar register allocator.
+pub fn uniform_first_lane() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd() && *ON.get_or_init(|| windows_switch("SANJAKE_UNIFORM_FIRST_LANE"))
+}
+
+/// Older Radeon drivers need the NaN and infinity cases in fast arithmetic.
+pub fn amd_strict_fp() -> bool {
+    static FAST: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let fast = FAST.get_or_init(|| match std::env::var("SANJAKE_AMD_FAST_FP").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    lower::host_is_amd() && !fast.unwrap_or_else(host_is_rdna4)
+}
+
+#[test]
+fn wave_broadcast_follows_the_current_adapter() {
+    let old = lower::TEST_HOST_AMD.replace(Some(true));
+    let amd = uniform_first_lane();
+    lower::TEST_HOST_AMD.set(Some(false));
+    let other = uniform_first_lane();
+    lower::TEST_HOST_AMD.set(old);
+    assert_eq!(amd, windows_switch("SANJAKE_UNIFORM_FIRST_LANE"));
+    assert!(!other);
+}
+
 /// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
 /// `1` turns it on, `0` off, anything else (or unset) leaves the default.
 fn windows_switch(name: &str) -> bool {

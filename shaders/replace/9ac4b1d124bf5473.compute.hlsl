@@ -84,7 +84,7 @@
 // The reading of the sites:
 //
 // # Query sites: 9ac4b1d124bf5473 (ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning) [V unless marked]
-// Offsets are the console program's. Branch targets are offset + 4 + 4 · simm16. Wave32, 64-bit form,
+// Offsets are the console program's. Branch targets are offset + 4 + 4 Â· simm16. Wave32, 64-bit form,
 // 3 node tests, 3 sites, each with a candidate body: site 1 record-driven, sites 2-3 face-driven. f22a76fcb967ee59
 // without its far structure: its site 1 (+0x20 outside the sphere) and site 3
 // (+0x20 again) are gone, and with them the sphere; its site 2 is this site 1, its sites 4-5 are these sites 2-3.
@@ -115,7 +115,7 @@
 // | X; EXEC from | 0x1430; s21 (0x8b0) | 0x2030; s23 (0x17f8) | 0x2980; s21 (0x21e0) |
 // | Node test | 0xb7c | 0x1ab8 | 0x246c |
 // | t max; origin; direction | v27; v36 v38 v45; v26 v35 v39 | v26; v33 v35 v42; v32 v34 v37 | v28; v35 v37 v44; v34 v36 v39 |
-// | Set before E | v27 (0x860); P + 1e-4 · dir (0x7bc-0x7d8, 0x854-0x8a0); dir v7-v9 (0x86c-0x884) | 10000.0 (0x17a0); P (0x17d8-0x17e0); dir (0x17cc-0x17d4) | 10000.0 (0x2188); P (0x21c0-0x21c8); dir (0x21b4-0x21bc) |
+// | Set before E | v27 (0x860); P + 1e-4 Â· dir (0x7bc-0x7d8, 0x854-0x8a0); dir v7-v9 (0x86c-0x884) | 10000.0 (0x17a0); P (0x17d8-0x17e0); dir (0x17cc-0x17d4) | 10000.0 (0x2188); P (0x21c0-0x21c8); dir (0x21b4-0x21bc) |
 // | Triangle test: t < 0, culled, t >= t max reject | 0xf04, 0xef4, 0xf14 | 0x1e34, 0x1e24, 0x1e44 | 0x27ac, 0x27a0, 0x27bc |
 // | t min | 0 | 0 | 0 |
 // | Mask (instance +48) | & 0xda000000 != 0 (0xce4): 0xda | > 0xffffff (0x1c1c): 0xff | 0x25ac: 0xff |
@@ -860,6 +860,7 @@ void comp_main()
                                     // The title's stop: a pass counted (0xa9c), the walk left where the count has reached the cap
                                     // (`s_cmp_le_u32 s32, s39` at 0xaa4) with its flag set (0xab0-0xac8).
                                     _1151 += 1u;
+                                    if (_1151 >= 4095u) { _1116.Abort(); break; }
                                     if (_cap <= _1151)
                                     {
                                         _1116.Abort();
@@ -1414,6 +1415,7 @@ void comp_main()
                                 // The title's stop: a pass counted (0x19e4), the walk left where the count has reached the cap
                                 // (`s_cmp_le_u32 s32, s38` at 0x19ec) with its flag set (0x19f8-0x1a10).
                                 _1449 += 1u;
+                                if (_1449 >= 4095u) { _1416.Abort(); break; }
                                 if (_cap <= _1449)
                                 {
                                     _1416.Abort();
@@ -1590,6 +1592,7 @@ void comp_main()
                                     // The title's stop: a pass counted (0x23bc), the walk left where the count has reached the cap
                                     // (`s_cmp_le_u32 s32, s24` at 0x23c4) with its flag set (0x23d0-0x23e4).
                                     _1638 += 1u;
+                                    if (_1638 >= 4095u) { _1606.Abort(); break; }
                                     if (_cap <= _1638)
                                     {
                                         _1606.Abort();

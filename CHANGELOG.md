@@ -3,13 +3,46 @@
 Changes of SANJAKE (and of the `iceboerg00/larp-amd` fork before it) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-19
 
 ### Added
+
 - **Launcher updates.** **Support → Updates** shows the installed version, checks GitHub for a newer release on startup (the **Test builds** toggle includes pre-releases), and when one is available offers **Update to vX**: it downloads the Windows zip, verifies the published SHA-256, installs over the release folder keeping saves, settings, cache, mods and downloaded DLLs, and offers to restart the launcher. Source trees are not overwritten.
 
 ### Changed
+
+- Add an opt-in Vodka streaming policy (`SANJAKE_NATIVE_STREAM_POOL=1`) that preserves the native pool while scaling category limits. Explicit and managed budgets take precedence.
+- Scale streaming category budgets with the live pool, reuse available texture heap space after refusals and prefetch small shader families on first draw.
+- Set `stream_pressure = 0` in options.ini to keep the requested texture detail at every distance under memory pressure. This can increase VRAM usage.
+- Streaming pressure now preserves the nearest texture band, including on roads. Manual texture detail settings still apply.
+- Experimental, disabled by default after a route 1 regression. With `SANJAKE_ADAPTIVE_HEAPS=1`, card buffer heaps adapt to available VRAM. After memory pressure, streaming waits for a second of sustained headroom before expanding again.
+- Set `rt_minimize = 1` in `options.ini` to request lower memory use for static ray tracing structures. This can increase traversal cost. Streaming reserves 12% or at least 512 MiB below a 7,680 MiB local budget.
+- VRAM budget cuts take effect immediately. After a cut, recovery starts after three seconds and adds up to 512 MiB per second. Small cards release spare heaps after five seconds and use smaller streaming blocks.
+- Pipeline retention pauses below 4 GiB of available commit. Set `SANJAKE_KEEP_DRAWN_PIPELINES=0` to disable retention. Use `SANJAKE_RT_MINIMIZE=1` to test smaller static ray tracing structures.
+- Paging waits now check fence completion periodically. Scoped copy barriers are opt-in again.
+- Under pressure, idle sparse tiles are released sooner and the streaming pool stops borrowing above target.
+- Ray tracing replacements clamp negative ray start distances and stop long candidate walks at 4,095 candidates. This can change hits in dense scenes.
+- AMD shader translation preserves uniform wave broadcasts on Windows and handles NaN and infinity before RDNA 4. The first run rebuilds the shader cache.
+- Series S now starts with up to 2,000 MiB of automatic streaming budget on 7-8 GiB Radeon adapters. Manual budgets still take precedence. Radeon can submit smaller independent batches earlier on CPUs with up to 12 threads.
+- Benchmark replay no longer forces synchronous saves (`SANJAKE_ASYNC_SAVES=0`) by default; an explicit value is still respected. Reports of blocked or incomplete replays (`STOPPED`, `EXITED`, `CLOCK_STALLED`, `TIMEOUT`, `GPU_FAILURE`) omit gameplay FPS instead of averaging frames from a blocked camera.
+- Benchmark logs record the entry and return of game save calls with blob sizes, calculated space, remaining quota and HRESULT, without save contents.
 - **Release notes are taken from the changelog.** The release workflow builds the GitHub Release body from `CHANGELOG.md` and `CHANGELOG.pt-BR.md` and fails before building if the section for the tag is missing; CI checks the current version.
+
+### Fixed
+
+- Play Now recognizes game folders with accented characters or square brackets on Windows PowerShell 5.1.
+- Play Now reports startup failures and keeps the launcher open if the game fails to start or exits within the first second.
+- Benchmark automation sends Enter once. Supported mapped heaps now honor `SANJAKE_HEAP_DIRECT=1`.
+- A benchmark replay whose route clock stops while frames keep presenting now ends promptly as `CLOCK_STALLED` instead of running until the harness timeout.
+- **Low texture quality while driving.** Ported streaming fixes from the reference forks: the loaded-level watcher now visits every pending texture in rotating batches instead of only the lowest 256 addresses, so higher addresses no longer stay clamped to coarse mips; a full streaming pool with no refusals now counts as calm so pressure recovers after a peak (`SANJAKE_STREAM_FULL_POOL_CALM=0` restores the old hold); budget refusals absorbed by the elastic budget no longer count as shortage, and the card past its VRAM budget now raises pressure to avoid Windows paging; an incomplete in-place mip change no longer replaces a complete texture. Recently kept mip textures are held back from the kept-mip trims on AMD cards with a 12 GiB or larger budget (`SANJAKE_TEX_KEEP_RECENT`, floor `SANJAKE_TEX_KEEP_FLOOR_MB`).
+- **Blurry textures under upscaling.** `SANJAKE_MIP_BIAS` / `mip_bias` (Settings → Image, `auto`, `auto-soft` or a number) now actually reaches title-created samplers and follows the active DLSS/FSR render scale; it was previously wired out and always resolved to zero.
+- **Models stuck at low LOD.** `object_detail_distance` is now exposed on the F10 Picture page and held every frame through the title's LOD start-up resets, so the chosen object detail distance is no longer replaced by the title's 1.0/0.0 writes. Ported from larp/clancy-larp/kelvaroq.
+- The launcher now prevents camera speed from lowering incoming texture detail on supported builds. Set `no_speed_drop = 0` in `options.ini` to restore the original behavior. VRAM pressure can still reduce detail.
+- **Launcher profiles leaving PS5 Pro settings behind.** Choosing Desempenho, Equilíbrio, Qualidade, Leve, Balanceado, Alto or Para este PC now restores the game graphics keys set by the PS5 Pro profile (global illumination, reflections, water, BVH, ray-traced shadows, tessellation and the rest) to the title's defaults before applying the profile, instead of keeping the heavier PS5 Pro values.
+
+### Notes
+
+- Validation on the RX 6650 XT showed no repeatable gain from heap write grouping in Performance or Quality; that grouping was reverted.
 
 ## [0.1.1] - 2026-12-18
 

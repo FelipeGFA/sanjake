@@ -58,7 +58,7 @@ pub(crate) fn since(what: What, started: Instant) {
 }
 
 /// The stages of a submission (`crate::submitzones::Place`, `Host::submit`'s), by their number.
-const STAGES: usize = 17;
+const STAGES: usize = crate::submitzones::Place::Queue as usize;
 const STAGE_NAMES: [&str; STAGES] = [
     "the submission lock",
     "planning the card's order",
@@ -77,6 +77,8 @@ const STAGE_NAMES: [&str; STAGES] = [
     "execute and signal",
     "after the send",
     "a waited-for submission",
+    "preparing fed heap",
+    "copying fed heap",
 ];
 
 /// Time in each stage, microseconds, and the longest stay; since the last present.
@@ -127,6 +129,21 @@ pub(crate) fn frame(us: u64, idle: u64) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     let spent = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
     let stages = STAGE_SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
+    if crate::cardzones::times() {
+        static TOTAL: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        for (total, [us, _]) in TOTAL.iter().zip(stages) {
+            total.fetch_add(us, Relaxed);
+        }
+        if FRAMES.fetch_add(1, Relaxed) % 60 == 59 {
+            let mut line = String::new();
+            for (name, total) in STAGE_NAMES.iter().zip(&TOTAL) {
+                use std::fmt::Write;
+                let _ = write!(line, "; {name} {:.3}", total.swap(0, Relaxed) as f64 / 60_000.0);
+            }
+            tracing::info!("submission stages ms/frame over 60 frames{line}");
+        }
+    }
     let usual = USUAL.load(Relaxed);
     USUAL.store(follow(usual, us), Relaxed);
     if !long(us, usual) || SAID.fetch_add(1, Relaxed) >= MOST {

@@ -70,6 +70,9 @@ const MOST: u64 = 32 << 20;
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
+    if kind == Kind::Card && crate::cardmem::tight_budget() {
+        return MOST;
+    }
     if kind != Kind::Zeroed {
         return HEAP;
     }
@@ -84,10 +87,17 @@ fn heap_size(kind: Kind) -> u64 {
     })
 }
 
+// PengVIn 4789c53: fit growth to headroom, but always cover the required allocation.
+fn card_heap_size(normal: u64, len: u64, room: u64) -> u64 {
+    const BLOCK: u64 = 2 << 20;
+    let available = room.min(normal) / BLOCK * BLOCK;
+    available.max(len.next_multiple_of(BLOCK)).max(8 << 20)
+}
+
 /// How long a kind's spare heap may stay empty before it is released
 /// (`SANJAKE_HEAP_SPARE_SECS`, 30 by default; `0` keeps it, as before).
 ///
-/// 30 s, not the 5 s it was: a 64 MiB heap made and let go again costs the
+/// On larger cards keep the spare 30 s: a 64 MiB heap made and let go again costs the
 /// driver a `D3DKMTDestroyAllocation` and the next one a fresh
 /// `CreateHeap`, and the title's bursts of placed buffers come and go on the
 /// order of tens of seconds. Released on the presenting thread's once-a-second
@@ -95,7 +105,10 @@ fn heap_size(kind: Kind) -> u64 {
 fn spare_secs() -> u64 {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SECS.get_or_init(|| {
-        std::env::var("SANJAKE_HEAP_SPARE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30)
+        std::env::var("SANJAKE_HEAP_SPARE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| if crate::cardmem::tight_budget() { 5 } else { 30 })
     })
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -267,7 +280,10 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             return None;
         }
     }
-    let size = heap_size(kind);
+    let mut size = heap_size(kind);
+    if kind == Kind::Card && crate::pager::adaptive_heaps() && let Some(f) = crate::cardmem::figures() {
+        size = card_heap_size(size, len, f.target().saturating_sub(f.used));
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -514,11 +530,11 @@ pub(crate) fn line() -> String {
             let holes: usize = heaps.iter().map(|h| h.free.len()).sum();
             let full = heaps.iter().filter(|h| h.free_bytes * 4 < h.size).count();
             parts.push(format!(
-                "{} {} of {} MB, free {} (at least {} all the while), {empty} empty, {full} over 3/4 taken, largest free \
+                "{} {} totaling {} MB, free {} (at least {} all the while), {empty} empty, {full} over 3/4 taken, largest free \
                  piece {} KiB, {holes} free pieces",
                 NAMES[kind],
                 heaps.len(),
-                mb(heap_size(KIND_OF[kind])),
+                mb(heaps.iter().map(|h| h.size).sum()),
                 mb(pool.free),
                 mb(pool.low),
                 largest >> 10,
@@ -792,6 +808,15 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 mod tests {
     use super::*;
     use crate::cardmem::Figures;
+
+    #[test]
+    fn card_heaps_fit_headroom_without_splitting_required_buffers() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(card_heap_size(MOST, STEP, 21 * MB), 20 * MB);
+        assert_eq!(card_heap_size(MOST, STEP, 0), 8 * MB);
+        assert_eq!(card_heap_size(MOST, 25 * MB, 0), 26 * MB);
+        assert_eq!(card_heap_size(HEAP, MOST, u64::MAX), HEAP);
+    }
 
     #[test]
     fn deferred_card_releases_stop_at_256_mib_and_under_pressure() {

@@ -1824,7 +1824,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // `SANJAKE_HEAP_DIRECT`: announcements written in place, once this
         // fill's copy has run ([`direct`]).
-        if let Some(mapped) = shadow.fed_mapping() {
+        if direct_wanted() && let Some(mapped) = shadow.fed_mapped() {
             feed.direct = mapped as usize;
             direct::start(end - start);
             tracing::info!(

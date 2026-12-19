@@ -149,7 +149,7 @@ const SMALL_CATEGORY: u64 = 64 << 20;
 
 /// A category's budget of `own` with the pool at `to` of the title's `pool` ([`SMALL_CATEGORY`] ones keep theirs).
 fn scaled(own: u64, to: u64, pool: u64) -> u64 {
-    if own <= SMALL_CATEGORY || pool == 0 {
+    if own <= SMALL_CATEGORY || to >= pool {
         own
     } else {
         ((u128::from(own) * u128::from(to) / u128::from(pool)) as u64) & !0xFFFF
@@ -206,8 +206,7 @@ mod auto {
     }
 
     /// Writes the pool budget `to` and the category budgets in its ratio to the title's `own`.
-    fn set(own: u64, to: u64) {
-        let t = title();
+    pub(super) fn set(t: &Title, own: u64, to: u64) {
         for (i, c) in CATEGORY_OWN.iter().enumerate() {
             let v = scaled(c.load(Relaxed), to, own);
             // SAFETY: the title's category budgets, eight bytes each in its image; an aligned store the
@@ -251,7 +250,7 @@ mod auto {
                     full_ticks = 0;
                     continue;
                 };
-                set(own, to);
+                set(title(), own, to);
                 LOWERED.store(to, Relaxed);
                 tracing::info!(
                     from_mb = now >> 20,
@@ -365,11 +364,22 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+// Series S on 8 GiB Radeon: leave room for render targets before the desktop budget falls in play.
+fn initial_stream_budget(asked: u64, process: u64, physical: u64, radeon_s: bool) -> u64 {
+    let budget = auto_stream_budget(asked, process, physical);
+    if asked == 0 && radeon_s && (7 << 30..=8 << 30).contains(&physical) {
+        budget.min(2000 << 20)
+    } else {
+        budget
+    }
+}
+
 /// The budget the launch asked for (`sanjake run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// process's card budget is asked for instead, capped at 2000 MiB for
+/// Series S on 7–8 GiB Radeon adapters ([`initial_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -388,7 +398,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
-fn lower_budget() {
+fn lower_budget(native_pool: bool) {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -401,7 +411,8 @@ fn lower_budget() {
     let (asked, source) = if managed {
         (auto::floor(own & !0xFFFF), "SANJAKE_STREAM_AUTO, its floor")
     } else {
-        (auto_stream_budget(asked, process, physical), source)
+        let radeon_s = crate::host_is_amd() && crate::console::current() == crate::console::Console::SeriesS;
+        (initial_stream_budget(asked, process, physical, radeon_s), source)
     };
     if asked == 0 {
         return;
@@ -425,14 +436,16 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = if c[0] <= SMALL_CATEGORY {
-                protected += usize::from(c[0] != 0);
-                c[0]
-            } else {
-                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
-            };
+            protected += usize::from(c[0] != 0 && c[0] <= SMALL_CATEGORY);
+            c[1] = scaled(c[0], asked, own);
             at.write_volatile(c[1]);
         }
+    }
+    // Vodka: keep room for loads the category fitter cannot discard.
+    if native_pool {
+        tracing::info!(pool_mb = own >> 20, category_target_mb = asked >> 20,
+            "streamed memory: native pool with scaled categories (SANJAKE_NATIVE_STREAM_POOL)");
+        return;
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -455,6 +468,10 @@ fn lower_budget() {
     }
 }
 
+fn native_pool_enabled(requested: u64, managed: bool, enabled: bool) -> bool {
+    enabled && requested == 0 && !managed
+}
+
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
@@ -463,8 +480,16 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    lower_budget();
-    elastic_arm(pages as u64 * PAGE as u64);
+    let native = native_pool_enabled(
+        ASKED.load(Relaxed), auto::on(), std::env::var("SANJAKE_NATIVE_STREAM_POOL").as_deref() == Ok("1"),
+    );
+    lower_budget(native);
+    if native {
+        ELASTIC_BASE.store(0, Relaxed);
+        READY_FRAME.store(0, Relaxed);
+    } else {
+        elastic_arm(pages as u64 * PAGE as u64);
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
@@ -524,6 +549,10 @@ impl Locked<'_> {
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
     fn set_budget(&self, bytes: u64) {
+        let own = OWN_BUDGET.load(Relaxed);
+        if own != 0 {
+            return auto::set(self.0, own, bytes);
+        }
         // SAFETY: the title's pool budget, written under its pager lock.
         unsafe { (self.0.budget as *mut u64).write_volatile(bytes) };
     }
@@ -1729,14 +1758,20 @@ fn title_use() -> (u64, u64) {
 }
 
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
-/// since the start, and the title's pool use and budget in bytes. `None`
-/// before the arena is open (the title's counters are not known yet).
-pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+/// since the start (all, then those for the budget), and the title's pool use
+/// and budget in bytes. `None` before the arena is open (the title's counters
+/// are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
     if ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let (used, budget) = title_use();
-    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+    Some((
+        REFUSED_TOTAL.load(Relaxed),
+        REFUSED_FOR_BUDGET.load(Relaxed),
+        used,
+        budget,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,15 +1853,60 @@ fn elastic_next(
     let spare = budget.saturating_sub(used);
     // Only pre-grow an already active loan, with real headroom even without heap reuse.
     let refill = active && spare < ELASTIC_STEP / 2 && target.saturating_sub(card) >= ELASTIC_STEP;
-    if (refused > 0 || refill) && fits && budget < most {
+    // Above target, only reuse existing heap space after a refusal.
+    let reuse = refused > 0 && spare < ELASTIC_STEP && room >= ELASTIC_STEP + spare;
+    if (reuse || (card <= target && (refused > 0 || refill) && fits)) && budget < most {
         return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
-        let reserve = if active && fits { ELASTIC_STEP } else { 0 };
+    if budget > base && (card > target || (refused == 0 && calm >= ELASTIC_CALM)) {
+        let reserve = if active && card <= target && fits { ELASTIC_STEP } else { 0 };
         let floor = used.saturating_add(reserve).checked_next_multiple_of(ELASTIC_STEP).unwrap_or(u64::MAX).max(base);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
+}
+
+pub(crate) fn adaptive_heaps() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SANJAKE_ADAPTIVE_HEAPS").as_deref() == Ok("1"))
+}
+
+// A short rebound after VRAM pressure must not immediately fund another loan.
+#[derive(Default)]
+struct Growth {
+    paused: bool,
+    recovering: Option<std::time::Instant>,
+}
+
+impl Growth {
+    fn allowed(&mut self, now: std::time::Instant, room: u64) -> bool {
+        if room < ELASTIC_STEP || (self.paused && room < 3 * ELASTIC_STEP) {
+            self.paused = true;
+            self.recovering = None;
+            return false;
+        }
+        if self.paused {
+            let since = *self.recovering.get_or_insert(now);
+            if now.duration_since(since) < std::time::Duration::from_secs(1) {
+                return false;
+            }
+            self.paused = false;
+        }
+        true
+    }
+}
+
+#[test]
+fn growth_requires_sustained_room_after_pressure() {
+    let mut g = Growth::default();
+    let t = std::time::Instant::now();
+    let second = std::time::Duration::from_secs(1);
+    assert!(g.allowed(t, ELASTIC_STEP));
+    assert!(!g.allowed(t, 0));
+    assert!(!g.allowed(t, 3 * ELASTIC_STEP));
+    assert!(!g.allowed(t + second, 2 * ELASTIC_STEP));
+    assert!(!g.allowed(t + second, 3 * ELASTIC_STEP));
+    assert!(g.allowed(t + second * 2, 3 * ELASTIC_STEP));
 }
 
 /// One frame's step of the elastic budget (comment above), with the card's
@@ -1846,7 +1926,10 @@ pub(crate) fn elastic_tick(frame: u64, card: u64, room: u64, target: u64) -> Opt
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let most = ELASTIC_MOST.load(Relaxed);
+    static GROWTH: std::sync::Mutex<Growth> = std::sync::Mutex::new(Growth { paused: false, recovering: None });
+    let allowed = !adaptive_heaps() || GROWTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .allowed(std::time::Instant::now(), target.saturating_sub(card));
+    let most = if allowed { ELASTIC_MOST.load(Relaxed) } else { budget };
     let decide = |used| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let next = decide(used);
     if next == budget {
@@ -1966,8 +2049,19 @@ mod tests {
     }
 
     #[test]
+    fn native_pool_respects_explicit_and_managed_budgets() {
+        assert!(native_pool_enabled(0, false, true));
+        assert!(!native_pool_enabled(0, false, false));
+        assert!(!native_pool_enabled(2000 << 20, false, true));
+        assert!(!native_pool_enabled(0, true, true));
+    }
+
+    #[test]
     fn small_categories_keep_their_budget_when_the_pool_is_scaled() {
         const MB: u64 = 1 << 20;
+        assert_eq!(scaled(1024 * MB, 2048 * MB, 4096 * MB), 512 * MB);
+        assert_eq!(scaled(1024 * MB, 2080 * MB, 4096 * MB), 520 * MB);
+        assert_eq!(scaled(1024 * MB, 4200 * MB, 4096 * MB), 1024 * MB);
         assert_eq!(scaled(16 * MB, 3600 * MB, 6236 * MB), 16 * MB);
         assert_eq!(scaled(32 * MB, 3600 * MB, 6236 * MB), 32 * MB);
         assert_eq!(scaled(64 * MB, 3600 * MB, 6236 * MB), 64 * MB);
@@ -1975,6 +2069,17 @@ mod tests {
         assert_eq!(scaled(1855 * MB, 6236 * MB, 6236 * MB), 1855 * MB);
         let lowered = scaled(1855 * MB, 3600 * MB, 6236 * MB);
         assert!(lowered < 1855 * MB && lowered > 1000 * MB && lowered % 0x10000 == 0);
+    }
+
+    #[test]
+    fn radeon_s_reserves_space_without_raising_a_smaller_budget_or_overriding_the_user() {
+        let mb = 1 << 20;
+        let card = 8146 * mb;
+        assert_eq!(initial_stream_budget(0, 7378 * mb, card, true), 2000 * mb);
+        assert_eq!(initial_stream_budget(0, 4500 * mb, card, true), 1500 * mb);
+        assert_eq!(initial_stream_budget(2300 * mb, 7378 * mb, card, true), 2300 * mb);
+        assert_eq!(initial_stream_budget(0, 7378 * mb, card, false), auto_stream_budget(0, 7378 * mb, card));
+        assert_eq!(initial_stream_budget(0, 7378 * mb, 12 << 30, true), 0);
     }
 
     #[test]
@@ -2069,6 +2174,10 @@ mod tests_pool {
         assert_eq!(elastic_next(base, base, most, base, 500, 0, target, ELASTIC_STEP / 2, target), base);
         // Room never lowers it: calm or past the target it goes down as before.
         assert_eq!(elastic_next(3000 * MB, base, most, 1500 * MB, 0, 1, target + MB, 500 * MB, target), 3000 * MB - ELASTIC_STEP);
+        // Over target, only a nearly full pool may reuse a whole step of heap space.
+        assert_eq!(elastic_next(most, base, most, base, 500, 0, target + MB, 500 * MB, target), most - ELASTIC_STEP);
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target + MB, 500 * MB, target), base + ELASTIC_STEP);
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target + MB, 0, target), base);
         // Calm: a step down a frame, toward the lowered budget.
         let raised = 3000 * MB;
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, ELASTIC_CALM, 4000 * MB, 0, target), raised - ELASTIC_STEP);

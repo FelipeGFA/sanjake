@@ -25,8 +25,8 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`SANJAKE_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Radeon and CPUs above 12 threads start at 256. Other systems use 512
+/// to avoid over-splitting (`SANJAKE_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -35,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 12 && !crate::host_is_amd() { 512 } else { 256 }
             })
     })
 }
@@ -178,7 +178,7 @@ struct Summary {
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary<'a>(hosts: impl Iterator<Item = &'a super::HostList>, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
@@ -367,15 +367,17 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let mut counts = Vec::with_capacity(n);
     {
         let line = super::line();
         scratch.written.extend_from_slice(&line.written);
         scratch.by_copy.extend_from_slice(&line.by_copy);
     }
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
+    let sums: Vec<Summary> = lists.iter().map(|&list| {
+        let mut count = 0;
+        let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
         let mut summary = summary(hosts, Some((&scratch.written, &scratch.by_copy)));
+        counts.push(count);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);

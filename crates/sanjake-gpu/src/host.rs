@@ -2262,6 +2262,8 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = sanjake_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = sanjake_shader::emit::heap_first_lane(),
+                uniform_first_lane = sanjake_shader::emit::uniform_first_lane(),
+                amd_strict_fp = sanjake_shader::emit::amd_strict_fp(),
                 heap_nonuniform = ?sanjake_shader::emit::heap_nonuniform_programs()
                     .iter()
                     .map(|h| format!("{h:016x}"))
@@ -8000,7 +8002,9 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+        crate::submitzones::to(crate::submitzones::Place::HeapPrepare);
         crate::heapfeed::send(number, |copies| {
+            crate::submitzones::to(crate::submitzones::Place::HeapCopy);
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
@@ -8014,6 +8018,7 @@ impl Host {
             }
             self.copy_send(number, copies);
         });
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and

@@ -196,7 +196,10 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        let drawn = !self.computes()
+            && drawn_before(&self.key)
+            && keep_drawn_resident()
+            && crate::host::available_commit_headroom().is_none_or(|room| room >= 4 << 30);
         // A compute pipeline dispatches of earlier runs asked for is kept as
         // one drawn is; the rest are made only for their blobs and released
         // ([`keep_compute`]), made again when a dispatch asks.
@@ -456,6 +459,17 @@ fn keep_drawn() -> bool {
     })
 }
 
+/// Preserve warm-up order and history even when the driver should release unused pipelines.
+fn keep_drawn_resident() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("SANJAKE_KEEP_DRAWN_PIPELINES").map_or_else(
+            |_| true,
+            |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        )
+    })
+}
+
 /// Whether a draw of an earlier run asked for the graphics pipeline with
 /// `key` (the list `super::created::drawn` reads once, at the first ask).
 fn drawn_before(key: &str) -> bool {
@@ -474,7 +488,7 @@ fn drawn_list() -> &'static HashSet<String> {
         tracing::info!(
             count = drawn.len(),
             session,
-            "pipelines: those draws of earlier runs asked for are kept once made"
+            "pipelines: loaded graphics pipeline history"
         );
         drawn
     })
@@ -704,12 +718,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    if p.made.get().is_none() {
+    let missing = p.made.get().is_none();
+    if missing {
         start(p, REQUESTED);
         raise_maker(p);
-        if first_ask && !holding_input() {
-            ask_family(p);
-        }
+    }
+    if first_ask && !holding_input() {
+        ask_family(p, missing);
+    }
+    if missing {
         // An indirect execution waits however long its pipeline takes ([`ready_in_full`],
         // `SANJAKE_INDIRECT_WAIT`), never dropped by `SANJAKE_PIPELINE_WAIT_MS`'s budget.
         if IN_FULL.get() && !indirect_draw_under_budget(p) {
@@ -1508,7 +1525,7 @@ fn family_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("SANJAKE_PIPELINE_FAMILY").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, "pipelines: a draw that waits asks for the pipelines of its vertex or mesh shader too (SANJAKE_PIPELINE_FAMILY)");
+        tracing::info!(on, "pipelines: a first draw asks for the pipelines of its vertex or mesh shader too (SANJAKE_PIPELINE_FAMILY)");
         on
     })
 }
@@ -1705,8 +1722,13 @@ fn note_service(p: &Pending, elapsed: Duration) {
     }
 }
 
-/// A draw in play first asked for `p`, not made: the other pipelines of its
-/// vertex or mesh shader not made yet are asked for too, so the workers
+fn prefetch_family(size: usize, missing: bool) -> bool {
+    // A ready first draw only prefetches small families.
+    (2..=if missing { FAMILY_MAX } else { 8 }).contains(&size)
+}
+
+/// On first use of `p`, also request unbuilt pipelines sharing its
+/// vertex or mesh shader. For an unfinished pipeline the workers
 /// make them side by side while the title's thread makes `p`.
 ///
 /// A place the world shows for the first time draws with pipelines the
@@ -1720,7 +1742,7 @@ fn note_service(p: &Pending, elapsed: Duration) {
 /// title's materials share: most of them would not be drawn here).
 /// Those made only for their blob are released ([`Pending::make`]); the
 /// draw then makes them from it.
-fn ask_family(p: &Arc<Pending>) {
+fn ask_family(p: &Arc<Pending>, missing: bool) {
     if !family_on() || p.base.is_some() || !workers() {
         return;
     }
@@ -1728,7 +1750,7 @@ fn ask_family(p: &Arc<Pending>) {
     let kin: Vec<Arc<Pending>> = {
         let families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(family) = families.as_ref().and_then(|f| f.get(&head)) else { return };
-        if family.len() < 2 || family.len() > FAMILY_MAX {
+        if !prefetch_family(family.len(), missing) {
             return;
         }
         family
@@ -2860,6 +2882,15 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_draws_prefetch_only_small_families() {
+        assert!(!prefetch_family(1, false));
+        assert!(prefetch_family(8, false));
+        assert!(!prefetch_family(9, false));
+        assert!(prefetch_family(FAMILY_MAX, true));
+        assert!(!prefetch_family(FAMILY_MAX + 1, true));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

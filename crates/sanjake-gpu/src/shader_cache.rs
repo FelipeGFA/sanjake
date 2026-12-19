@@ -115,6 +115,8 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(sanjake_shader::emit::host_uses_wave32()),
         u8::from(sanjake_shader::emit::bvh_fences_enabled()),
         u8::from(sanjake_shader::emit::heap_first_lane()),
+        u8::from(sanjake_shader::emit::uniform_first_lane()),
+        u8::from(sanjake_shader::emit::amd_strict_fp()),
         u8::from(sanjake_shader::emit::half_convert::native()),
         u8::from(sanjake_shader::emit::half_convert::native_ops()),
         u8::from(sanjake_shader::emit::half_convert::native_min_max()),

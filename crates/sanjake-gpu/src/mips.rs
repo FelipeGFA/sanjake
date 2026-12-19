@@ -1795,7 +1795,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == sanjake_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let three_d = layout.desc.dimension == sanjake_formats::texture::Dimension::Tex3d;
+    let slices = if three_d { 1 } else { layout.slices };
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
@@ -1856,6 +1857,18 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // The view exposes every array slice. A failed read of one slice must not
+    // displace the complete source for later retained copies; preserve the
+    // initial 2D fallback when only some pieces are present. (vodka v0.7.1.)
+    if (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
+        premise(PLACE, || {
+            format!(
+                "handle {handle:#x}: levels {}..{} are incomplete; the complete texture shown is kept",
+                c.new.0, c.new.1
+            )
+        });
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -1932,6 +1945,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was last kept at (`KeepRecent`).
+    kept_frame: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1952,6 +1967,11 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Recent kept textures and a floor are held back from the trims
+    /// (`SANJAKE_TEX_KEEP_RECENT`); none: as before.
+    keep: Option<KeepRecent>,
+    /// The card's use is at the hold's hard line: nothing is held back.
+    emergency: bool,
 }
 
 impl Store {
@@ -2001,7 +2021,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, hashes });
         true
     }
 
@@ -2025,7 +2045,7 @@ impl Store {
             return;
         }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2053,10 +2073,13 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
+            self.emergency = true;
             self.trim_to_limit(frame);
             return;
         };
         self.limit = kept_limit(f.target(), kept_cap());
+        self.keep = keep_recent_for(f.budget);
+        self.emergency = self.keep.is_some_and(|k| k.emergency(f.used, f.budget));
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2066,17 +2089,29 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_unheld(frame) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_unheld(frame).is_none() {
                 break;
             }
         }
+    }
+
+    /// [`Store::drop_oldest`] unless the hold (`KeepRecent`) keeps the oldest
+    /// kept texture.
+    fn drop_unheld(&mut self, frame: u64) -> Option<u64> {
+        if let Some(k) = self.keep.filter(|_| !self.emergency) {
+            let oldest = self.kept.first_key_value().and_then(|(_, n)| self.by_name.get(n)).map(|s| s.kept_frame);
+            if oldest.is_some_and(|at| k.holds(frame, at, self.kept_bytes)) {
+                return None;
+            }
+        }
+        self.drop_oldest(frame)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -2085,10 +2120,15 @@ impl Store {
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let keep = self.keep.filter(|_| !self.emergency);
         let picked: Vec<u64> = self
             .kept
             .iter()
-            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
+            .filter(|(_, name)| {
+                self.by_name
+                    .get(name)
+                    .is_some_and(|s| !keep.is_some_and(|k| k.recent(frame, s.kept_frame)) && which(s))
+            })
             .map(|(&since, _)| since)
             .collect();
         let mut dropped = 0;
@@ -2124,6 +2164,75 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// The budget from which the kept-mip hold is on without being asked:
+/// 12 GB cards (victory-bogdy V2.3 `BOGDY_TEX_KEEP_RECENT`).
+const KEEP_DEFAULT_BUDGET: u64 = 12 << 30;
+
+/// Recent kept textures and a floor held back from the kept-mip trims so a
+/// drive does not drop what it just streamed; `SANJAKE_TEX_KEEP_RECENT`
+/// (seconds; `1`/`on`: 10; `0`/`off`: off; unset: 10 with a budget of at least
+/// [`KEEP_DEFAULT_BUDGET`], AMD only) and `SANJAKE_TEX_KEEP_FLOOR_MB` (default
+/// 512). Use at or past [`KeepRecent::emergency_pct`] disables the hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepRecent {
+    recent_frames: u64,
+    floor: u64,
+    emergency_pct: u64,
+    min_budget: u64,
+}
+
+impl KeepRecent {
+    fn emergency(&self, used: u64, budget: u64) -> bool {
+        u128::from(used) * 100 >= u128::from(budget) * u128::from(self.emergency_pct)
+    }
+
+    fn holds(&self, frame: u64, at: u64, kept_bytes: u64) -> bool {
+        kept_bytes <= self.floor || self.recent(frame, at)
+    }
+
+    fn recent(&self, frame: u64, at: u64) -> bool {
+        frame.saturating_sub(at) < self.recent_frames
+    }
+}
+
+fn parse_keep_recent(on: Option<&str>, floor_mb: Option<&str>) -> Option<KeepRecent> {
+    let asked = on.map(|v| v.trim().to_ascii_lowercase());
+    let min_budget = if asked.is_some() { 0 } else { KEEP_DEFAULT_BUDGET };
+    let secs = match asked.as_deref().unwrap_or("on") {
+        "" | "0" | "off" | "false" | "no" => return None,
+        "1" | "on" | "true" | "yes" => 10,
+        n => n.parse::<u64>().ok()?.min(600),
+    };
+    let floor_mb = floor_mb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(8192);
+    let emergency_pct = if min_budget > 0 { 90 } else { 95 };
+    Some(KeepRecent { recent_frames: secs * 60, floor: floor_mb << 20, emergency_pct, min_budget })
+}
+
+fn keep_recent() -> Option<KeepRecent> {
+    static KEEP: std::sync::OnceLock<Option<KeepRecent>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        if !crate::host_is_amd() {
+            return None;
+        }
+        let k = parse_keep_recent(
+            std::env::var("SANJAKE_TEX_KEEP_RECENT").ok().as_deref(),
+            std::env::var("SANJAKE_TEX_KEEP_FLOOR_MB").ok().as_deref(),
+        );
+        if let Some(k) = k {
+            tracing::info!(
+                recent_frames = k.recent_frames,
+                floor_mb = k.floor >> 20,
+                "kept mip textures: recent ones and a floor are held back from the trims (SANJAKE_TEX_KEEP_RECENT)"
+            );
+        }
+        k
+    })
+}
+
+fn keep_recent_for(budget: u64) -> Option<KeepRecent> {
+    keep_recent().filter(|k| budget >= k.min_budget)
 }
 
 /// `SANJAKE_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3798,7 +3907,28 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{KeepRecent, compaction_pressure, kept_limit, parse_keep_recent};
+
+    #[test]
+    fn the_recent_kept_hold_parses_and_only_holds_under_its_line() {
+        assert_eq!(parse_keep_recent(Some("0"), None), None);
+        assert_eq!(parse_keep_recent(Some("off"), None), None);
+        let explicit = parse_keep_recent(Some("1"), Some("64")).expect("on");
+        assert_eq!(
+            explicit,
+            KeepRecent { recent_frames: 600, floor: 64 << 20, emergency_pct: 95, min_budget: 0 }
+        );
+        let automatic = parse_keep_recent(None, None).expect("default on at big budgets");
+        assert_eq!(automatic.min_budget, 12 << 30);
+        assert_eq!(automatic.recent_frames, 600);
+        assert_eq!(automatic.floor, 512 << 20);
+        // Recent or under the floor holds; at the hard line nothing holds.
+        assert!(explicit.holds(100, 50, 1000));
+        assert!(explicit.holds(1000, 0, 64 << 20));
+        assert!(!explicit.holds(1000, 0, (64 << 20) + 1));
+        assert!(!explicit.emergency(94 << 20, 100 << 20));
+        assert!(explicit.emergency(95 << 20, 100 << 20));
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {

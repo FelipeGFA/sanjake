@@ -214,16 +214,26 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. On failure, poll until
-    // completion or device removal (GetCompletedValue returns u64::MAX).
+    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let _wait = crate::stall::doing(crate::stall::Doing::CardWait, value);
+    // SAFETY: the event stays live through completion, including when a wait fails.
     unsafe {
-        if fence
-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            .is_err()
+        if fence.GetCompletedValue() >= value {
+            return;
+        }
+        let event = CreateEventW(None, false, false, None).ok();
+        if let Some(handle) = event
+            && fence.SetEventOnCompletion(value, handle).is_ok()
         {
-            while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
-            }
+            while WaitForSingleObject(handle, 100) == WAIT_TIMEOUT && fence.GetCompletedValue() < value {}
+        }
+        while fence.GetCompletedValue() < value {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if let Some(handle) = event {
+            let _ = CloseHandle(handle);
         }
     }
 }

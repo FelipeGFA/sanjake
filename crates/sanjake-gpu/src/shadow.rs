@@ -2692,13 +2692,6 @@ impl Shadow {
         (self.fed_mapped != 0).then_some(self.fed_mapped as *mut u8)
     }
 
-    /// What vodka's `SANJAKE_HEAP_DIRECT` asks for the fed heap's mapping (`crate::heapfeed::direct`).
-    /// This tree writes the mapped fed heap its own way ([`Shadow::fed_mapped`],
-    /// `crate::perf_flags::fed_gpu_upload`), so that path is given none and never starts.
-    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
-        None
-    }
-
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {

@@ -271,6 +271,8 @@ pub fn external_active() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -1293,6 +1295,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
     LAST_KIND.store(if ctx.fsr.is_some() { FSR } else { DLSS }, Relaxed);
     DISPATCHES.fetch_add(1, Relaxed);
     {
@@ -1511,12 +1516,6 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
-}
-
-/// (vodka's sampler bias asks: the render ratio of DLSS as its own module measures it. This
-/// tree's DLSS keeps no such figure; `None` leaves that bias at nothing.)
-pub(crate) fn render_ratio() -> Option<f32> {
-    None
 }
 
 /// (vodka's ray reconstruction asks: whether NGX has that feature. Not in this tree's DLSS.)

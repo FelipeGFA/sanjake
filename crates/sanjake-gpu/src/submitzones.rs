@@ -50,6 +50,8 @@ pub(crate) enum Place {
     After,
     /// A submission that is waited for: from its execute to the return.
     Sync,
+    HeapPrepare,
+    HeapCopy,
     // Outside `Host::submit`.
     /// The title's `ExecuteCommandLists`, outside what is below.
     Queue,
@@ -112,6 +114,8 @@ fn of(place: Place) -> Zone {
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
         Place::Sync => at!("submit: waited-for submission"),
+        Place::HeapPrepare => at!("submit: prepare fed heap"),
+        Place::HeapCopy => at!("submit: copy fed heap"),
         Place::Queue => at!("the title's ExecuteCommandLists"),
         Place::Join => at!("execute_late: join the line"),
         Place::Most => at!("execute_late: the wait under 256 lists"),

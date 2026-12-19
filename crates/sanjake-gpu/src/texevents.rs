@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1741,13 +1741,66 @@ const WATCH_FRAMES: u64 = 8;
 /// Textures looked at in one pass, at most.
 const WATCH_MOST: usize = 256;
 
-/// The starts of the entries whose last read lacked levels ([`filled_watch`]).
-static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// The starts of the entries whose last read lacked levels, and their
+/// registry event and watch generation. Visited in rotating batches so a set
+/// larger than [`WATCH_MOST`] cannot starve higher addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    serial: u64,
+    generation: u64,
+}
+
+struct Watches {
+    entries: BTreeMap<u64, Watch>,
+    generation: u64,
+    after: u64,
+}
+
+impl Watches {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), generation: 0, after: u64::MAX }
+    }
+
+    fn arm(&mut self, address: u64, serial: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(address, Watch { serial, generation: self.generation });
+    }
+
+    fn batch(&mut self) -> Vec<(u64, Watch)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let batch: Vec<_> = self
+            .entries
+            .range((Excluded(self.after), Unbounded))
+            .chain(self.entries.range(..=self.after))
+            .take(WATCH_MOST)
+            .map(|(&address, &watch)| (address, watch))
+            .collect();
+        if let Some(&(last, _)) = batch.last() {
+            self.after = last;
+        }
+        batch
+    }
+
+    fn finish(&mut self, address: u64, watch: Watch) {
+        if self.entries.get(&address) == Some(&watch) {
+            self.entries.remove(&address);
+        }
+    }
+
+    fn rearm_if(&mut self, address: u64, expected: Watch, serial: u64) {
+        if self.entries.get(&address) == Some(&expected) {
+            self.arm(address, serial);
+        }
+    }
+}
+
+/// The entries whose last read lacked levels ([`filled_watch`]).
+static LACKING: Mutex<Watches> = Mutex::new(Watches::new());
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+fn lacking() -> std::sync::MutexGuard<'static, Watches> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1760,7 +1813,15 @@ fn filled_read(late: &Late, before: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
     let now = late.hosted.present.load(Relaxed);
     if now != held {
-        lacking().insert(late.address);
+        // Registry before watch lock: a cancelled read must never replace
+        // the watch of a new texture at the same address.
+        with_registry(|r| {
+            if let Some(e) = r.entries.get(&late.address)
+                && Arc::ptr_eq(&e.hosted, &late.hosted)
+            {
+                lacking().arm(late.address, e.serial);
+            }
+        });
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
@@ -1785,7 +1846,9 @@ fn filled_read(late: &Late, before: u32) {
 
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
-/// is read again, as an event of the same view would ([`placed`]).
+/// is read again, as an event of the same view would ([`placed`]). A rotating
+/// batch ([`Watches::batch`]) visits every watched entry over repeated passes
+/// instead of only the lowest [`WATCH_MOST`] addresses.
 fn filled_watch() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
@@ -1793,17 +1856,33 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = lacking().batch();
     let mut done = Vec::new();
-    for address in addresses {
-        let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
-        else {
-            done.push(address);
+    for (address, watch) in addresses {
+        let mut keep_watch = false;
+        let Some((shape, hosted)) = with_registry(|r| match r.entries.get(&address) {
+            Some(e) if e.serial == watch.serial => Some((e.shape.clone(), e.hosted.clone())),
+            Some(e) => {
+                // A refill on the same texture bumps its serial before the
+                // follow-up read completes. Re-arm with the current serial if
+                // levels are still missing so the watch is not dropped.
+                let present = e.hosted.present.load(Relaxed);
+                if present != NEVER_READ && present != e.shape.held {
+                    lacking().rearm_if(address, watch, e.serial);
+                    keep_watch = true;
+                }
+                None
+            }
+            None => None,
+        }) else {
+            if !keep_watch {
+                done.push((address, watch));
+            }
             continue;
         };
         let present = hosted.present.load(Relaxed);
         if present == shape.held {
-            done.push(address);
+            done.push((address, watch));
             continue;
         }
         // (Not read yet, or a read queued: that read notes the levels.)
@@ -1815,7 +1894,11 @@ fn filled_watch() {
         }
         let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
         with_registry(|r| {
-            if !r.entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted)) {
+            if !r.entries.get(&address).is_some_and(|e| e.serial == watch.serial && Arc::ptr_eq(&e.hosted, &hosted))
+                || hosted.queued.load(Relaxed) != 0
+                || hosted.present.load(Relaxed) != present
+                || lacking().entries.get(&address) != Some(&watch)
+            {
                 return;
             }
             FILLED[2].fetch_add(1, Relaxed);
@@ -1827,8 +1910,8 @@ fn filled_watch() {
     }
     if !done.is_empty() {
         let mut l = lacking();
-        for address in done {
-            l.remove(&address);
+        for (address, watch) in done {
+            l.finish(address, watch);
         }
     }
 }

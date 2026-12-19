@@ -3242,6 +3242,14 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
         _ => Mode::TlasOnly,
     });
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    static MINIMIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let flags = if !top && flags & allow_update == 0
+        && *MINIMIZE.get_or_init(|| std::env::var("SANJAKE_RT_MINIMIZE").as_deref() == Ok("1"))
+    {
+        flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32
+    } else {
+        flags
+    };
     let promote = match mode {
         Mode::Off => false,
         Mode::TlasOnly => top,

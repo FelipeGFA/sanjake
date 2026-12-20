@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -417,21 +417,21 @@ dependencies = [
 
 [[package]]
 name = "sanjake-deflate"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "sanjake-formats"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "sanjake-game"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "memchr",
  "sanjake-core",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-gpu"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-hle"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-loader"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -501,14 +501,14 @@ dependencies = [
 
 [[package]]
 name = "sanjake-opus"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "sanjake-pe"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "object",
  "thiserror",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-pipeline"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-shader"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "proc-macro2",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-tracy"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "sanjake-ultrawide"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "miniz_oxide",
 ]

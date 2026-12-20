@@ -3,6 +3,16 @@
 Changes of SANJAKE (and of the `iceboerg00/larp-amd` fork before it) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.3] - 2026-12-19
+
+### Changed
+
+- The Play bar shows the current graphics settings and active frame generation. Upscaling modes show internal dimensions for the selected output resolution.
+- Launcher sections stay expanded and individual options use dropdowns again. Settings tabs stay at the top and Play remains available while scrolling outside Home.
+- The launcher home page now offers Xbox Series X/S, resolution, upscaling method and quality, and frame generation controls.
+- Streaming now keeps the native pool and scales category budgets by default. The cache evicts cold textures before reused ones, and AMD memory pressure limits cache retention. Moving ray-tracing structures update every frame to keep shadows aligned. On cards with a budget below 10 GiB, geometry uses smaller mappings and optional copies leave more space for streaming. FSR 4 uses the game exposure. Adapted from VIctory Bogdy 2.5.0 and observed 2.7.0 behavior.
+- Benchmark timeouts now exclude the initial pipeline hold. The runner waits for input to be released before sending Enter once.
+
 ## [0.1.2] - 2026-12-19
 
 ### Added

@@ -2,6 +2,16 @@
 
 Notas de versão do SANJAKE em português. O histórico anterior à 0.1.1 está em [CHANGELOG.md](CHANGELOG.md).
 
+## [0.1.3] - 2026-12-19
+
+### Alterado
+
+- A barra de Jogar mostra os ajustes gráficos e a geração de quadros quando ativa. Os modos de upscaling mostram a resolução interna para a saída escolhida.
+- As seções do launcher ficam abertas e as opções individuais voltam a usar listas suspensas. As categorias de Ajustes ficam no topo e Jogar permanece acessível durante a rolagem fora do Início.
+- A tela inicial do launcher agora permite escolher Xbox Series X/S, resolução, método e qualidade do upscaling e geração de quadros.
+- O streaming mantém o limite total original e ajusta as categorias por padrão. Texturas reutilizadas permanecem mais tempo em cache e a pressão de memória nas placas AMD limita a retenção. As estruturas móveis do ray tracing voltam a ser atualizadas a cada quadro para manter as sombras alinhadas. Com orçamento abaixo de 10 GiB, a geometria usa blocos menores e as cópias opcionais deixam mais espaço para streaming. O FSR 4 usa a exposição do jogo. Adaptação do VIctory Bogdy 2.5.0 e do comportamento observado na versão 2.7.0.
+- O limite de tempo do benchmark exclui a espera inicial pelas pipelines. O teste aguarda a liberação dos controles antes de enviar Enter uma vez.
+
 ## [0.1.2] - 2026-12-19
 
 ### Adicionado

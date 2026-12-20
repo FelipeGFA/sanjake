@@ -201,6 +201,8 @@ function Read-SharedText([string]$path) {
 $ansi = [regex]'\x1b\[[0-9;]*m'
 $reason = ''
 $inputReadyAt = $null
+$pipelineHoldAt = $null
+$pipelineSeconds = 0
 $enterSent = $false
 $benchStarted = $false
 $sawResult = $false
@@ -215,8 +217,15 @@ while ($true) {
             $reason = 'GPU_FAILURE'
             break
         }
-        if (-not $inputReadyAt -and ($content -match 'the title gets its input|pipelines: the rest is made')) {
-            $inputReadyAt = $now
+        # Compilation time does not consume the route timeout or trigger Enter.
+        if (-not $inputReadyAt) {
+            if (-not $pipelineHoldAt -and $content -match 'pipelines: the title is held') {
+                $pipelineHoldAt = $now
+            }
+            if ($content -match 'pipelines: (?:those drawn and dispatched before are made, the title gets its input|every queued one is made, the title gets its input|the rest is made)' -or $benchStarted) {
+                $inputReadyAt = $now
+                if ($pipelineHoldAt) { $pipelineSeconds = ($now - $pipelineHoldAt).TotalSeconds }
+            }
         }
         if (-not $benchStarted -and ($content -match 'benchmark: (a recording started by itself|recording a route|a run started by itself|a run starts)')) {
             $benchStarted = $true
@@ -267,7 +276,7 @@ while ($true) {
         else { $reason = 'EXITED' }
         break
     }
-    if ($MaxSeconds -gt 0 -and $elapsed -ge $MaxSeconds) { $reason = 'TIMEOUT'; break }
+    if ($MaxSeconds -gt 0 -and (-not $pipelineHoldAt -or $inputReadyAt) -and ($elapsed - $pipelineSeconds) -ge $MaxSeconds) { $reason = 'TIMEOUT'; break }
     Start-Sleep -Milliseconds 500
 }
 

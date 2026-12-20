@@ -152,8 +152,12 @@ fn scaled(own: u64, to: u64, pool: u64) -> u64 {
     if own <= SMALL_CATEGORY || to >= pool {
         own
     } else {
-        ((u128::from(own) * u128::from(to) / u128::from(pool)) as u64) & !0xFFFF
+        ratio(own, to, pool)
     }
+}
+
+fn ratio(own: u64, to: u64, pool: u64) -> u64 {
+    ((u128::from(own) * u128::from(to) / u128::from(pool)) as u64) & !0xFFFF
 }
 
 /// `SANJAKE_STREAM_AUTO=1`: the pool budget moves while the game runs, by the card's memory (ported from Jaxe
@@ -366,31 +370,15 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 
 // Series S on 8 GiB Radeon: leave room for render targets before the desktop budget falls in play.
 fn initial_stream_budget(asked: u64, process: u64, physical: u64, radeon_s: bool) -> u64 {
-    let budget = auto_stream_budget(asked, process, physical);
-    if asked == 0 && radeon_s && (7 << 30..=8 << 30).contains(&physical) {
-        budget.min(2000 << 20)
-    } else {
-        budget
+    if asked == 0 && radeon_s && (7 << 30..=8 << 30).contains(&physical) && process >= 6656 << 20 {
+        return 2500 << 20;
     }
+    auto_stream_budget(asked, process, physical)
 }
 
-/// The budget the launch asked for (`sanjake run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead, capped at 2000 MiB for
-/// Series S on 7–8 GiB Radeon adapters ([`initial_stream_budget`]).
-///
-/// The title's budgets are constants its graphics init sets by the console
-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
-/// category), sized for a console's memory; it asks the system nothing.
-/// The card's memory the layer takes for streamed textures and buffers
-/// follows what the title streams, so a card with less memory than the
-/// console needs the title to stream less, and the budgets are the title's
-/// own means for that: its fit lowers the level caps of the lowest
-/// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
+/// `--stream-budget` controls texture and geometry category limits. The native
+/// pool also admits required loads that the category fitter cannot evict.
+/// Only the explicitly managed policy adjusts the total and lends space.
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -426,25 +414,13 @@ fn lower_budget(native_pool: bool) {
         );
         return;
     }
-    // ([`SMALL_CATEGORY`] ones keep the title's budget.)
-    let mut protected = 0;
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            protected += usize::from(c[0] != 0 && c[0] <= SMALL_CATEGORY);
-            c[1] = scaled(c[0], asked, own);
-            at.write_volatile(c[1]);
-        }
-    }
-    // Vodka: keep room for loads the category fitter cannot discard.
+    // SAFETY: the title has set up its counters and no hand-outs have started.
+    let Some(categories) = (unsafe { scale_categories(t, asked, !native_pool) }) else { return };
+    let protected = categories.iter().filter(|c| c[0] != 0 && c[0] <= SMALL_CATEGORY).count();
+    // Keep room for loads the category fitter cannot discard.
     if native_pool {
         tracing::info!(pool_mb = own >> 20, category_target_mb = asked >> 20,
-            "streamed memory: native pool with scaled categories (SANJAKE_NATIVE_STREAM_POOL)");
+            "streamed memory: native pool with scaled categories");
         return;
     }
     // SAFETY: the title's pool budget, as above.
@@ -468,8 +444,28 @@ fn lower_budget(native_pool: bool) {
     }
 }
 
-fn native_pool_enabled(requested: u64, managed: bool, enabled: bool) -> bool {
-    enabled && requested == 0 && !managed
+/// Bogdy engine v2.5.0 scales even the small categories and leaves the total alone.
+/// # Safety
+/// The native pool and category counters must be live and exclusively accessible.
+unsafe fn scale_categories(t: &Title, asked: u64, protect_small: bool) -> Option<[[u64; 2]; CATEGORIES]> {
+    // SAFETY: the caller provides the title's pool counter.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if asked == 0 || asked >= own {
+        return None;
+    }
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+        // image; its init thread is in the pager's init and nothing reads
+        // them before a hand-out.
+        unsafe {
+            c[0] = at.read_volatile();
+            c[1] = if protect_small && c[0] <= SMALL_CATEGORY { c[0] } else { ratio(c[0], asked, own) };
+            at.write_volatile(c[1]);
+        }
+    }
+    Some(categories)
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -480,9 +476,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    let native = native_pool_enabled(
-        ASKED.load(Relaxed), auto::on(), std::env::var("SANJAKE_NATIVE_STREAM_POOL").as_deref() == Ok("1"),
-    );
+    let native = !auto::on() && std::env::var("SANJAKE_NATIVE_STREAM_POOL").as_deref() != Ok("0");
     lower_budget(native);
     if native {
         ELASTIC_BASE.store(0, Relaxed);
@@ -1859,7 +1853,8 @@ fn elastic_next(
         return budget.saturating_add(ELASTIC_STEP).min(most);
     }
     if budget > base && (card > target || (refused == 0 && calm >= ELASTIC_CALM)) {
-        let reserve = if active && card <= target && fits { ELASTIC_STEP } else { 0 };
+        // A live loan can keep one step already backed by reusable heap space.
+        let reserve = if active && fits { ELASTIC_STEP } else { 0 };
         let floor = used.saturating_add(reserve).checked_next_multiple_of(ELASTIC_STEP).unwrap_or(u64::MAX).max(base);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
@@ -2049,14 +2044,6 @@ mod tests {
     }
 
     #[test]
-    fn native_pool_respects_explicit_and_managed_budgets() {
-        assert!(native_pool_enabled(0, false, true));
-        assert!(!native_pool_enabled(0, false, false));
-        assert!(!native_pool_enabled(2000 << 20, false, true));
-        assert!(!native_pool_enabled(0, true, true));
-    }
-
-    #[test]
     fn small_categories_keep_their_budget_when_the_pool_is_scaled() {
         const MB: u64 = 1 << 20;
         assert_eq!(scaled(1024 * MB, 2048 * MB, 4096 * MB), 512 * MB);
@@ -2072,10 +2059,10 @@ mod tests {
     }
 
     #[test]
-    fn radeon_s_reserves_space_without_raising_a_smaller_budget_or_overriding_the_user() {
+    fn radeon_s_uses_the_category_target_only_with_enough_room_and_no_override() {
         let mb = 1 << 20;
         let card = 8146 * mb;
-        assert_eq!(initial_stream_budget(0, 7378 * mb, card, true), 2000 * mb);
+        assert_eq!(initial_stream_budget(0, 7378 * mb, card, true), 2500 * mb);
         assert_eq!(initial_stream_budget(0, 4500 * mb, card, true), 1500 * mb);
         assert_eq!(initial_stream_budget(2300 * mb, 7378 * mb, card, true), 2300 * mb);
         assert_eq!(initial_stream_budget(0, 7378 * mb, card, false), auto_stream_budget(0, 7378 * mb, card));
@@ -2105,8 +2092,7 @@ mod tests {
     }
 }
 
-// Merge artifact: this module tests an upstream `scale_categories` API this fork replaced with `scaled`.
-#[cfg(any())]
+#[cfg(test)]
 mod tests_pool {
     use super::*;
 
@@ -2230,7 +2216,7 @@ mod tests_pool {
             let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
-            let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
+            let changed = unsafe { scale_categories(&title, 2500 * MIB, false) }.unwrap();
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
                 10485760, 5242880, 10485760, 655360, 0,
@@ -2257,7 +2243,7 @@ mod tests_pool {
                 let mut categories = original;
                 let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
                 // SAFETY: isolated live counters and category array.
-                assert_eq!(unsafe { scale_categories(&title, target) }, None);
+                assert_eq!(unsafe { scale_categories(&title, target, false) }, None);
                 assert_eq!(categories, original);
                 assert_eq!(t.budget(), native);
             });

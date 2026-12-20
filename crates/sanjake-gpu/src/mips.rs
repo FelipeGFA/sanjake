@@ -1943,7 +1943,8 @@ struct Stored {
     /// The handles that show it and the open changes that took it; none:
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
-    since: u64,
+    since: (u64, u64),
+    reused: bool,
     bytes: u64,
     /// The frame it was last kept at (`KeepRecent`).
     kept_frame: u64,
@@ -1956,8 +1957,10 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// Eviction order by retention deadline, then insertion order within a frame.
+    kept: BTreeMap<(u64, u64), Name>,
+    history: DropHistory,
+    guarding: bool,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1972,6 +1975,39 @@ struct Store {
     keep: Option<KeepRecent>,
     /// The card's use is at the hold's hard line: nothing is held back.
     emergency: bool,
+}
+
+// Bogdy 2.7 remembers names, never resources, after eviction.
+#[derive(Default)]
+struct DropHistory {
+    names: HashSet<Name>,
+    order: VecDeque<Name>,
+}
+
+impl DropHistory {
+    const LIMIT: usize = 16_384;
+
+    fn remember(&mut self, name: Name) {
+        if self.names.insert(name) {
+            self.order.push_back(name);
+            if self.order.len() > Self::LIMIT && let Some(old) = self.order.pop_front() {
+                self.names.remove(&old);
+            }
+        }
+    }
+}
+
+fn eviction_key(frame: u64, tick: u64, reused: bool) -> (u64, u64) {
+    (if reused { frame.saturating_add(3600) } else { frame }, tick)
+}
+
+// Bogdy 2.5 guard: hysteresis avoids flipping state at the threshold.
+fn vram_guard(active: bool, used: u64, budget: u64) -> bool {
+    if budget == 0 {
+        return active;
+    }
+    let pct = u128::from(used) * 100 / u128::from(budget);
+    if active { pct >= 85 } else { pct > 90 }
 }
 
 impl Store {
@@ -1998,6 +2034,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            s.reused = true;
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2021,7 +2058,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, hashes });
+        let reused = self.history.names.contains(&name);
+        self.by_name.insert(name, Stored {
+            hosted: hosted.clone(), key, users: 1, since: (0, 0), reused, bytes: 0, kept_frame: 0, hashes,
+        });
         true
     }
 
@@ -2045,8 +2085,10 @@ impl Store {
             return;
         }
         self.tick += 1;
-        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
-        self.kept.insert(self.tick, name);
+        s.kept_frame = crate::frame::current();
+        s.bytes = bytes;
+        s.since = eviction_key(s.kept_frame, self.tick, s.reused);
+        self.kept.insert(s.since, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -2077,9 +2119,19 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
         self.keep = keep_recent_for(f.budget);
+        self.limit = kept_limit(f.target(), kept_cap());
         self.emergency = self.keep.is_some_and(|k| k.emergency(f.used, f.budget));
+        if crate::host_is_amd() {
+            self.guarding = vram_guard(self.guarding, f.used, f.budget);
+            if self.guarding {
+                self.limit = self.limit.min(256 << 20);
+                self.emergency = true;
+            } else if let Some(k) = self.keep {
+                // Recent textures may reach the floor but never override an explicit cap.
+                self.limit = kept_cap().unwrap_or(self.limit.max(k.floor));
+            }
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2096,7 +2148,7 @@ impl Store {
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_unheld(frame).is_none() {
+            if self.drop_oldest(frame).is_none() {
                 break;
             }
         }
@@ -2114,14 +2166,12 @@ impl Store {
         self.drop_oldest(frame)
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
         let keep = self.keep.filter(|_| !self.emergency);
-        let picked: Vec<u64> = self
+        let picked: Vec<_> = self
             .kept
             .iter()
             .filter(|(_, name)| {
@@ -2151,6 +2201,7 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        self.history.remember(name);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -2167,8 +2218,8 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
 }
 
 /// The budget from which the kept-mip hold is on without being asked:
-/// 12 GB cards (victory-bogdy V2.3 `BOGDY_TEX_KEEP_RECENT`).
-const KEEP_DEFAULT_BUDGET: u64 = 12 << 30;
+/// Include 8 GiB Radeon cards even as their process budget falls in play.
+const KEEP_DEFAULT_BUDGET: u64 = 5 << 30;
 
 /// Recent kept textures and a floor held back from the kept-mip trims so a
 /// drive does not drop what it just streamed; `SANJAKE_TEX_KEEP_RECENT`
@@ -3907,6 +3958,39 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
+    use super::{DropHistory, Name, eviction_key, vram_guard};
+
+    #[test]
+    fn reused_mips_leave_after_cold_mips_and_the_bonus_expires() {
+        let reused = eviction_key(1, 1, true);
+        assert!(eviction_key(2, 2, false) < reused);
+        assert!(eviction_key(3601, 3, false) > reused);
+        assert!(eviction_key(1, 1, false) < eviction_key(1, 2, false));
+    }
+
+    #[test]
+    fn eviction_history_is_bounded_and_does_not_duplicate_names() {
+        let mut history = DropHistory::default();
+        let name = |index| Name { path: 1, index, first: 0 };
+        for i in 0..=DropHistory::LIMIT as u32 {
+            history.remember(name(i));
+            history.remember(name(i));
+        }
+        assert_eq!(history.names.len(), DropHistory::LIMIT);
+        assert_eq!(history.order.len(), DropHistory::LIMIT);
+        assert!(!history.names.contains(&name(0)));
+        assert!(history.names.contains(&name(1)));
+    }
+
+    #[test]
+    fn guard_requires_recovery_before_releasing_the_cap() {
+        assert!(!vram_guard(false, 90, 100));
+        assert!(vram_guard(false, 91, 100));
+        assert!(vram_guard(true, 85, 100));
+        assert!(!vram_guard(true, 84, 100));
+        assert!(vram_guard(true, 0, 0));
+    }
+
     use super::{KeepRecent, compaction_pressure, kept_limit, parse_keep_recent};
 
     #[test]
@@ -3919,7 +4003,7 @@ mod kept_limit_tests {
             KeepRecent { recent_frames: 600, floor: 64 << 20, emergency_pct: 95, min_budget: 0 }
         );
         let automatic = parse_keep_recent(None, None).expect("default on at big budgets");
-        assert_eq!(automatic.min_budget, 12 << 30);
+        assert_eq!(automatic.min_budget, 5 << 30);
         assert_eq!(automatic.recent_frames, 600);
         assert_eq!(automatic.floor, 512 << 20);
         // Recent or under the floor holds; at the hard line nothing holds.

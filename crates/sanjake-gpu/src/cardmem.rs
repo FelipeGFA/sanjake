@@ -281,7 +281,7 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 0             |
-/// | 4     | 2               | 2      | 0             |
+/// | 4     | 2               | 1      | 0             |
 /// (LarpCity PR #5691.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     // A pressure spike can outlast the drive if the title never revisits this texture.
@@ -293,8 +293,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
-        3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        // Leave an intermediate mip loaded before a texture enters the nearest band.
+        _ => 1 + u32::from(far),
     }
 }
 
@@ -607,9 +607,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget ([`placement_cap`]). Copies are made as
+/// under the placement limit ([`placement_cap`]). Copies are made as
 /// the world loads, before its textures and targets are on the card: the
-/// fifth is theirs.
+/// unused share is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn try_place<T>(bytes: u64, create: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -646,14 +646,17 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
-/// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
+/// Copies can use up to 80% of the budget on large cards, or 60% less [`UPSCALER_ROOM`] on a card under
 /// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
 /// past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if budget >= SHARE_UNDER {
+        return budget / 10 * 8;
+    }
+    // The native streaming pool can fill after these optional copies have already been placed.
+    let cap = budget / 10 * 6;
+    if upscaler { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -800,11 +803,11 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
+        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 6);
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 3 * GIB };
+        assert_eq!(placement_room_since(f, 0, true), upscaled - 3 * GIB);
+        assert_eq!(placement_room_since(f, 0, false), plain - 3 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
@@ -848,7 +851,7 @@ mod tests {
         }
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 1, 0]);
     }
 
     #[test]

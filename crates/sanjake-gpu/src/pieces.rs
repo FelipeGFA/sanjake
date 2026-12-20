@@ -417,7 +417,8 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                // Smaller mappings release gaps between live pieces on VRAM-constrained cards.
+                if crate::cardmem::tight_budget() { 1 << 20 } else { CHUNK },
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

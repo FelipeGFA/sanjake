@@ -97,6 +97,18 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+fn exposure_flags(flags: u32, fsr: Option<&str>) -> u32 {
+    if fsr.is_some_and(|v| v.starts_with("4.")) { flags & !AUTO_EXPOSURE } else { flags }
+}
+
+#[test]
+fn only_change_auto_exposure_on_fsr4() {
+    assert_eq!(exposure_flags(0x29, Some("4.1.2")), 0x09);
+    assert_eq!(exposure_flags(0x29, None), 0x29);
+    assert_eq!(exposure_flags(0x29, Some("3.1.6")), 0x29);
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -234,6 +246,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut selected = None;
     let mut override_desc = std::env::var("SANJAKE_FSR_VERSION")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -244,6 +257,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                 .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
                 .map(|(id, name)| {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (SANJAKE_FSR_VERSION)");
+                    selected = Some(name);
                     ffx::OverrideVersion {
                         header: Header::new(ffx::OVERRIDE_VERSION),
                         version_id: id,
@@ -258,9 +272,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     } else if let Some(ref mut ov) = override_desc {
         backend.header.next = &mut ov.header;
     }
+    let selected = selected.or_else(|| ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1));
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags: exposure_flags(title.flags, selected.as_deref()),
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -284,7 +299,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),

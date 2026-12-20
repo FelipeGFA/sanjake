@@ -228,7 +228,7 @@ function confirmModal({ title, message, lines = [], confirmLabel = 'Aplicar', ca
     if (lines.length) {
       const ul = h('ul', { class: 'modal-list' });
       for (const line of lines) ul.append(h('li', null, line));
-      body.append(h('details', null, h('summary', null, t('Ver alterações (') + lines.length + ')'), ul));
+      body.append(h('section', { class: 'expanded' }, h('h3', null, tr('Alterações (', 'Changes (') + lines.length + ')'), ul));
     }
     const foot = h('div', { class: 'modal-foot' });
     if (!cancelHidden) foot.append(h('button', { class: 'btn ghost', onclick: () => close(false) }, cancelLabel));
@@ -680,7 +680,14 @@ function updateFooter() {
   else { text = state.status?.sanjakeExe ? 'Escolha a pasta do jogo' : 'Instalação incompleta'; dotCls = 'bad'; }
   statusEl.textContent = t(text);
   dot.className = 'dot ' + dotCls;
-  folder.textContent = t(dirty ? 'Salvamento automático pendente' : 'As alterações são salvas automaticamente.');
+  const up = getUpscaler();
+  const mode = t(labelFor('upscaler_mode', getUpscalerMode())).split(' (')[0];
+  const fg = readFrameGen();
+  const resolution = getSetting('resolution', 'default');
+  const parts = [consoleLabel(state.console), t(labelFor('resolution', resolution)),
+    up === 'off' ? tr('Upscaling do jogo', 'Game upscaling') : (up === 'default' ? 'Auto' : up.toUpperCase()) + ' · ' + mode];
+  if (fg !== 'off') parts.push('Frame Gen ' + (SPECIAL_LABELS.frame_gen_ui[fg] || fg).split(' (')[0]);
+  folder.textContent = parts.join('  •  ');
   folder.title = state.gameDir || '';
 }
 
@@ -706,6 +713,21 @@ function isReady() {
 // ---------- Controls ----------
 function spacer() { return h('div'); }
 
+function updateModeSizes(select) {
+  const resolution = getSetting('resolution', 'default');
+  const [width, height] = resolution.split('x').map(Number);
+  const scales = { default: 0.5, native: 1, 'ultra quality': 0.77, quality: 2 / 3, balanced: 0.58, performance: 0.5, 'ultra performance': 1 / 3 };
+  for (const option of select.options) {
+    const label = t(labelFor('upscaler_mode', option.value));
+    const scale = Math.fround(scales[option.value]);
+    // Match dlss::render_size for FSR and DLSS, including the output grid limit.
+    const side = n => 16 * Math.max(1, Math.min(Math.floor(n / 16), Math.round(n * scale / 16)));
+    option.textContent = width && height && scale
+      ? label.split(' (')[0] + ' · ' + side(width) + ' × ' + side(height)
+      : label;
+  }
+}
+
 function selectControl(key, values, current, onChange, width) {
   const sel = h('select', { onchange: (e) => onChange(e.target.value) });
   const all = [...values];
@@ -714,6 +736,11 @@ function selectControl(key, values, current, onChange, width) {
     const o = h('option', { value: v, selected: v === current }, labelFor(key, v, values));
     sel.append(o);
   }
+  if (key === 'upscaler_mode') updateModeSizes(sel);
+  if (key === 'resolution') sel.addEventListener('change', () => {
+    const modes = document.querySelector('[data-key="upscaler_mode"] select');
+    if (modes) updateModeSizes(modes);
+  });
   const wrap = h('span', { class: 'select-wrap' }, sel);
   if (width) wrap.style.minWidth = width;
   return wrap;
@@ -920,9 +947,6 @@ function folderInput(value, placeholder, onPick, onType) {
 // ---------- Pages ----------
 function renderPage() {
   const content = document.getElementById('pageContent');
-  const openSections = new Set([...content.querySelectorAll('details[open] > summary')].map(item => item.textContent));
-  const retainSections = content.dataset.page === currentPage;
-  content.dataset.page = currentPage;
   clear(content);
   pageSearch = '';
   if (SETTINGS.some(([id]) => id === currentPage)) {
@@ -940,9 +964,6 @@ function renderPage() {
   else if (currentPage === 'shaders') renderShaders(content);
   else if (currentPage === 'controls') renderControls(content);
   else renderTools(content);
-  if (retainSections) {
-    for (const item of content.querySelectorAll('details')) item.open = openSections.has(item.querySelector('summary').textContent);
-  }
   updatePlayButton();
   updateFooter();
 }
@@ -1145,6 +1166,11 @@ function renderOverview(content) {
       ),
     ));
   }
+  const quick = h('section', { class: 'section quick-settings', 'aria-label': tr('Ajustes rápidos', 'Quick settings') });
+  displayRows(quick);
+  upscalingRows(quick);
+  frameGenerationRow(quick);
+  content.append(quick);
   const shortcuts = [
     ['wand', 'Ajustar para este PC', 'Veja a sugestão antes de aplicar.', recommendNow],
     ['balance', 'Escolher um perfil', 'Priorize fluidez ou qualidade visual.', () => setPage('profiles')],
@@ -1197,7 +1223,7 @@ function renderProfiles(content) {
   ]) {
     grid2.append(profileCard(p[0], p[1], p[2]));
   }
-  sec.append(h('details', null, h('summary', null, 'Outros perfis'), grid2));
+  sec.append(h('section', { class: 'expanded' }, h('h3', null, 'Outros perfis'), grid2));
   content.append(sec);
 
 }
@@ -1430,7 +1456,7 @@ function renderStatus(content) {
   grid.append(h('div', { class: 'status-card' }, h('span', { class: 'status-left' }, h('span', { class: 'dot ok' }), h('span', { class: 'status-name' }, 'Cache de shaders')), cacheEl));
   if (hwd.driverMonthYear) grid.append(statusCard('Driver da placa', hwd.driverOld ? 'warn' : 'ok', `${hwd.driverVersion || ''} (${hwd.driverMonthYear})${hwd.driverOld ? t(' · desatualizado') : ''}`, hwd.driverOld ? 'Atualize o driver para evitar crashes e texturas pretas.' : ''));
   if (hwd.gpu) grid.prepend(statusCard('Placa de vídeo', 'ok', hwd.gpu));
-  stSec.append(h('details', { open: !isReady() || !st.xess }, h('summary', null, 'Verificar instalação e componentes'), grid));
+  stSec.append(h('section', { class: 'expanded' }, h('h3', null, 'Verificar instalação e componentes'), grid));
   content.append(stSec);
 
   if (cacheBytes == null) {
@@ -1522,11 +1548,7 @@ function folderCard() {
   return card;
 }
 
-function renderGame(content) {
-  content.append(folderCard());
-  const sec = h('section', { class: 'section' });
-  sec.append(sectionTitle('Jogo', 'Ajuste a tela, o idioma e como você quer jogar.'));
-  const list = h('div');
+function displayRows(list) {
   list.append(customRow({
     key: 'console', label: 'Console', hint: 'A opção Series S usa menos recursos. A Series X prioriza a qualidade visual.',
     control: segmentedControl(['x', 's'], ['Xbox Series X', 'Xbox Series S'], state.console, (v) => mutate(() => { state.console = v; })),
@@ -1535,6 +1557,32 @@ function renderGame(content) {
     key: 'resolution', label: 'Resolução', hint: 'Define o tamanho da imagem enviada à tela. Se o jogo ficar lento, experimente uma resolução menor.',
     control: selectControl('resolution', resolutionChoices(), getSetting('resolution', 'default'), (v) => mutate(() => setSettingRaw('resolution', v))),
   }));
+}
+
+function upscalingRows(list) {
+  list.append(customRow({
+    key: 'upscaler', label: tr('Upscaling (reconstrução)', 'Upscaling'), hint: 'Escolhe quem reconstrói a imagem. FSR e DLSS substituem o método interno do jogo.',
+    control: selectControl('upscaler', ['default', 'fsr', 'dlss', 'off'], getUpscaler(), (v) => mutate(() => setSettingRaw('upscaler', v))),
+  }));
+  list.append(customRow({
+    key: 'upscaler_mode', label: 'Qualidade de imagem', hint: 'Define a resolução interna do FSR ou DLSS. Nativa usa 100% de cada dimensão, Qualidade cerca de 67%, Equilibrado 58% e Desempenho 50%.',
+    control: selectControl('upscaler_mode', ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], getUpscalerMode(), (v) => mutate(() => applyUpscalerMode(v))),
+  }));
+}
+
+function frameGenerationRow(list) {
+  list.append(customRow({
+    key: 'frame_generation', label: 'Geração de quadros', hint: 'Insere quadros entre os renderizados. Requer FSR ou DLSS como reconstrutor. O XeSS baixa os componentes da Intel no primeiro uso.',
+    control: frameGenControl(),
+  }));
+}
+
+function renderGame(content) {
+  content.append(folderCard());
+  const sec = h('section', { class: 'section' });
+  sec.append(sectionTitle('Jogo', 'Ajuste a tela, o idioma e como você quer jogar.'));
+  const list = h('div');
+  displayRows(list);
   list.append(customRow({
     key: 'window_mode', label: 'Modo de janela', hint: 'Alterna entre janela, tela cheia sem bordas e tela cheia. Alt+Enter também alterna durante o jogo.',
     control: segmentedControl(['windowed', 'borderless', 'fullscreen'], ['Janela', 'Sem bordas', 'Tela cheia'], getWindowMode(), (v) => mutate(() => applyWindowMode(v))),
@@ -1561,22 +1609,12 @@ function renderGame(content) {
     key: 'frame_rate', label: 'Limite de quadros por segundo', hint: 'Escolha 60 para movimentos mais suaves ou 30 para exigir menos do computador.',
     control: rateControl(false),
   }));
-  list.append(customRow({
-    key: 'upscaler', label: 'Reconstrução da imagem', hint: 'Escolhe quem reconstrói a imagem. FSR e DLSS substituem o método interno do jogo.',
-    control: selectControl('upscaler', ['default', 'fsr', 'dlss', 'off'], getUpscaler(), (v) => mutate(() => setSettingRaw('upscaler', v))),
-  }));
-  list.append(customRow({
-    key: 'upscaler_mode', label: 'Qualidade de imagem', hint: 'Define a resolução interna do FSR ou DLSS. Nativa usa 100% de cada dimensão, Qualidade cerca de 67%, Equilibrado 58% e Desempenho 50%.',
-    control: selectControl('upscaler_mode', ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], getUpscalerMode(), (v) => mutate(() => applyUpscalerMode(v))),
-  }));
+  upscalingRows(list);
   list.append(customRow({
     key: 'upscaler_sharpening', label: 'Nitidez', hint: 'Realça as bordas depois de ampliar a imagem com FSR ou DLSS.',
     control: selectControl('upscaler_sharpening', sharpeningChoices(), getSharpening(), (v) => mutate(() => setSettingRaw('upscaler_sharpening', v))),
   }));
-  list.append(customRow({
-    key: 'frame_generation', label: 'Geração de quadros', hint: 'Insere quadros entre os renderizados. Requer FSR ou DLSS como reconstrutor. O XeSS baixa os componentes da Intel no primeiro uso.',
-    control: frameGenControl(),
-  }));
+  frameGenerationRow(list);
   list.append(customRow({
     key: 'fg_backend', label: 'Backend da geração DLSS', hint: 'O do sanjake (NGX) ou o NVIDIA Streamline. Precisa da geração de quadros DLSS; vale na próxima abertura.',
     control: selectControl('fg_backend', ['default', 'ngx', 'streamline'], opt('fg_backend', 'ngx'), (v) => mutate(() => setOptionRaw('fg_backend', v))),
@@ -1605,7 +1643,7 @@ function renderGame(content) {
   }));
   const skipDef = maps.labelByKey.skip_intro;
   if (skipDef) list.append(defRow(skipDef, 'runtime'));
-  const extra = h('details', null, h('summary', null, 'Mais opções de imagem e desempenho'));
+  const extra = h('section', { class: 'expanded' }, h('h3', null, 'Mais opções de imagem e desempenho'));
   for (const row of [...list.children]) {
     if (['console','upscaler','upscaler_mode','upscaler_sharpening','fg_backend','frame_generation','low_latency','texture_detail'].includes(row.dataset.key)) extra.append(row);
   }
@@ -1632,7 +1670,7 @@ function renderGame(content) {
     control: h('div', { class: 'field-stack', style: 'width:340px;max-width:100%' }, ownedInput),
   }));
   storeSec.append(storeList);
-  content.append(h('details', null, h('summary', null, 'Edições e complementos'), storeSec));
+  content.append(h('section', { class: 'expanded' }, h('h3', null, 'Edições e complementos'), storeSec));
 }
 
 function renderDefsSection(content, defs, kind, searchKey) {
@@ -2195,7 +2233,7 @@ function renderTools(content) {
   prefsSec.append(prefList);
   for (const [name, section] of [['Arquivos salvos e preferências', prefsSec], ['Pastas, registros e espaço em disco', diag],
     ['Painel de desempenho (F9)', panelSec], ['Teste de desempenho', bench], ['Modificações do jogo', modsSec]]) {
-    content.append(h('details', { open: section === prefsSec }, h('summary', null, name), section));
+    content.append(h('section', { class: 'expanded' }, h('h3', null, name), section));
   }
 }
 

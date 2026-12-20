@@ -75,7 +75,7 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = default` (auto ≈1700–2000 on 6 GB; do **not** set it lower) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 > [!WARNING]
-> **Don't slash `stream_budget` on small cards.** Left at `default`, the title keeps its own streaming budget (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`). On cards with less than 10 GiB of dedicated VRAM, sanjake lowers it automatically to a third of the card's memory (or of the process's current card budget, whichever is smaller), and `play.log` says so: `streamed memory: the title's pool budget lowered from N MB to M MB`. A manual value far below that starves streaming. Textures and models stay low-detail, missing, or pop in late. To save VRAM on a 6 GB card, lower **Texture Detail** in `F10`, leave `kept_mips_mb = default` (a tiny value like `16` disables the kept-mip cache), and close other GPU-heavy apps instead.
+> **Keep room for required loads.** The default keeps the native streaming pool available while `stream_budget` scales texture and geometry categories. On cards under 10 GiB the automatic category target is a third of the smaller of dedicated memory and process budget. Series S on 7–8 GiB Radeon cards uses 2500 MiB when the process budget is at least 6656 MiB. Check `pool_mb`, `category_target_mb` and `budget_refusals_total` in the log. The total pool and the GPU memory budget are separate.
 
 #### RX 6600 (8 GB) on Linux with Proton and Mesa RADV
 

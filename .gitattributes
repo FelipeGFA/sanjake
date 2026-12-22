@@ -2,6 +2,8 @@
 # Keep cache keys stable across Git checkout settings.
 crates/sanjake-shader/src/**/*.rs text eol=lf
 crates/sanjake-gpu/src/shader_cache.rs text eol=lf
+# The BCPack store hashes its frozen decoder source verbatim.
+crates/sanjake-formats/src/bcpack/bcpack.rs text eol=lf
 # AMD's SDK sources are CRLF: the patch applies to them byte for byte.
 patches/*.patch -text
 # The patched sources tools/vendor-ffx-fg-sources.ps1 writes: kept as written.

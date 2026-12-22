@@ -720,6 +720,25 @@ pub(crate) enum Path {
     BySize,
 }
 
+fn retain_current(
+    held: &mut BTreeMap<usize, (u64, Vec<(usize, usize)>)>,
+    from: usize,
+    to: usize,
+    finals: &[Arc<Final>],
+) {
+    // BTreeMap::retain and overlapping() both visit starts in ascending order.
+    let mut current = finals.iter().peekable();
+    held.retain(|&start, (generation, _)| {
+        if start < from || start >= to {
+            return true;
+        }
+        while current.peek().is_some_and(|f| f.start < start) {
+            current.next();
+        }
+        current.peek().is_some_and(|f| f.start == start && f.generation == *generation)
+    });
+}
+
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
 /// go: the parts of final ranges the copy does not hold at their current
 /// generation are copied with `copy` (from title memory into the copy,
@@ -750,11 +769,7 @@ pub(crate) fn refresh(
     let mut skipped = [0usize; CLASSES];
     {
         let mut h = held.lock();
-        // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        retain_current(&mut h, from, to, &finals);
         let mut at = from;
         for f in &finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
@@ -1162,6 +1177,22 @@ mod tests {
             #[cfg(feature = "diagnostics")]
             check: Default::default(),
         })
+    }
+
+    #[test]
+    fn retained_generations_match_full_search() {
+        let finals: Vec<_> = (0..64).step_by(3).map(|i| make_final(Class::Streamed, i, i + 1, i, 2)).collect();
+        for (from, to) in [(0, 64), (5, 42), (6, 6), (60, 80)] {
+            let mut held: BTreeMap<_, _> = (0..70).filter(|i| i % 5 != 0)
+                .map(|i| (i, (i as u64 % 4, vec![(i, i + 1)]))).collect();
+            let mut expected = held.clone();
+            expected.retain(|&start, (generation, _)| {
+                !(from <= start && start < to)
+                    || finals.iter().any(|f| f.start == start && f.generation == *generation)
+            });
+            retain_current(&mut held, from, to, &finals);
+            assert_eq!(held, expected);
+        }
     }
 
     #[test]

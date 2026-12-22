@@ -1076,6 +1076,61 @@ struct PostBuild {
     data: *mut u8,
 }
 
+// Each list owns its transitions. Structures may retain older post-build pages
+// after a reset, so a new recording never rewinds a page.
+#[derive(Default)]
+pub(crate) struct ListBuffers {
+    post: Option<Arc<PostBuild>>,
+    next: u32,
+    scratch: Option<(u64, ID3D12Resource)>,
+}
+
+const POST_WORDS: u32 = (64 << 10) / 8;
+const SCRATCH_BATCH: u64 = 16 << 20;
+
+fn post_range(next: u32, count: u32) -> Option<u32> {
+    next.checked_add(count).filter(|&end| end <= POST_WORDS)
+}
+
+impl ListBuffers {
+    fn reserve_post(&mut self, count: u32) -> Option<(Arc<PostBuild>, u32)> {
+        if count > POST_WORDS {
+            return post_build(count).map(|page| (page, 0));
+        }
+        if let Some(page) = &self.post
+            && let Some(end) = post_range(self.next, count)
+        {
+            let start = self.next;
+            self.next = end;
+            return Some((page.clone(), start));
+        }
+        let page = post_build(POST_WORDS)?;
+        self.post = Some(page.clone());
+        self.next = count;
+        Some((page, 0))
+    }
+
+    fn scratch(&mut self, size: u64) -> Option<ID3D12Resource> {
+        if let Some((cap, buffer)) = &self.scratch
+            && *cap >= size
+        {
+            return Some(buffer.clone());
+        }
+        let buffer = brief_buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+        self.scratch = Some((size, buffer.clone()));
+        Some(buffer)
+    }
+}
+
+// BuildBatch inserts the UAV barrier on an overlapping scratch address.
+fn scratch_offset(cursor: &mut u64, peak: &mut u64, need: u64) -> u64 {
+    let bytes = need.max(1).next_multiple_of(256);
+    let start = if cursor.saturating_add(bytes) > SCRATCH_BATCH { 0 } else { *cursor };
+    *cursor = start + bytes;
+    *peak = (*peak).max(*cursor);
+    start
+}
+
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
@@ -3901,6 +3956,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
+    let mut scratch_cursor = 0;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure given its compacted size
@@ -3919,7 +3975,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         sized
     };
-    let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
+    let (post, first_slot) = if sized > 0 {
+        l.rt_buffers.lock().unwrap_or_else(|e| e.into_inner()).reserve_post(sized)
+            .map_or((None, 0), |(page, at)| (Some(page), at))
+    } else {
+        (None, 0)
+    };
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
@@ -4036,11 +4097,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     continue;
                 }
                 Some((at, _)) => Ok(at),
-                None => {
-                    let at = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
-                    Err(at)
-                }
+                None => Err(scratch_offset(&mut scratch_cursor, &mut scratch_len, need)),
             };
             // Record the structure's size independently of its reusable backing capacity.
             let size = if updating {
@@ -4097,7 +4154,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // Its compacted size's qword.
             let slot = post.as_ref().filter(|_| compactable).map(|p| {
                 slots += 1;
-                (p.clone(), slots - 1)
+                (p.clone(), first_slot + (slots - 1))
             });
             let at = slot.as_ref().map(|s| s.1);
             if job.top {
@@ -4222,7 +4279,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = brief_buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = l.rt_buffers.lock().unwrap_or_else(|e| e.into_inner()).scratch(scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -4325,6 +4382,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
+    if let Some(p) = &post {
+        // SAFETY: the list holds the page and has recorded all copies from this batch.
+        unsafe {
+            l.list.ResourceBarrier(&[transition(&p.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+    }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -4432,6 +4495,27 @@ mod uav_barrier_tests {
 
 #[cfg(test)]
 mod build_batch_tests {
+    #[test]
+    fn post_page_never_wraps_live_slots() {
+        use super::{POST_WORDS, post_range};
+        assert_eq!(post_range(3, 5), Some(8));
+        assert_eq!(post_range(1, POST_WORDS - 1), Some(POST_WORDS));
+        assert_eq!(post_range(POST_WORDS, 1), None);
+        assert_eq!(post_range(1, u32::MAX), None);
+    }
+
+    #[test]
+    fn scratch_wrap_orders_reuse_and_accepts_large_builds() {
+        use super::{SCRATCH_BATCH, scratch_offset};
+        let (mut cursor, mut peak) = (0, 0);
+        let mut batch = BuildBatch::default();
+        for (i, need) in [1, SCRATCH_BATCH - 256, 257, SCRATCH_BATCH + 1].into_iter().enumerate() {
+            let at = scratch_offset(&mut cursor, &mut peak, need);
+            assert_eq!(at, [0, 256, 0, 0][i]);
+            assert_eq!(batch.push(false, i as u64, 1, at, need), i >= 2);
+        }
+        assert_eq!(peak, SCRATCH_BATCH + 256);
+    }
     use super::{
         BuildBatch, InstanceBatch, InstanceWait, changed_position_views, instance_table, ordered_scratch_addresses, scratch_range,
     };
@@ -4503,7 +4587,8 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
-fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
+fn post_build(qwords: u32) -> Option<Arc<PostBuild>> {
+    let qwords = u64::from(qwords);
     let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None

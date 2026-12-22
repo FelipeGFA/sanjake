@@ -42,7 +42,7 @@ struct Queue {
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
-enum Held {
+enum Held<T = crate::list::Detached> {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
@@ -52,7 +52,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<T>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
 }
@@ -411,6 +411,55 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+fn coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SANJAKE_QUEUE_COALESCE").as_deref() == Ok("1"))
+}
+
+// Fence waits and signals are hard boundaries, even at forced presents.
+// Only consume memory waits already satisfied on the CPU. Leave any wait
+// requiring an in-flight write or a settle to the regular drain, so probing
+// cannot change fence dependencies or double-count a late wait.
+// T lets tests exercise the same drain with numbered lists and no GPU.
+fn coalesce_runs<T>(
+    held: &mut VecDeque<Held<T>>,
+    lists: &mut Vec<T>,
+    order: &mut Vec<usize>,
+    after: [u64; 2],
+    queue: usize,
+    completed: impl FnOnce(usize) -> u64,
+    mut met: impl FnMut(&crate::list::ValueWait) -> bool,
+    blocked: impl Fn(&[T], &[T]) -> bool,
+) {
+    const MAX_LISTS: usize = 32;
+    if !matches!(held.front(), Some(Held::Run(..) | Held::Value(_))) {
+        return;
+    }
+    let other = crate::queues::other(queue);
+    let done = completed(other);
+    if done == u64::MAX {
+        return; // Device removed.
+    }
+    loop {
+        let waits = held.iter().take_while(|item| matches!(item, Held::Value(_))).count();
+        let Some(Held::Run(next, indices, required)) = held.get(waits) else { break };
+        if required[other] > after[other].max(done)
+            || indices.is_empty()
+            || order.len() + indices.len() > MAX_LISTS
+            || lists.len() + next.len() > MAX_LISTS
+            || !held.iter().take(waits).all(|item| matches!(item, Held::Value(wait) if met(wait)))
+            || blocked(lists, next)
+        {
+            break;
+        }
+        held.drain(..waits);
+        let Some(Held::Run(next, indices, _)) = held.pop_front() else { unreachable!() };
+        let base = lists.len();
+        lists.extend(next);
+        order.extend(indices.into_iter().map(|i| base + i));
+    }
+}
+
 fn drain_held(presenting: Option<usize>) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -501,7 +550,24 @@ fn drain_held(presenting: Option<usize>) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let to = crate::queues::for_kind(kind);
+                            let (mut lists, mut order) = (lists, order);
+                            if !force && !cfg!(feature = "diagnostics") && coalesce_enabled() {
+                                coalesce_runs(
+                                    &mut held,
+                                    &mut lists,
+                                    &mut order,
+                                    after,
+                                    to,
+                                    |other| host.completed_fence(other),
+                                    crate::list::ValueWait::met,
+                                    |earlier, next| crate::host::coalesce_blocked(
+                                        earlier.iter().map(crate::list::Detached::host),
+                                        next.iter().map(crate::list::Detached::host),
+                                    ),
+                                );
+                            }
+                            host.execute_late(lists, order, to, after);
                         } else {
                             let _ = after;
                             let ran = {
@@ -1344,3 +1410,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[test]
+fn coalescing_respects_queue_dependencies() {
+    let mut held = VecDeque::from([Held::Run(vec![2], vec![0], [0; 2]), Held::Run(vec![3], vec![0], [7; 2])]);
+    let (mut lists, mut order) = (vec![1], vec![0]);
+    coalesce_runs(&mut held, &mut lists, &mut order, [0; 2], crate::queues::GRAPHICS, |_| 0, |_| true, |_, _| false);
+    assert_eq!((lists, order, held.len()), (vec![1, 2], vec![0, 1], 1));
+}

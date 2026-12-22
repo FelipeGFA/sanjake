@@ -6979,7 +6979,7 @@ impl State {
                 && built.list == list.id()
                 && built.live == self.live.serial()
                 && built.heap == heap_key
-                && built.counts.moved == now.moved;
+                && (built.counts.moved == now.moved || keep_transient());
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -7021,6 +7021,13 @@ impl State {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if from_before && prefetch_staged()
+                    && let Some(&words) = built.records.get(i + 3)
+                    && let Some(crate::descriptor::DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words)
+                {
+                    crate::descriptor::stage::prefetch_entry(&r);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -7028,7 +7035,9 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record != [0; 4] && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record != [0; 4] && built.records[i] == record
+                    && (built.counts.moved == now.moved || staged_still_valid(record, built.words[k as usize])))
+                    .then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -8204,21 +8213,21 @@ impl State {
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. Report the failing stage if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("pipeline explicitly skipped");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err("BVH builder pipeline");
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -8226,16 +8235,19 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Ok(());
         }
         #[cfg(feature = "diagnostics")]
-        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+        let why = |what: &'static str| {
+            crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+            what
+        };
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = |what: &'static str| what;
         let Some(p) = crate::pipeline::host_pipeline_in_full(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("host pipeline unavailable");
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -8267,23 +8279,22 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Err("pipeline kind or topology mismatch");
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            return false;
+            return Err(why("arguments outside title buffers"));
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
-                    return false;
+                    return Err(why("count outside title buffers"));
                 }
             },
             None => None,
@@ -8297,8 +8308,7 @@ impl State {
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
-            why("unaligned host argument or count offset");
-            return false;
+            return Err(why("unaligned host argument or count offset"));
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -8374,8 +8384,7 @@ impl State {
                 Some((None, offset, kind, stride))
             };
             let Some((clamped, at, exec_kind, exec_stride)) = resolved else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return Err(why("not bounded (no clamp, or arguments not 4-byte aligned)"));
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -8398,15 +8407,13 @@ impl State {
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
-            why("no host signature");
-            return false;
+            return Err(why("no host signature"));
         }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
             let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
-                why("no host signature");
-                return false;
+                return Err(why("no host signature"));
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
@@ -8417,8 +8424,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            why("prepare failed");
-            return false;
+            return Err(why("prepare failed"));
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
@@ -8495,7 +8501,11 @@ impl State {
         } else {
             inc_drawn();
         }
-        true
+        Ok(())
+    }
+
+    pub(crate) fn indirect_pipeline(&self) -> This {
+        self.pipeline as This
     }
 }
 
@@ -9786,4 +9796,27 @@ mod lasts_tests {
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
     }
+}
+
+fn keep_transient() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("SANJAKE_TRANSIENT_KEEP_ON_STREAM", "revalidate transient descriptors"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn prefetch_staged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::env_default_on("SANJAKE_STAND_PREFETCH", "prefetch staged descriptors"))
+}
+
+fn staged_still_valid(words: [u64; 4], slot: u32) -> bool {
+    crate::descriptor::stage::numbered(slot).is_some()
+        && matches!(crate::descriptor::record_from_words(words),
+            Some(crate::descriptor::DecodedRecord::Staged(r))
+                if crate::descriptor::stage::quick(&r).is_some_and(|q| q.index == slot))
+}
+
+#[test]
+fn empty_record_cannot_survive_streaming() {
+    assert!(!staged_still_valid([0; 4], u32::MAX));
 }

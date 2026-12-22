@@ -76,6 +76,7 @@ pub mod capture;
 pub mod console;
 pub mod antilag;
 pub mod copyback;
+mod copyheaps;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -160,9 +161,10 @@ mod writers;
 
 pub use host::{
     alt_enter, ask_borderless, ask_display_mode, borderless_status, display_mode_status, on_background_thread,
-    on_every_report, on_failure, on_frame_thread, on_report, on_window_input, set_frame_threads, window_input,
+    hitch_threshold_us, note_subrender_wait, on_every_report, on_failure, on_frame_thread, on_report, on_window_input,
+    set_frame_threads, window_input,
 };
-pub use hostmem::title_wc_heap;
+pub use hostmem::{commit_tight, title_wc_heap};
 /// Whether the selected host adapter is AMD.
 pub fn host_is_amd() -> bool {
     host::host().is_some_and(|h| h.is_amd())

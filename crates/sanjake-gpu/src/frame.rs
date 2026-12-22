@@ -24,10 +24,85 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
-/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
-/// frame pacing.
+/// Final spin-wait margin before a frame-wait deadline (`600 µs` with high-res
+/// waitable timer, `1.5 ms` fallback with `std::thread::sleep`).
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+const TIMER_MARGIN: Duration = Duration::from_micros(600);
+
+#[cfg(windows)]
+mod waitable {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            attrs: *const core::ffi::c_void,
+            name: *const u16,
+            flags: u32,
+            access: u32,
+        ) -> isize;
+        fn SetWaitableTimerEx(
+            timer: isize,
+            due_time: *const i64,
+            period: i32,
+            completion: *const core::ffi::c_void,
+            arg: *const core::ffi::c_void,
+            wake_ctx: *const core::ffi::c_void,
+            tolerable_delay: u32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    struct Timer(isize);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TL: RefCell<Option<Option<Timer>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn sleep(dur: Duration) -> bool {
+        let ticks = (dur.as_nanos() / 100) as i64;
+        if ticks <= 0 {
+            return true;
+        }
+        TL.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let timer = slot.get_or_insert_with(|| {
+                let h = unsafe {
+                    CreateWaitableTimerExW(
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                (h != 0).then_some(Timer(h))
+            });
+            let Some(t) = timer.as_ref() else { return false };
+            let due = -ticks;
+            let ok = unsafe {
+                SetWaitableTimerEx(t.0, &due, 0, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0)
+            };
+            if ok == 0 {
+                return false;
+            }
+            unsafe { WaitForSingleObject(t.0, INFINITE) };
+            true
+        })
+        .unwrap_or(false)
+    }
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -42,8 +117,7 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
+/// Hybrid high-res waitable timer (or sleep fallback) + spin tail wait.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
@@ -51,9 +125,19 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
-    if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+    #[cfg(windows)]
+    let slept = if wait > TIMER_MARGIN {
+        waitable::sleep(wait - TIMER_MARGIN)
+    } else {
+        true
+    };
+    #[cfg(not(windows))]
+    let slept = false;
+    if !slept {
+        let (coarse, _) = sleep_spin_split(wait);
+        if !coarse.is_zero() {
+            std::thread::sleep(coarse);
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -254,7 +338,7 @@ pub(crate) extern "system" fn wait(
     }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    let sleep_started = (wait_us != 0).then(Instant::now);
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT
@@ -271,6 +355,9 @@ pub(crate) extern "system" fn wait(
         }
         S_OK
     };
+    if let Some(start) = sleep_started {
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, start.elapsed().as_micros() as u64);
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -285,6 +372,7 @@ pub(crate) extern "system" fn wait(
         sanjake_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::pipeline::pace_background();
         crate::stall::start();
         crate::reflex::submit_begin();
         // Before the title reads its controls for the frame: AMD's

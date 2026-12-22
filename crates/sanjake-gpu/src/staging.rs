@@ -34,7 +34,29 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
-const IDLE_MS: u64 = 60_000;
+const IDLE_MS: u64 = 10_000;
+const PRESSED_MS: u64 = 1_000;
+const HELD_MS: u64 = 300_000;
+
+#[derive(Default)]
+struct Peak {
+    since: u64,
+    now: usize,
+    before: usize,
+}
+
+impl Peak {
+    fn note(&mut self, busy: usize, now: u64) -> usize {
+        let elapsed = now.saturating_sub(self.since);
+        if elapsed >= HELD_MS {
+            self.before = if elapsed < 2 * HELD_MS { self.now } else { 0 };
+            self.now = 0;
+            self.since = now;
+        }
+        self.now = self.now.max(busy);
+        self.now.max(self.before)
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -72,8 +94,8 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired(&mut self, finished: u64, now: u64, keep: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= keep
     }
 }
 
@@ -83,6 +105,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    pressed_until: u64,
+    peak: Peak,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -99,6 +123,25 @@ impl<B> Staging<B> {
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with(finished, now, crate::cardmem::over_target() || crate::hostmem::commit_tight())
+    }
+
+    fn trim_with(&mut self, finished: u64, now: u64, pressed: bool) -> Vec<B> {
+        // Keep the short window through the next sweep if pressure briefly subsides.
+        if pressed {
+            self.pressed_until = now.saturating_add(2 * PRESSED_MS);
+        }
+        let tight = now < self.pressed_until;
+        let keep = if tight { PRESSED_MS } else { IDLE_MS };
+        let held = if tight {
+            self.peak = Peak::default();
+            0
+        } else {
+            let busy = self.arenas.iter().enumerate().filter(|(i, a)| {
+                a.as_ref().is_some_and(|a| Some(*i) == self.current || !a.usage.reusable(finished))
+            }).count();
+            self.peak.note(busy, now).saturating_sub(busy)
+        };
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -109,7 +152,7 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if idle >= held && (arena.usage.expired(finished, now, keep) || idle >= MAX_IDLE_ARENAS) {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -130,7 +173,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, pressed_until: 0, peak: Peak { since: 0, now: 0, before: 0 }, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -187,6 +230,8 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
+            // Record short bursts even when the entire spike retires before the next sweep.
+            self.peak.note(self.arenas.iter().flatten().count(), crate::host::now_ms());
         }
         Ok(self.cut_current(piece))
     }
@@ -272,14 +317,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peak_retains_the_previous_window_but_forgets_long_gaps() {
+        let mut peak = Peak::default();
+        assert_eq!(peak.note(9, 1), 9);
+        assert_eq!(peak.note(2, HELD_MS), 9);
+        assert_eq!(peak.note(1, 2 * HELD_MS), 2);
+        assert_eq!(peak.note(1, 4 * HELD_MS), 1);
+    }
+
+    #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
+        assert!(!usage.expired(12, 0, IDLE_MS));
         usage.waiting = 0;
-        assert!(!usage.expired(11, 0));
-        assert!(!usage.expired(12, 100));
-        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
-        assert!(usage.expired(12, 100 + IDLE_MS));
+        assert!(!usage.expired(11, 0, IDLE_MS));
+        assert!(!usage.expired(12, 100, IDLE_MS));
+        assert!(!usage.expired(12, 100 + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(12, 100 + IDLE_MS, IDLE_MS));
     }
 
     #[test]
@@ -308,13 +362,19 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            pressed_until: 0,
+            peak: Peak::default(),
             name: "test upload",
             made: |_, _| {},
         };
-        let released = staging.trim(10, IDLE_MS + 1);
+        let released = staging.trim_with(10, IDLE_MS + 1, false);
         assert_eq!(released, vec![4, 9, 10]);
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+        assert!(staging.trim_with(10, IDLE_MS + 2, true).is_empty());
+        assert_eq!(staging.trim_with(10, IDLE_MS + PRESSED_MS, false), vec![5, 6, 7, 8]);
+        staging.arenas.push(make_arena(11, 0, 5, Some(IDLE_MS)));
+        assert!(staging.trim_with(10, IDLE_MS + 3 * PRESSED_MS, false).is_empty());
     }
 }

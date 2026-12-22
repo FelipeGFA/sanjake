@@ -1472,10 +1472,45 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+// A single immutable choice for all producers and consumers, including
+// slot release, speculative batch reads and copy-header validation.
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        if crate::perf_flags::env_default_on("SANJAKE_DESCRIPTOR_COARSE_STRIPES", "group descriptor stripes") {
+            COARSE_STRIPE_SHIFT
+        } else {
+            0
+        }
+    })
+}
+
+/// Mix heap offsets after grouping, so all slots in a group agree.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    const _: () = assert!(STRIPES.is_power_of_two());
+    let slot = (handle >> (5 + stripe_shift())) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
+}
+
+fn copy_stripe_runs(dst: u64, count: u32, step: u64, back: bool, mut copy: impl FnMut(u64)) {
+    let mut left = u64::from(count);
+    while left != 0 {
+        let first = if back { left - 1 } else { u64::from(count) - left };
+        let handle = dst + first * step;
+        let group = handle >> (5 + stripe_shift());
+        let _writing = writing(handle);
+        while left != 0 {
+            let i = if back { left - 1 } else { u64::from(count) - left };
+            let at = i * step;
+            if (dst + at) >> (5 + stripe_shift()) != group { break; }
+            copy(at);
+            left -= 1;
+        }
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -2120,12 +2155,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
+        copy_stripe_runs(dst, count, step, back, |at| {
+            // SAFETY: the caller supplies two live ranges, possibly overlapping.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
+        });
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
@@ -2360,9 +2393,18 @@ mod placed_view_tests {
     use super::*;
 
     #[test]
+    fn stripe_groups_cover_unaligned_runs_in_both_directions() {
+        for step in [16, 32] {
+            let mut indices = Vec::new();
+            copy_stripe_runs(0x10f0, 35, step, true, |at| indices.push(at));
+            assert_eq!(indices, (0..35).rev().map(|i| i * step).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131072, 1048576] {
+        for step in [32 << stripe_shift(), 2048, 4096, 131072, 1048576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));

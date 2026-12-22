@@ -212,3 +212,9 @@ pub(crate) fn line(frames: f64) {
         f(at::UNCLOSED),
     );
 }
+
+impl AtClose {
+    pub(crate) fn pending_reads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.fills.iter().filter(|&&(_, _, len)| len > 0).map(|&(_, src, len)| (src, src.saturating_add(len)))
+    }
+}

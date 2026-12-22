@@ -446,13 +446,44 @@ fn give_back(streams: Vec<Vec<u64>>) {
 /// Ready queue plus sleeping-worker count under one mutex so `hand_over()`
 /// skips `WakeConditionVariable` when every worker is busy (zero lost wakeups).
 struct ReadyQueue {
+    front_next: bool,
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, front_next: false }
+    }
+
+    fn pick(&mut self, submitting: bool, early: bool) -> Option<Arc<Recording>> {
+        if submitting {
+            return self.queue.iter().position(|r| r.required.load(Acquire))
+                .and_then(|i| self.queue.remove(i)).or_else(|| self.queue.pop_front());
+        }
+        if !early || std::mem::take(&mut self.front_next) || self.queue.len() < 2 {
+            return self.queue.pop_front();
+        }
+        let mut best = 0;
+        let mut front = 0;
+        let mut largest = 0;
+        for (i, r) in self.queue.iter().take(8).enumerate() {
+            if r.required.load(Acquire) {
+                return self.queue.pop_front();
+            }
+            let words = r.remaining_words.load(Relaxed);
+            if i == 0 {
+                front = words;
+            } else if words >= 1536 && words / 2 >= front && words > largest && !r.abandoned.load(Acquire) {
+                best = i;
+                largest = words;
+            }
+        }
+        if best == 0 {
+            return self.queue.pop_front();
+        }
+        self.front_next = true;
+        self.queue.remove(best)
     }
 }
 
@@ -698,7 +729,9 @@ impl Recording {
             }
             if TRANSLATOR.get() && priority_mode() == PriorityMode::Demand {
                 let want_boost = self.required.load(Acquire) || SUBMITTING.load(Acquire) != 0;
-                set_translator_boost(want_boost);
+                // Only the translator blocking submission gets the higher priority.
+                let tail = self.required.load(Acquire) && self.waiters.load(Acquire) != 0;
+                set_translator_priority(if tail { 2 } else { i32::from(want_boost) });
             }
             // (A global table is read under [`reading`], at each draw.)
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
@@ -747,7 +780,7 @@ thread_local! {
     /// This thread is one of ours that translates.
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether this translator thread is currently boosted to `ABOVE_NORMAL` under `PriorityMode::Demand`.
-    static TRANSLATOR_BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRANSLATOR_PRIORITY: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -770,16 +803,16 @@ fn priority_mode() -> PriorityMode {
     })
 }
 
-fn set_translator_boost(boost: bool) {
-    if TRANSLATOR_BOOSTED.get() == boost {
+fn set_translator_priority(priority: i32) {
+    if TRANSLATOR_PRIORITY.get() == priority {
         return;
     }
     // SAFETY: plain call on the current translator thread.
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(if boost { 1 } else { 0 }));
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
     }
-    TRANSLATOR_BOOSTED.set(boost);
+    TRANSLATOR_PRIORITY.set(priority);
 }
 
 fn threads() -> usize {
@@ -823,6 +856,8 @@ fn start() {
         std::env::var("SANJAKE_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
+    let early = steal_largest_enabled() && crate::perf_flags::env_default_on(
+        "SANJAKE_THIN_EARLY_LARGE", "early large list translation");
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -846,21 +881,12 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        let picked = if SUBMITTING.load(Acquire) != 0 {
-                            ready
-                                .queue
-                                .iter()
-                                .position(|r| r.required.load(Acquire))
-                                .and_then(|idx| ready.queue.remove(idx))
-                                .or_else(|| ready.queue.pop_front())
-                        } else {
-                            ready.queue.pop_front()
-                        };
+                    let picked = ready.pick(SUBMITTING.load(Acquire) != 0, early);
                         if let Some(r) = picked {
                             break r;
                         }
                         if mode == PriorityMode::Demand {
-                            set_translator_boost(false);
+                            set_translator_priority(0);
                         }
                         ready.idle += 1;
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
@@ -868,9 +894,6 @@ fn start() {
                     }
                 };
                 recording.run_guarded();
-                if mode == PriorityMode::Demand && SUBMITTING.load(Acquire) == 0 {
-                    set_translator_boost(false);
-                }
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("sanjake-list-{i}")).spawn(worker) {
@@ -974,6 +997,7 @@ fn promotion_preserves_duplicates_in_submission_only() {
     for largest in [false, true] {
         let mut pending = slots.clone();
         let queue = Mutex::new(ReadyQueue {
+            front_next: false,
             queue: [other.clone(), c.clone(), a.clone(), b.clone()].into(),
             idle: 1,
         });
@@ -1029,6 +1053,7 @@ fn stealing_prefers_the_largest_queued_pending_and_keeps_order() {
     let (a, b, c, d, other) = (make(10), make(90), make(50), make(50), make(70));
     let pending = [a.clone(), b.clone(), c.clone(), d.clone()];
     let mut queue = ReadyQueue {
+        front_next: false,
         queue: [a.clone(), c.clone(), d.clone(), other.clone()].into(),
         idle: 0,
     };
@@ -1048,6 +1073,7 @@ fn stealing_prefers_the_largest_queued_pending_and_keeps_order() {
     );
 
     let mut queue = ReadyQueue {
+        front_next: false,
         queue: [c.clone(), a.clone(), d.clone()].into(),
         idle: 0,
     };
@@ -1221,6 +1247,8 @@ thread_local! {
     /// A rewrite is under way on this thread (what it hands over then goes to
     /// threads of ours, whatever [`adapt`] says), the tables it has locked,
     /// and their locks.
+    #[cfg(windows)]
+    static REWRITE_PREV_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
@@ -1243,6 +1271,29 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        #[cfg(windows)]
+        if let Some(previous) = REWRITE_PREV_PRIO.take() {
+            set_rewrite_priority(previous);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_rewrite_priority(level: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    #[cfg(test)]
+    HELD.with_borrow(|held| assert!(held.is_empty(), "priority changed while holding table locks"));
+    // SAFETY: the rewrite and its non-Send guard run on this same thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), level) != 0 }
+}
+
+#[cfg(windows)]
+fn elevate_writer() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    // SAFETY: synchronous query on this thread. The error sentinel is i32::MAX.
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    if before < THREAD_PRIORITY_ABOVE_NORMAL && set_rewrite_priority(THREAD_PRIORITY_ABOVE_NORMAL) {
+        REWRITE_PREV_PRIO.set(Some(before));
     }
 }
 
@@ -1262,6 +1313,11 @@ pub(crate) fn table_writing(i: u32) {
     let table = i as usize % TABLES;
     if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
         return;
+    }
+    // Vodka #1896: translators waiting on this writer must not starve it.
+    #[cfg(windows)]
+    if LOCKED.get() == 0 && priority_mode() != PriorityMode::Normal {
+        elevate_writer();
     }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];
@@ -2081,6 +2137,14 @@ mod table_lock_tests {
     #[test]
     fn a_rewrite_covers_the_inline_lane_and_every_worker_until_drop() {
         const TABLE: usize = 23;
+        #[cfg(windows)]
+        let priority = || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            // SAFETY: queries this test thread only.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        };
+        #[cfg(windows)]
+        let before = priority();
         let rewrite = Rewriting::begin();
         table_writing(TABLE as u32);
         table_writing(TABLE as u32);
@@ -2090,6 +2154,8 @@ mod table_lock_tests {
         }
         drop(rewrite);
         assert!(free(TABLE));
+        #[cfg(windows)]
+        assert_eq!(priority(), before);
         assert!(HELD.with_borrow(Vec::is_empty));
     }
 
@@ -2206,4 +2272,18 @@ mod upload_tests {
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
     }
+}
+
+#[test]
+fn speculative_pick_alternates_with_fifo_and_respects_demand() {
+    let mut ready = ReadyQueue::new();
+    for words in [100, 2048, 4096, 50] {
+        let r = Arc::new(Recording::new(0));
+        r.remaining_words.store(words, Relaxed);
+        ready.queue.push_back(r);
+    }
+    assert_eq!(ready.pick(false, true).unwrap().remaining_words.load(Relaxed), 4096);
+    assert_eq!(ready.pick(false, true).unwrap().remaining_words.load(Relaxed), 100);
+    ready.queue[1].required.store(true, Release);
+    assert_eq!(ready.pick(true, true).unwrap().remaining_words.load(Relaxed), 50);
 }

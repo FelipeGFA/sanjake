@@ -173,6 +173,14 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+fn upload_bytes(step: &super::Step) -> u64 {
+    use super::Step;
+    match step {
+        Step::Copy(_, _, len, _) | Step::Fill(_, _, len, _) | Step::Exact(_, _, len, _) => *len as u64,
+        _ => 0,
+    }
+}
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
@@ -183,12 +191,12 @@ fn summary<'a>(hosts: impl Iterator<Item = &'a super::HostList>, line: Option<(&
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
-        s.weight += 1;
+        let mut bytes = 0u64;
+        s.weight += 1 + d.copies.len() as u64;
         for step in &d.copies {
-            s.weight += 1;
+            bytes += upload_bytes(step);
             match step {
                 &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_COPY));
                     s.reads.push((0, dst, dst + len, K_COPY));
                     s.title_writes.push((dst, dst + len));
@@ -196,7 +204,6 @@ fn summary<'a>(hosts: impl Iterator<Item = &'a super::HostList>, line: Option<(&
                     s.writes.push((0, dst, dst + len));
                 }
                 &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_FILL));
                 }
                 &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
@@ -223,6 +230,7 @@ fn summary<'a>(hosts: impl Iterator<Item = &'a super::HostList>, line: Option<(&
                 Step::Host(_) => {}
             }
         }
+        s.weight += bytes >> 16;
         s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
             if row > 0 && rows > 0 {
@@ -319,25 +327,17 @@ impl PlanScratch {
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
-    use super::Step;
     let mut total = 0u64;
     for &l in lists {
         for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
+            let steps = &h.deferred().copies;
+            total += 1 + steps.len() as u64;
             if total >= threshold {
                 return total;
             }
-            for step in &d.copies {
-                match step {
-                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                        total += (len >> 16) as u64;
-                        if total >= threshold {
-                            return total;
-                        }
-                    }
-                    _ => {}
-                }
+            total += steps.iter().map(upload_bytes).sum::<u64>() >> 16;
+            if total >= threshold {
+                return total;
             }
         }
     }
@@ -746,6 +746,13 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_uploads_contribute_to_the_same_list_budget() {
+        use super::super::{Step, StepFrom};
+        let steps = [Step::Copy(0, 0, 32768, StepFrom::CopyRegion), Step::Fill(0, 0, 32768, StepFrom::FillTable)];
+        assert_eq!(steps.iter().map(upload_bytes).sum::<u64>() >> 16, 1);
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

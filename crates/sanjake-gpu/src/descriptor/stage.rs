@@ -697,6 +697,39 @@ fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
 
+// PengVIn HolderShards, adapted to the three independent reverse indexes.
+// Count colliding handles so retiring one generation never hides another.
+const HOLDER_BUCKETS: usize = 1 << 14;
+static MIP_HOLDERS: [[AtomicU32; 3]; HOLDER_BUCKETS] =
+    [const { [const { AtomicU32::new(0) }; 3] }; HOLDER_BUCKETS];
+
+struct MipHolder(&'static AtomicU32);
+
+impl MipHolder {
+    // Register before checking the stamp under the index lock. An exchange either
+    // sees this holder and takes the lock or changes the stamp before our check.
+    fn reserve(handle: u64, lane: usize) -> Option<Self> {
+        if !crate::mips::is_handle(handle) {
+            return None;
+        }
+        let count = &MIP_HOLDERS[handle as usize % HOLDER_BUCKETS][lane];
+        count.fetch_add(1, SeqCst);
+        Some(Self(count))
+    }
+}
+
+impl Drop for MipHolder {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+fn holder_mask(handle: u64) -> u8 {
+    MIP_HOLDERS[handle as usize % HOLDER_BUCKETS].iter().enumerate().fold(0, |mask, (i, count)| {
+        mask | (u8::from(count.load(SeqCst) != 0) << i)
+    })
+}
+
 /// After a registry transaction, once per distinct changed handle. Publish
 /// all stamps first, then take each index once, never nested. A making
 /// either sees the exchange, fails its stamp check under the index lock,
@@ -708,15 +741,19 @@ pub(crate) fn mips_changed(handles: &[u64]) {
     }
     count_n(N::MipChanges, handles.len() as u64);
     count_n(N::PastFrames, handles.len() as u64);
+    let mut mask = 0;
     for &handle in handles {
         debug_assert!(crate::mips::is_handle(handle));
         mip_version(handle).fetch_add(1, SeqCst);
+        if mask != 7 {
+            mask |= holder_mask(handle);
+        }
     }
-    for (index, table, counter) in [
-        (&RANGED, &TABLE, N::Looked),
-        (&RANGED_ENTRIES, &PLACED_TABLE, N::LookedPlaced),
+    for (lane, index, table, counter) in [
+        (0, &RANGED, &TABLE, N::Looked),
+        (1, &RANGED_ENTRIES, &PLACED_TABLE, N::LookedPlaced),
     ] {
-        if let Some(ranged) = index.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if mask & (1 << lane) != 0 && let Some(ranged) = index.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let (looked, searched) = ranged.meeting_mips(handles, |i, &generation| {
                 clear_answer(table.made(i), generation);
             });
@@ -724,7 +761,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
             count_n(N::Searched, searched);
         }
     }
-    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if mask & 4 != 0 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting_mips(handles, |_, kept| mark_met(kept));
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
@@ -1085,7 +1122,7 @@ fn answers(key: u64, generation: u32) -> bool {
 /// pairs in order, so a change looks in each size only at the starts that
 /// can reach it.
 struct Ranged<K, T> {
-    by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
+    by_id: HashMap<K, (T, u64, u64, Option<MipHolder>), BuildHasherDefault<KeyHasher>>,
     by_start: Vec<BTreeSet<(u64, K)>>,
     /// Per class, the blocks of 2^class bytes a range of the class touches
     /// (two at most: it is shorter than a block), each with the number of
@@ -1115,7 +1152,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     }
 
     /// What was kept with `id` before, if it had a range.
-    fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
+    fn insert(&mut self, id: K, with: T, from: u64, to: u64, holder: Option<MipHolder>) -> Option<T> {
         let was = self.remove(id);
         let class = Self::class(from, to);
         if self.by_start.len() <= class {
@@ -1126,13 +1163,13 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
         }
-        self.by_id.insert(id, (with, from, to));
+        self.by_id.insert(id, (with, from, to, holder));
         was
     }
 
     /// What was kept with `id`, if it had a range.
     fn remove(&mut self, id: K) -> Option<T> {
-        let (with, from, to) = self.by_id.remove(&id)?;
+        let (with, from, to, _holder) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
         self.by_start[class].remove(&(from, id));
         let (first, last) = Self::blocks(class, from, to);
@@ -1163,7 +1200,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
                     break;
                 }
                 looked += 1;
-                if let Some((with, _, _)) = self.by_id.get(&id) {
+                if let Some((with, ..)) = self.by_id.get(&id) {
                     f(id, with);
                 }
             }
@@ -1192,7 +1229,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             let reach = 1u64.checked_shl(class as u32).map_or(u64::MAX, |b| b - 1);
             for &(_, id) in starts.range((start.saturating_sub(reach), K::default())..(end, K::default())) {
                 looked += 1;
-                if let Some((with, _, to)) = self.by_id.get(&id)
+                if let Some((with, _, to, _)) = self.by_id.get(&id)
                     && start < *to
                 {
                     f(id, with);
@@ -1768,6 +1805,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     let old = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
+        let holder = kept.range.and_then(|(start, _)| MipHolder::reserve(start, 0));
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
@@ -1780,7 +1818,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             return Got::Staged(Taken::kept(&kept, Found::Table, true));
         }
         match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
+            Some((start, end)) => ranged.insert(i, generation, start, end, holder),
             None => ranged.remove(i),
         };
         put_kept(page, e, &mut held, &kept, new, now)
@@ -1848,6 +1886,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let old = {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
+        let holder = kept.range.and_then(|(start, _)| MipHolder::reserve(start, 1));
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
@@ -1860,7 +1899,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             return Got::Staged(Taken::kept(&kept, Found::Table, true));
         }
         match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
+            Some((start, end)) => ranged.insert(i, generation, start, end, holder),
             None => ranged.remove(i),
         };
         put_kept(page, e, &mut held, &kept, new, now)
@@ -1969,6 +2008,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 // ends now, counted as moved ([`MOVED`]: the list that takes
                 // its word is taken again at its next bind). (A change told
                 // after this look finds it in `ranged` and says so on it.)
+                let holder = MipHolder::reserve(start, 2);
                 if met_while_made((start, end), kept.stamp, mip_stamp) {
                     moved_now();
                     count(N::MetWhileMade);
@@ -1977,7 +2017,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 }
                 // (One left in the index under the record's words is in no
                 // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
+                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end, holder);
                 drop(ranged);
                 if let Some(was) = was {
                     retire(Ended::Kept(was));
@@ -2860,17 +2900,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn holder_mask_preserves_other_indexes_and_colliding_handles() {
+        let h = crate::mips::HANDLE | 12537;
+        let mut index = Ranged::<u32, u32>::default();
+        let other = h + HOLDER_BUCKETS as u64;
+        let active = MipHolder::reserve(h, 2);
+        index.insert(1, 1, h, h + 1, MipHolder::reserve(h, 0));
+        index.insert(2, 1, other, other + 1, MipHolder::reserve(other, 0));
+        assert_eq!(holder_mask(h), 5);
+        index.remove(1);
+        assert_eq!(holder_mask(other), 5);
+        drop(active);
+        assert_eq!(holder_mask(h), 1);
+        drop(index);
+        assert_eq!(holder_mask(h), 0);
+    }
+
+    #[test]
     fn batched_mip_index_matches_point_changes_for_sparse_and_reused_handles() {
         let base = crate::mips::HANDLE | (1 << 24);
         let next_generation = base + (1 << 24);
         let mut index = Ranged::<u32, u32>::default();
-        index.insert(1, 1, 0x1000, 0x2000);
-        index.insert(2, 2, base, base + 1);
-        index.insert(3, 3, base, base + 1);
-        index.insert(4, 4, base + 1, base + 2);
-        index.insert(5, 5, next_generation, next_generation + 1);
-        index.insert(6, 6, base, base + 1);
-        index.insert(6, 7, base + 7, base + 8);
+        index.insert(1, 1, 0x1000, 0x2000, None);
+        index.insert(2, 2, base, base + 1, None);
+        index.insert(3, 3, base, base + 1, None);
+        index.insert(4, 4, base + 1, base + 2, None);
+        index.insert(5, 5, next_generation, next_generation + 1, None);
+        index.insert(6, 6, base, base + 1, None);
+        index.insert(6, 7, base + 7, base + 8, None);
         index.remove(2);
         let handles = [next_generation, base + 6, base];
         let mut expected = Vec::new();
@@ -3148,5 +3205,21 @@ mod tests {
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
     }
 }

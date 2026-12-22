@@ -153,6 +153,7 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
+    created_us: u64,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -193,7 +194,7 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 
 /// Earliest `crate::host::now_us()` timestamp at which the oldest entry in
 /// `idle` becomes eligible to unmap (`u64::MAX`: `idle` is empty). Avoids
-/// locking [`SPARSE`] on every submission during the 2 s idle grace period.
+/// locking [`SPARSE`] on every submission during the idle grace period.
 static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
@@ -210,6 +211,29 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+pub(crate) fn retention_line() {
+    let now = crate::host::now_us();
+    let mut live = [0u64; CLASSES];
+    let mut idle = [0u64; CLASSES];
+    let mut older_than_minute = [0u64; CLASSES];
+    {
+        let r = registry();
+        for entry in r.buffers.values() {
+            let i = entry.class as usize;
+            for chunk in entry.chunks.values() {
+                live[i] += entry.chunk;
+                if chunk.users == 0 {
+                    idle[i] += entry.chunk;
+                }
+                if now.saturating_sub(chunk.created_us) >= 60_000_000 {
+                    older_than_minute[i] += entry.chunk;
+                }
+            }
+        }
+    }
+    tracing::info!(?live, ?idle, ?older_than_minute, "sparse bytes [RT positions, RT structures, geometry]");
+}
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -380,7 +404,8 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    let created_us = if crate::cardzones::times() { crate::host::now_us() } else { 0 };
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, created_us });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -492,7 +517,7 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    let idle_us = if crate::cardmem::pressure_level() > 0 { 500_000 } else { IDLE_US };
+    let idle_us = if crate::cardmem::over_target() || crate::cardmem::pressure_level() > 0 { 500_000 } else { IDLE_US };
     let urgent = URGENT.load(Ordering::Acquire);
     let now = if urgent {
         crate::host::now_us()

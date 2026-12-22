@@ -882,6 +882,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
+    let heap_shape = |there: &[(u64, u64, usize)]| {
+        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let alignment =
+            there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
+        (top.next_multiple_of(alignment), alignment)
+    };
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
@@ -907,42 +913,66 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // Largest first, each at the lowest offset (0, or the end of one
         // placed) where everything placed that it would overlap shares a page
         // with it, by no more than the common-byte limit above.
-        let allow = |i: usize, j: usize| -> u64 {
+        let allow = |i: usize, j: usize, floor: u64| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
             let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+            if !meets_share_floor(common, a.bytes.min(b.bytes), floor)
+                || incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common)
+            {
                 return 0;
             }
             allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
         };
         let mut order: Vec<usize> = (0..ones.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-        let mut offsets = vec![0u64; ones.len()];
-        for &i in &order {
-            let one = &ones[i];
-            let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        to <= at
-                            || from >= at + one.size
-                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
+        let layout = |floor| {
+            let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+            let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+            let mut offsets = vec![0u64; ones.len()];
+            for &i in &order {
+                let one = &ones[i];
+                let there = &mut placed[one.heap];
+                let at = ends[one.heap]
+                    .iter()
+                    .map(|&end| end.next_multiple_of(one.alignment))
+                    .find(|&at| {
+                        there.iter().all(|&(from, to, j)| {
+                            to <= at
+                                || from >= at + one.size
+                                || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j, floor))
+                        })
                     })
-                })
-                .unwrap_or(0);
-            offsets[i] = at;
-            there.push((at, at + one.size, i));
-            let end = at + one.size;
-            let ends = &mut ends[one.heap];
-            if let Err(spot) = ends.binary_search(&end) {
-                ends.insert(spot, end);
+                    .unwrap_or(0);
+                offsets[i] = at;
+                there.push((at, at + one.size, i));
+                let end = at + one.size;
+                let ends = &mut ends[one.heap];
+                if let Err(spot) = ends.binary_search(&end) {
+                    ends.insert(spot, end);
+                }
+            }
+            (offsets, placed)
+        };
+        let mut best = layout(0);
+        // Clancy 7963242. Higher minimum overlap can improve greedy packing.
+        // Try only stricter pairings, keeping the common-byte and format checks.
+        static BEST: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| sanjake_core::switch::on("SANJAKE_ALIAS_PACK_BEST"));
+        if *BEST {
+            let cost = |heaps: &[Vec<(u64, u64, usize)>]| -> u64 {
+                heaps.iter().map(|heap| heap_shape(heap).0).sum()
+            };
+            let mut bytes = cost(&best.1);
+            for floor in [5, 10, 25, 50] {
+                let candidate = layout(floor);
+                let size = cost(&candidate.1);
+                if size <= bytes {
+                    bytes = size;
+                    best = candidate;
+                }
             }
         }
-        (offsets, placed)
+        best
     } else {
         let packed: Vec<Packed> = ones
             .iter()
@@ -958,11 +988,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment =
-            there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
+        let (size, alignment) = heap_shape(there);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -1310,6 +1338,19 @@ fn incompatible_float_alias(
         return false;
     }
     is_shoreline_float_pair(a, b)
+}
+
+fn meets_share_floor(common: u64, smaller: u64, percent: u64) -> bool {
+    percent == 0 || u128::from(common) * 100 >= u128::from(smaller) * u128::from(percent)
+}
+
+#[test]
+fn stricter_packing_filters_partial_pairs_at_the_requested_fraction() {
+    assert!(meets_share_floor(0, 20, 0));
+    assert!(meets_share_floor(1, 20, 5));
+    assert!(!meets_share_floor(1, 21, 5));
+    assert!(!meets_share_floor(1, 20, 10));
+    assert!(meets_share_floor(10, 20, 50));
 }
 
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`

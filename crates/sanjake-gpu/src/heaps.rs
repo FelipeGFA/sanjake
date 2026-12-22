@@ -70,6 +70,12 @@ const MOST: u64 = 32 << 20;
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
+    if kind == Kind::CardTiles {
+        return 16 << 20;
+    }
+    if kind == Kind::Brief && crate::cardmem::tight_budget() {
+        return 8 << 20;
+    }
     if kind == Kind::Card && crate::cardmem::tight_budget() {
         return MOST;
     }
@@ -92,6 +98,12 @@ fn card_heap_size(normal: u64, len: u64, room: u64) -> u64 {
     const BLOCK: u64 = 2 << 20;
     let available = room.min(normal) / BLOCK * BLOCK;
     available.max(len.next_multiple_of(BLOCK)).max(8 << 20)
+}
+
+fn tile_slab_size(room: u64, len: u64) -> u64 {
+    // A full slab must leave at least another slab of headroom for streaming.
+    let normal = if room >= 2 * HEAP { HEAP } else { heap_size(Kind::CardTiles) };
+    card_heap_size(normal, len, room)
 }
 
 /// How long a kind's spare heap may stay empty before it is released
@@ -139,14 +151,16 @@ pub(crate) enum Kind {
     /// heap made for a burst of them kept the long-lived pieces placed in
     /// it meanwhile. `SANJAKE_CARD_SPLIT=0` places them with the others.
     Brief = 5,
+    /// Sparse allocations can pin a whole heap for a few surviving tiles.
+    CardTiles = 6,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if matches!(self, Kind::Card | Kind::Zeroed | Kind::Brief) {
+        if matches!(self, Kind::Card | Kind::Zeroed | Kind::Brief | Kind::CardTiles) {
             crate::hostmem::Place::Card
         } else {
             crate::hostmem::Place::Pc
@@ -280,14 +294,21 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             return None;
         }
     }
-    let mut size = heap_size(kind);
-    if kind == Kind::Card && crate::pager::adaptive_heaps() && let Some(f) = crate::cardmem::figures() {
+    let mut size = heap_size(kind).max(len);
+    if kind == Kind::CardTiles {
+        if let Some(f) = crate::cardmem::figures() {
+            size = tile_slab_size(f.target().saturating_sub(f.used), len);
+        }
+    } else if kind == Kind::Card
+        && let Some(f) = crate::cardmem::figures()
+        && (crate::pager::adaptive_heaps() || (f.budget != 0 && f.used >= f.target() && crate::cardmem::tight_budget()))
+    {
         size = card_heap_size(size, len, f.target().saturating_sub(f.used));
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -469,7 +490,12 @@ impl Drop for DeferredHeap {
     }
 }
 
+pub(crate) static RETURNED_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn release(kind: usize, h: Heap) {
+    if KIND_OF[kind].place() == crate::hostmem::Place::Card {
+        RETURNED_CARD.fetch_add(h.size, Ordering::Relaxed);
+    }
     crate::hostmem::heap_of_pieces_gone(KIND_OF[kind].place(), h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     let size = h.size;
@@ -513,12 +539,21 @@ pub(crate) fn second() {
     }
 }
 
+pub(crate) fn empty_card_bytes() -> u64 {
+    pools().iter().zip(KIND_OF)
+        .filter(|(_, kind)| kind.place() == crate::hostmem::Place::Card)
+        .flat_map(|(pool, _)| pool.heaps.iter().flatten())
+        .filter(|heap| heap.empty())
+        .map(|heap| heap.size)
+        .sum()
+}
+
 /// For the memory line (`crate::hostmem`, `SANJAKE_MEM_LINE`): by kind with
 /// heaps, how many and their size, their free bytes, the least they were
 /// since the last line, the empty heaps, the largest free piece and the
 /// count of free pieces. Starts the next span of the least free.
 pub(crate) fn line() -> String {
-    const NAMES: [&str; KINDS] = ["card", "upload", "read-back", "shared", "zeroed", "card, brief"];
+    const NAMES: [&str; KINDS] = ["card", "upload", "read-back", "shared", "zeroed", "card, brief", "card, tiles"];
     let mb = |b: u64| b >> 20;
     let mut pools = pools();
     let mut parts = Vec::new();
@@ -545,7 +580,7 @@ pub(crate) fn line() -> String {
     parts.join("; ")
 }
 
-const KIND_OF: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed, Kind::Brief];
+const KIND_OF: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed, Kind::Brief, Kind::CardTiles];
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
@@ -687,15 +722,15 @@ fn place_in(
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // The tag returns the piece on its last release, including a rejected attachment.
     crate::hostmem::piece(pool, kind.place(), len);
+    // SAFETY: both the buffer and the private IUnknown remain live through the call.
+    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
+        drop(buffer);
+        drop(unknown);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
@@ -799,6 +834,12 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    // Clancy d7ae279: keep long-lived sparse tiles apart from placed buffers
+    // on cards with a tight budget. The original shared pool remains available.
+    static SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("SANJAKE_SMALL_HEAPS").is_none() || sanjake_core::switch::on("SANJAKE_SMALL_HEAPS")
+    });
+    let kind = if kind == Kind::Card && *SPLIT && crate::cardmem::tight_budget() { Kind::CardTiles } else { kind };
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -816,6 +857,12 @@ mod tests {
         assert_eq!(card_heap_size(MOST, STEP, 0), 8 * MB);
         assert_eq!(card_heap_size(MOST, 25 * MB, 0), 26 * MB);
         assert_eq!(card_heap_size(HEAP, MOST, u64::MAX), HEAP);
+        assert_eq!(heap_size(Kind::CardTiles), 16 * MB);
+        assert_eq!(tile_slab_size(128 * MB, STEP), 64 * MB);
+        assert_eq!(tile_slab_size(127 * MB, STEP), 16 * MB);
+        assert_eq!(tile_slab_size(0, MOST), MOST);
+        assert_eq!(card_heap_size(heap_size(Kind::CardTiles), MOST, 0), MOST);
+        assert_eq!(Kind::CardTiles.place(), crate::hostmem::Place::Card);
     }
 
     #[test]

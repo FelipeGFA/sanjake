@@ -133,6 +133,10 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`sanjake_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
 /// The title's pool budget before [`lower_budget`] lowered it; 0 when it did not.
 static OWN_BUDGET: AtomicU64 = AtomicU64::new(0);
 
@@ -368,10 +372,18 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
-// Series S on 8 GiB Radeon: leave room for render targets before the desktop budget falls in play.
+// Vodka: scale the categories, never the native pool that admits required loads.
+fn radeon_categories(process: u64, physical: u64) -> bool {
+    (7 << 30..=8 << 30).contains(&physical) && process >= 6656 << 20
+}
+
+fn native_radeon_target(process: u64, physical: u64) -> u64 {
+    (process.min(physical) / 2).min(3600 << 20) & !0xFFFF
+}
+
 fn initial_stream_budget(asked: u64, process: u64, physical: u64, radeon_s: bool) -> u64 {
-    if asked == 0 && radeon_s && (7 << 30..=8 << 30).contains(&physical) && process >= 6656 << 20 {
-        return 2500 << 20;
+    if asked == 0 && radeon_s && radeon_categories(process, physical) {
+        return 2304 << 20;
     }
     auto_stream_budget(asked, process, physical)
 }
@@ -396,10 +408,13 @@ fn lower_budget(native_pool: bool) {
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     // Managed (`SANJAKE_STREAM_AUTO`) with no budget asked, on a card of 10 GiB and more: from the floor.
     let managed = asked == 0 && auto::on() && own != 0 && physical >= (10 << 30);
-    let (asked, source) = if managed {
+    let radeon_s = crate::host_is_amd() && crate::console::current() == crate::console::Console::SeriesS;
+    let vodka = native_pool && asked == 0 && radeon_s && radeon_categories(process, physical);
+    let (asked, source) = if vodka {
+        (native_radeon_target(process, physical), "Radeon Series S")
+    } else if managed {
         (auto::floor(own & !0xFFFF), "SANJAKE_STREAM_AUTO, its floor")
     } else {
-        let radeon_s = crate::host_is_amd() && crate::console::current() == crate::console::Console::SeriesS;
         (initial_stream_budget(asked, process, physical, radeon_s), source)
     };
     if asked == 0 {
@@ -414,8 +429,9 @@ fn lower_budget(native_pool: bool) {
         );
         return;
     }
+    let scaling = if vodka { Scaling::Vodka } else if native_pool { Scaling::All } else { Scaling::Managed };
     // SAFETY: the title has set up its counters and no hand-outs have started.
-    let Some(categories) = (unsafe { scale_categories(t, asked, !native_pool) }) else { return };
+    let Some(categories) = (unsafe { scale_categories(t, asked, scaling) }) else { return };
     let protected = categories.iter().filter(|c| c[0] != 0 && c[0] <= SMALL_CATEGORY).count();
     // Keep room for loads the category fitter cannot discard.
     if native_pool {
@@ -444,26 +460,41 @@ fn lower_budget(native_pool: bool) {
     }
 }
 
-/// Bogdy engine v2.5.0 scales even the small categories and leaves the total alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scaling {
+    All,
+    Managed,
+    Vodka,
+}
+
 /// # Safety
 /// The native pool and category counters must be live and exclusively accessible.
-unsafe fn scale_categories(t: &Title, asked: u64, protect_small: bool) -> Option<[[u64; 2]; CATEGORIES]> {
+unsafe fn scale_categories(t: &Title, asked: u64, scaling: Scaling) -> Option<[[u64; 2]; CATEGORIES]> {
     // SAFETY: the caller provides the title's pool counter.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if asked == 0 || asked >= own {
         return None;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected = 0;
+    const FLOOR: u64 = 16 << 20;
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = if protect_small && c[0] <= SMALL_CATEGORY { c[0] } else { ratio(c[0], asked, own) };
-            at.write_volatile(c[1]);
+        // SAFETY: the title's ten counters are exclusively accessible during init.
+        let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        *c = [native, native];
+        if scaling == Scaling::Vodka && native <= FLOOR {
+            protected += native;
         }
+    }
+    for (i, [native, scaled]) in categories.iter_mut().enumerate() {
+        *scaled = match scaling {
+            Scaling::Managed if *native <= SMALL_CATEGORY => continue,
+            Scaling::Vodka if *native <= FLOOR => continue,
+            Scaling::Vodka => ratio(*native, asked.saturating_sub(protected), own.saturating_sub(protected).max(1)).max(FLOOR),
+            _ => ratio(*native, asked, own),
+        };
+        // SAFETY: the same counters remain exclusively accessible.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
 }
@@ -471,11 +502,24 @@ unsafe fn scale_categories(t: &Title, asked: u64, protect_small: bool) -> Option
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
+    let mut generation = ARENA_GENERATION.write().unwrap_or_else(|e| e.into_inner());
+    *generation = generation.wrapping_add(1);
     let pages = (len / PAGE) as u32;
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
-    *state() = Some(State::new(base, pages));
+    let mut arena = State::new(base, pages);
+    if !cfg!(test) {
+        arena.reclaim = start_reclaimer(base, *generation);
+    }
+    *state() = Some(arena);
+    if !cfg!(test) && keep_pages() > 0 {
+        start_stock_worker(*generation, true);
+        if sanjake_core::switch::on("SANJAKE_PAGER_PREGROW") {
+            start_stock_worker(*generation, false);
+        }
+    }
+    drop(generation);
     let native = !auto::on() && std::env::var("SANJAKE_NATIVE_STREAM_POOL").as_deref() != Ok("0");
     lower_budget(native);
     if native {
@@ -644,6 +688,14 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    // Released slots that are still storage destinations.
+    resting: u16,
+}
+
+impl Small {
+    fn occupied(self) -> u16 {
+        self.used | self.resting
+    }
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -730,6 +782,7 @@ fn round64k(bytes: u64) -> u64 {
 }
 
 struct State {
+    reclaim: Option<std::sync::mpsc::SyncSender<Retired>>,
     base: usize,
     pages: u32,
     buddy: Buddy,
@@ -738,6 +791,7 @@ struct State {
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
+    resting_small: BTreeSet<u32>,
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
@@ -746,7 +800,7 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// Pages kept committed after being given back (`SANJAKE_ARENA_KEEP`, default 256 MB):
+    /// Pages kept committed after being given back (`SANJAKE_ARENA_KEEP`, default 64 MB):
     /// one bit per arena page, plus the total kept page count.
     kept_bits: Vec<u64>,
     kept: u32,
@@ -754,7 +808,7 @@ struct State {
 
 /// Up to this many arena pages given back stay committed instead of being
 /// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `SANJAKE_ARENA_KEEP=0` to disable.
+/// Default 64 MB; set `SANJAKE_ARENA_KEEP=0` to disable.
 fn keep_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
@@ -792,6 +846,121 @@ fn settle_resting(
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static ARENA_GENERATION: std::sync::RwLock<u64> = std::sync::RwLock::new(0);
+
+struct Retired {
+    page: u32,
+    order: usize,
+    committed: u32,
+}
+
+// PengVIn's pool maker and trimmer use a single Windows reservation here.
+// Claim free blocks before system calls so concurrent hand-outs cannot reuse them.
+const STOCK_ORDER: usize = 5;
+const STOCK_PAGES: u32 = 1 << STOCK_ORDER;
+
+impl State {
+    fn detach_stock(&mut self, trim: bool) -> Option<(u32, usize)> {
+        if trim {
+            for (word, &bits) in self.kept_bits.iter().enumerate() {
+                if bits == 0 { continue; }
+                let page = word as u32 * 64 + bits.trailing_zeros();
+                for parent in 0..=MAX_ORDER {
+                    let start = page & !((1u32 << parent) - 1);
+                    if !self.buddy.free[parent].remove(&start) { continue; }
+                    let mut order = parent.min(STOCK_ORDER);
+                    while !self.all_kept(page & !((1 << order) - 1), 1 << order) {
+                        order -= 1;
+                    }
+                    for k in (order..parent).rev() {
+                        self.buddy.free[k].insert((page & !((1 << k) - 1)) ^ (1 << k));
+                    }
+                    let first = page & !((1 << order) - 1);
+                    self.unkeep(first, 1 << order);
+                    return Some((first, order));
+                }
+            }
+            return None;
+        }
+        if self.kept + STOCK_PAGES > keep_pages() || self.counted / PAGE as u64 + 2 * STOCK_PAGES as u64 >= self.pages as u64 {
+            return None;
+        }
+        let (parent, start) = (STOCK_ORDER..=MAX_ORDER)
+            .filter_map(|k| self.buddy.free[k].iter().take(32).copied()
+                .find(|p| self.kept_bits[*p as usize / 64] & (0xffff_ffffu64 << (*p % 64)) == 0)
+                .map(|p| (k,p)))
+            .min_by_key(|&(_,p)| p)?;
+        self.buddy.free[parent].remove(&start);
+        for k in (STOCK_ORDER..parent).rev() {
+            self.buddy.free[k].insert(start + (1 << k));
+        }
+        Some((start, STOCK_ORDER))
+    }
+}
+
+fn start_stock_worker(generation: u64, trim: bool) {
+    let name = if trim { "pager-trim" } else { "pager-make" };
+    let spawn = std::thread::Builder::new().name(name.into()).spawn(move || {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(if trim { 25 } else { 100 }));
+            let owner = ARENA_GENERATION.read().unwrap_or_else(|e| e.into_inner());
+            if *owner != generation { return; }
+            if crate::hostmem::commit_tight() != trim { continue; }
+            let (base, page, order) = {
+                let mut guard = state();
+                let Some(st) = guard.as_mut() else { return };
+                if trim && st.kept == 0 { continue; }
+                let Some((page, order)) = st.detach_stock(trim) else { continue };
+                (st.base, page, order)
+            };
+            let pages = 1u32 << order;
+            let len = pages as usize * PAGE;
+            let made = if trim {
+                State::decommit_at(base, page, pages);
+                false
+            } else {
+                // SAFETY: this generation owns this detached, fully free range.
+                let ptr = unsafe { VirtualAlloc((base + page as usize * PAGE) as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+                if !ptr.is_null() {
+                    COMMITTED.fetch_add(len as u64, Relaxed);
+                    add(COMMITS, 1);
+                }
+                !ptr.is_null()
+            };
+            if let Some(st) = state().as_mut() {
+                if made {
+                    st.kept_bits[page as usize / 64] |= 0xffff_ffffu64 << (page % 64);
+                    st.kept += STOCK_PAGES;
+                }
+                st.buddy.give(page, order);
+            }
+            notify_freed(true, FreedSlots::default());
+            if !trim && !made { return; }
+        }
+    });
+    if let Err(error) = spawn { tracing::warn!(%error, name, "pager maintenance worker unavailable"); }
+}
+
+fn start_reclaimer(base: usize, generation: u64) -> Option<std::sync::mpsc::SyncSender<Retired>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Retired>(64);
+    std::thread::Builder::new().name("pager-reclaim".into()).spawn(move || {
+        for item in rx {
+            let arena = ARENA_GENERATION.read().unwrap_or_else(|e| e.into_inner());
+            if *arena != generation {
+                return;
+            }
+            // Wait for descriptor invalidation under STATE, then decommit with neither allocator lock.
+            drop(state());
+            State::decommit_at(base, item.page, item.committed);
+            if let Some(st) = state().as_mut() {
+                st.buddy.give(item.page, item.order);
+            }
+            notify_freed(true, FreedSlots::default());
+        }
+    }).ok()?;
+    Some(tx)
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -800,11 +969,13 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         State {
+            reclaim: None,
             base,
             pages,
             buddy: Buddy::new(pages),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
+            resting_small: BTreeSet::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
@@ -819,8 +990,13 @@ impl State {
         kept: &mut u32,
         page: u32,
         pages: u32,
-    ) {
-        let limit = keep_pages();
+        order: usize,
+        reclaim: Option<&std::sync::mpsc::SyncSender<Retired>>,
+    ) -> bool {
+        if pages == 0 {
+            return true;
+        }
+        let limit = if crate::hostmem::commit_tight() { 0 } else { keep_pages() };
         if limit > 0 && *kept + pages <= limit {
             for p in page..page + pages {
                 let (w, b) = ((p / 64) as usize, p % 64);
@@ -831,9 +1007,14 @@ impl State {
                     *kept += 1;
                 }
             }
-            return;
+            return true;
+        }
+        if reclaim.is_some_and(|tx| tx.try_send(Retired { page, order, committed: pages }).is_ok()) {
+            // Only the reclaimer may publish this block after VirtualFree finishes.
+            return false;
         }
         Self::decommit_at(base, page, pages);
+        true
     }
 
     fn all_kept(&self, page: u32, pages: u32) -> bool {
@@ -886,9 +1067,20 @@ impl State {
     }
 
     fn written_at(base: usize, page: u32, order: usize) -> bool {
+        Self::written_range(base + page as usize * PAGE, PAGE << order)
+    }
+
+    fn written_range(at: usize, len: usize) -> bool {
+        #[cfg(test)]
+        if TEST_WRITE.with(|write| {
+            let (start, end) = write.get();
+            at < end && start < at + len
+        }) {
+            return true;
+        }
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(base + page as usize * PAGE, PAGE << order);
+        let written = f(at, len);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -901,8 +1093,7 @@ impl State {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
-        } else {
-            Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed);
+        } else if Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed, order, self.reclaim.as_ref()) {
             self.buddy.give(page, order);
         }
     }
@@ -916,8 +1107,9 @@ impl State {
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::let_go_at(base, kept_bits, kept, page, committed);
-                buddy.give(page, order);
+                if Self::let_go_at(base, kept_bits, kept, page, committed, order, self.reclaim.as_ref()) {
+                    buddy.give(page, order);
+                }
             },
         );
     }
@@ -1023,7 +1215,7 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let run = if s.occupied() == u16::MAX { 0 } else { longest_free(s.occupied()).1 } as usize;
         if run == 0 {
             return;
         }
@@ -1042,17 +1234,66 @@ impl State {
         self.index(page, s, true);
     }
 
+    /// The slots of `mask` a storage read still writes. The answer comes from
+    /// the reads themselves, so overlapping, failed and cancelled ones need no
+    /// count here. Only split an overlapping range, so unrelated slots stay
+    /// reusable.
+    fn written_slots(&self, page: u32, mask: u16) -> u16 {
+        debug_assert_ne!(mask, 0);
+        let base = self.address(page);
+        let first = mask.trailing_zeros() as usize;
+        let end = 16 - mask.leading_zeros() as usize;
+        if !Self::written_range(base + first * SLOT, (end - first) * SLOT) {
+            return 0;
+        }
+        if end == first + 1 {
+            return mask;
+        }
+        let mut written = 0;
+        for i in first..end {
+            let bit = 1 << i;
+            if mask & bit != 0 && Self::written_range(base + i * SLOT, SLOT) {
+                written |= bit;
+            }
+        }
+        written
+    }
+
+    /// Frees the class's resting slots that no read writes any more.
+    fn settle_slots(&mut self, gpu: bool) {
+        let mut pages = std::mem::take(&mut self.resting_small);
+        pages.retain(|&page| {
+            let mut s = self.small[&page];
+            if s.gpu == gpu {
+                let still = self.written_slots(page, s.resting);
+                if still != s.resting {
+                    s.resting = still;
+                    self.set_small(page, s);
+                }
+            }
+            s.resting != 0
+        });
+        self.resting_small = pages;
+    }
+
+    /// The lowest small page of the class with `n` free slots in a row.
+    fn page_with_run(&self, n: u32, gpu: bool) -> Option<u32> {
+        (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min()
+    }
+
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// if that fits within the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
+            let mut found = self.page_with_run(n, gpu);
+            if found.is_none() && !self.resting_small.is_empty() {
+                self.settle_slots(gpu);
+                found = self.page_with_run(n, gpu);
+            }
             if let Some(page) = found {
                 let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot = first_fit(s.occupied(), n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1075,7 +1316,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, resting: 0, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -1103,7 +1344,7 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, resting: 0, used: u16::MAX });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -1130,10 +1371,15 @@ impl State {
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
+            s.resting |= self.written_slots(page, mask);
+            if s.resting != 0 {
+                self.resting_small.insert(page);
+            }
             self.set_small(page, s);
-            return FreedSlots::single(s.gpu, longest_free(s.used).1);
+            return FreedSlots::single(s.gpu, longest_free(s.occupied()).1);
         }
         self.index(page, self.small[&page], false);
+        self.resting_small.remove(&page);
         self.small.remove(&page);
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
@@ -2062,7 +2308,10 @@ mod tests {
     fn radeon_s_uses_the_category_target_only_with_enough_room_and_no_override() {
         let mb = 1 << 20;
         let card = 8146 * mb;
-        assert_eq!(initial_stream_budget(0, 7378 * mb, card, true), 2500 * mb);
+        assert_eq!(native_radeon_target(7378 * mb, card), 3600 * mb);
+        assert_eq!(native_radeon_target(6701 * mb, card), 3350 * mb + mb / 2);
+        assert_eq!(initial_stream_budget(0, 7378 * mb, card, true), 2304 * mb);
+        assert_eq!(initial_stream_budget(2500 * mb, 7378 * mb, card, true), 2500 * mb);
         assert_eq!(initial_stream_budget(0, 4500 * mb, card, true), 1500 * mb);
         assert_eq!(initial_stream_budget(2300 * mb, 7378 * mb, card, true), 2300 * mb);
         assert_eq!(initial_stream_budget(0, 7378 * mb, card, false), auto_stream_budget(0, 7378 * mb, card));
@@ -2095,6 +2344,38 @@ mod tests {
 #[cfg(test)]
 mod tests_pool {
     use super::*;
+
+    #[test]
+    fn stock_trim_excludes_uncommitted_and_live_neighbors() {
+        let mut st = State::new(0, 128);
+        st.kept_bits[1] = 0xf << 4;
+        st.kept = 4;
+        let (page, order) = st.detach_stock(true).unwrap();
+        assert_eq!((page,order,st.kept), (68,2,0));
+        assert!(st.detach_stock(true).is_none());
+        let mut free = Vec::new();
+        while let Some(p) = st.buddy.take(0) { free.push(p); }
+        assert_eq!(free.len(),124);
+        assert!(free.iter().all(|p| !(68..72).contains(p)));
+        for p in free { st.buddy.give(p,0); }
+        st.buddy.give(page,order);
+        assert_eq!(st.buddy.take(7),Some(0));
+    }
+
+    #[test]
+    fn detached_pages_cannot_be_reallocated_before_reclaim() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut st = State::new(0, 2);
+        st.reclaim = Some(tx);
+        st.kept = keep_pages();
+        let at = st.buddy.take(1).unwrap();
+        st.give(at, 1, 1);
+        assert!(st.buddy.take(0).is_none());
+        let item = rx.try_recv().unwrap();
+        assert_eq!((item.page, item.order, item.committed), (at, 1, 1));
+        st.buddy.give(item.page, item.order);
+        assert_eq!(st.buddy.take(1), Some(at));
+    }
 
     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{
@@ -2213,10 +2494,11 @@ mod tests_pool {
         with_map_pool(3977 * MIB, 2, |t, _| {
             // Captured from the Series S session that stalled at a 2500 MiB
             // total pool and recovered with only that total restored.
-            let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+            let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+            let mut categories = original;
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
-            let changed = unsafe { scale_categories(&title, 2500 * MIB, false) }.unwrap();
+            let changed = unsafe { scale_categories(&title, 2500 * MIB, Scaling::All) }.unwrap();
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
                 10485760, 5242880, 10485760, 655360, 0,
@@ -2225,6 +2507,19 @@ mod tests_pool {
             assert_eq!(t.budget(), 3977 * MIB);
             // The recovered session needed about 3799 MiB despite those
             // reduced category targets. Its required loads must still fit.
+            assert!(t.allows(3799 * MIB));
+            categories = original;
+            let title = Title { categories: (&raw mut categories) as usize, ..title };
+            // SAFETY: same isolated category array, no workers.
+            let scaled = unsafe { scale_categories(&title, 2304 * MIB, Scaling::All) }.unwrap();
+            assert!(scaled[0][1] < changed[0][1]);
+            categories = original;
+            let title = Title { categories: (&raw mut categories) as usize, ..title };
+            // SAFETY: same isolated counters as above.
+            unsafe { scale_categories(&title, 3600 * MIB, Scaling::Vodka) }.unwrap();
+            assert_eq!(categories[..5], [14887, 1388, 1446, 1157, 1446].map(|pages| pages * 65536u64));
+            assert_eq!(categories[5..], original[5..]);
+            assert_eq!(t.budget(), 3977 * MIB);
             assert!(t.allows(3799 * MIB));
         });
     }
@@ -2243,11 +2538,26 @@ mod tests_pool {
                 let mut categories = original;
                 let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
                 // SAFETY: isolated live counters and category array.
-                assert_eq!(unsafe { scale_categories(&title, target, false) }, None);
+                assert_eq!(unsafe { scale_categories(&title, target, Scaling::All) }, None);
                 assert_eq!(categories, original);
                 assert_eq!(t.budget(), native);
             });
         }
+    }
+
+    #[test]
+    fn shared_slots_remain_reserved_until_the_last_storage_write_finishes() {
+        with_map_pool(PAGE as u64, 1, |t, st| {
+            let base = st.slots(t, 2, false).unwrap();
+            st.slots(t, 14, false).unwrap();
+            TEST_WRITE.with(|write| write.set((base, base + SLOT)));
+            st.unslot(t, base, 2, "storage");
+            assert_eq!(st.slots(t, 1, false), Some(base + SLOT));
+            assert_eq!(st.slots(t, 1, false), None);
+            TEST_WRITE.with(|write| write.set((0, 0)));
+            assert_eq!(st.slots(t, 1, false), Some(base));
+            assert!(st.resting_small.is_empty());
+        });
     }
 
     #[test]

@@ -52,6 +52,9 @@ fn heap_bytes(allocator: &Allocator) -> u64 {
 }
 
 unsafe extern "C" {
+    fn sanjake_d3d12ma_keep_empty_heaps(keep: windows::core::BOOL);
+    fn sanjake_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn sanjake_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64) -> u64;
     fn sanjake_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
     fn sanjake_d3d12ma_texture(
         heaps: *mut c_void,
@@ -98,7 +101,20 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "SANJAKE_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
+// The native policy must be selected exactly once, before creating any pool.
+fn keep_empty_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "SANJAKE_TEXHEAP_KEEP_EMPTY";
+        let on = std::env::var_os(name).is_none() || sanjake_core::switch::on(name);
+        // SAFETY: all allocator creation goes through allocator_flags first.
+        unsafe { sanjake_d3d12ma_keep_empty_heaps(on.into()) };
+        on
+    })
+}
+
 fn allocator_flags() -> u32 {
+    keep_empty_on();
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
@@ -130,6 +146,47 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
 /// (`crate::mips` `compact` sizes the stranded space by it.)
 pub(crate) fn block() -> u64 {
     ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(BLOCK, |a| a.block)
+}
+
+// Clancy c3da859/cbc35cb. Exclude the cached heaps from used memory
+// so the cache cannot shrink its own allowance. Reserve half for new work.
+fn empty_limit(figures: Option<crate::cardmem::Figures>, cached: u64, block: u64, pressure: bool) -> u64 {
+    if let Some(f) = figures
+        && f.budget != 0 && f.used > f.target()
+    {
+        return cached.saturating_sub(f.used - f.target()).min(2 * block);
+    }
+    let floor = 2 * block;
+    if pressure {
+        return floor;
+    }
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(cached)));
+    (room / 2).clamp(floor, floor.max(1 << 30))
+}
+
+pub(crate) static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Once per frame, outside the streaming and card budget locks.
+pub(crate) fn trim_empty() {
+    let Some(Some(allocator)) = ALLOCATOR.get() else { return };
+    if !keep_empty_on() {
+        return;
+    }
+    // SAFETY: the pools live for the run and synchronize their own counters.
+    let cached = unsafe { sanjake_d3d12ma_empty_bytes(allocator.raw) };
+    if cached == 0 || (cached <= 2 * allocator.block && !crate::cardmem::over_target()) {
+        return;
+    }
+    let limit = empty_limit(crate::cardmem::figures(), cached, allocator.block, crate::hostmem::commit_tight());
+    if cached > limit {
+        static MIN_MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            std::env::var("SANJAKE_TEXHEAP_EMPTY_MIN_MS")
+                .ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(60_000)
+        });
+        // SAFETY: only empty blocks can be released, under the pool lock.
+        let released = unsafe { sanjake_d3d12ma_keep_empty(allocator.raw, limit, *MIN_MS) };
+        TRIMMED.fetch_add(released, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -260,6 +317,12 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+pub(crate) fn empty_bytes() -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    // SAFETY: the pools live for the run and synchronize their own reads.
+    Some(unsafe { sanjake_d3d12ma_empty_bytes(allocator.raw) })
+}
+
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
 /// texture with a heap of its own, or one not placed here.
 /// (LarpCity PR #5691: heap compaction.)
@@ -327,8 +390,28 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// thins textures then.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, || {
+        crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.budget)
+    })
+}
+
+fn compaction_wanted_with(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    if block == 0 || free < 2 * block {
+        return false;
+    }
+    if free >= block * COMPACT_SLACK_BLOCKS {
+        return card_over || free * 4 >= heaps;
+    }
+    // The caller reports crossing the target. Only query the budget in
+    // the narrow range where the answer changes the decision.
+    card_over && over_budget()
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -356,6 +439,22 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_texture_heaps_follow_headroom_and_commit_pressure() {
+        let mut f = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        assert_eq!(empty_limit(None, 0, BLOCK, false), 2 * BLOCK);
+        assert_eq!(empty_limit(Some(f), 0, BLOCK, false), 1 << 30);
+        assert_eq!(empty_limit(Some(f), 0, BLOCK, true), 2 * BLOCK);
+        f.used = f.target();
+        assert_eq!(empty_limit(Some(f), 8 * BLOCK, BLOCK, false), 4 * BLOCK);
+        assert_eq!(empty_limit(Some(f), BLOCK, BLOCK, false), 2 * BLOCK);
+        f.used += BLOCK;
+        assert_eq!(empty_limit(Some(f), 2 * BLOCK, BLOCK, false), BLOCK);
+        assert_eq!(empty_limit(Some(f), BLOCK, BLOCK, true), 0);
+        f.used = f.budget + BLOCK;
+        assert_eq!(empty_limit(Some(f), 2 * BLOCK, BLOCK, false), 0);
+    }
 
     /// The cache's key holds every field of a description: two that differ
     /// in any one are two keys.
@@ -425,8 +524,10 @@ mod tests {
         let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
-        // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
+        // At two blocks of slack only an actual budget overrun justifies moving.
+        assert!(!super::compaction_wanted_with(40 * B, 38 * B, B, true, || false));
+        assert!(super::compaction_wanted_with(40 * B, 38 * B, B, true, || true));
+        assert!(!super::compaction_wanted_with(40 * B, 39 * B, B, true, || true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
@@ -504,6 +605,14 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+            if keep_empty_on() {
+                let cached = sanjake_d3d12ma_empty_bytes(heaps);
+                assert!(cached > 0);
+                sanjake_d3d12ma_keep_empty(heaps, cached, 0);
+                assert_eq!(sanjake_d3d12ma_empty_bytes(heaps), cached);
+                assert_eq!(sanjake_d3d12ma_keep_empty(heaps, 0, 0), cached);
+                assert_eq!(sanjake_d3d12ma_empty_bytes(heaps), 0);
+            }
         }
     }
 

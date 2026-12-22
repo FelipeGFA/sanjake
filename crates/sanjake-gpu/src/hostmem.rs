@@ -172,11 +172,25 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+static ADDED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+static RETURNED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+fn track(pool: usize, place: usize) -> bool {
+    place == Place::Card as usize && (pool == Pool::Geometry as usize || pool == Pool::RayTracing as usize)
+        && crate::cardzones::times()
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
+    if track(pool as usize, place as usize) {
+        ADDED[pool as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
+    if track(pool, place) {
+        RETURNED[pool].fetch_add(bytes, Ordering::Relaxed);
+    }
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
@@ -434,13 +448,64 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+// Clancy cbc35cb. Sample commit headroom outside the streaming lock.
+// Only idle textures and decoded cache entries are affected. Recovery bands avoid cycling the cache.
+static COMMIT_PRESSURE: AtomicU32 = AtomicU32::new(0);
+
+fn commit_pressure(previous: u32, available: u64) -> u32 {
+    const MIB: u64 = 1 << 20;
+    match available / MIB {
+        0..1536 => 2,
+        1536..2560 if previous == 2 => 2,
+        1536..3072 => 1,
+        3072..5120 if previous != 0 => 1,
+        _ => 0,
+    }
+}
+
+pub fn commit_tight() -> bool {
+    COMMIT_PRESSURE.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn idle_mip_limit(limit: u64) -> u64 {
+    match COMMIT_PRESSURE.load(Ordering::Relaxed) {
+        2 => 0,
+        1 => limit / 2,
+        _ => limit,
+    }
+}
+
+#[test]
+fn commit_pressure_recovers_only_after_the_headroom_margin() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(commit_pressure(0, 3072 * MIB), 0);
+    assert_eq!(commit_pressure(0, 3071 * MIB), 1);
+    assert_eq!(commit_pressure(1, 1535 * MIB), 2);
+    assert_eq!(commit_pressure(2, 2559 * MIB), 2);
+    assert_eq!(commit_pressure(2, 2560 * MIB), 1);
+    assert_eq!(commit_pressure(1, 5119 * MIB), 1);
+    assert_eq!(commit_pressure(1, 5120 * MIB), 0);
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    static WATCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let name = "SANJAKE_COMMIT_PRESSURE";
+        std::env::var_os(name).map_or_else(|| !crate::host::on_wine(), |_| sanjake_core::switch::on(name))
+    });
+    if *WATCH && let Some(available) = crate::host::available_commit_headroom() {
+        let previous = COMMIT_PRESSURE.load(Ordering::Relaxed);
+        let level = commit_pressure(previous, available);
+        if previous != level {
+            COMMIT_PRESSURE.store(level, Ordering::Relaxed);
+            tracing::info!(level, available_mib = available >> 20, "commit pressure changed for idle textures and decompression cache");
+        }
+    }
     let every = if tracing::enabled!(tracing::Level::DEBUG) { EVERY } else { EVERY_RELEASE };
     // (vodka returns here unless `SANJAKE_MEM_LOG` or the debug level is on; this tree's
     // report also comes in a release build, at the longer interval.)
-    let force_info = mem_log_enabled();
+    let force_info = mem_log_enabled() || crate::cardzones::times();
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -461,6 +526,22 @@ pub(crate) fn second() {
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
+    if crate::cardzones::times() {
+        crate::residency::paging_line();
+        for pool in [Pool::RayTracing, Pool::Geometry] {
+            let i = pool as usize;
+            tracing::info!(?pool, allocated = ADDED[i].load(Ordering::Relaxed),
+                returned = RETURNED[i].load(Ordering::Relaxed), live = a.pools[i][Place::Card as usize],
+                "card allocations (cumulative bytes and current live bytes)");
+        }
+        crate::sparse::retention_line();
+        let buffers = crate::heaps::empty_card_bytes();
+        let textures = crate::texheap::empty_bytes();
+        tracing::info!(free = a.free[Place::Card as usize], empty_buffers = buffers,
+            buffer_removed_total = crate::heaps::RETURNED_CARD.load(Ordering::Relaxed),
+            texture_trimmed_total = crate::texheap::TRIMMED.load(Ordering::Relaxed),
+            empty_textures = textures, "card heap bytes (only whole empty heaps reclaimable without moves)");
+    }
     let kept = crate::mips::kept_bytes();
     let list = |place: Place| {
         a.largest(place)

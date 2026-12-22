@@ -109,6 +109,61 @@ pub(crate) fn counts() -> (u64, u64) {
     (SET.load(Relaxed), FAILED.load(Relaxed))
 }
 
+// WDDM paging transfers cover the entire adapter. Only eviction bytes are process-specific.
+fn paging(device: &ID3D12Device) -> Result<[u64; 5], i32> {
+    use windows_sys::Wdk::Graphics::Direct3D::*;
+    use windows_sys::Win32::{Foundation::LUID, System::Threading::GetCurrentProcess};
+    // SAFETY: the device stays alive, both output buffers are writable and each
+    // union member is read only after a successful query of its matching type.
+    unsafe {
+        let id = device.GetAdapterLuid();
+        let mut q = D3DKMT_QUERYSTATISTICS {
+            Type: D3DKMT_QUERYSTATISTICS_ADAPTER,
+            AdapterLuid: LUID { LowPart: id.LowPart, HighPart: id.HighPart },
+            ..Default::default()
+        };
+        let status = D3DKMTQueryStatistics(&raw mut q);
+        if status < 0 {
+            return Err(status);
+        }
+        let p = q.QueryResult.AdapterInformation.PagingTransfer;
+        q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER;
+        q.hProcess = GetCurrentProcess();
+        q.QueryResult = Default::default();
+        let status = D3DKMTQueryStatistics(&raw mut q);
+        if status < 0 {
+            return Err(status);
+        }
+        let evicted = q.QueryResult.ProcessAdapterInformation.CommitmentData.TotalBytesEvictedFromProcess;
+        Ok([evicted, p.BytesTransferredFromMdlToMemory, p.BytesTransferredFromMemoryToMdl,
+            p.BytesTransferredFromApertureToMemory, p.BytesTransferredFromMemoryToAperture])
+    }
+}
+
+pub(crate) fn paging_line() {
+    let Some(host) = crate::host::host() else { return };
+    if crate::host::on_wine() {
+        return;
+    }
+    match paging(&host.device) {
+        Ok([process_evicted, mdl_to_memory, memory_to_mdl, aperture_to_memory, memory_to_aperture]) =>
+            tracing::info!(process_evicted, mdl_to_memory, memory_to_mdl, aperture_to_memory, memory_to_aperture,
+                "WDDM cumulative bytes (transfers adapter-wide)"),
+        Err(status) => tracing::warn!(status, "WDDM paging counters unavailable"),
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 device and WDDM"]
+fn wddm_paging_probe() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: valid output slot for the default adapter.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+    let device = device.unwrap();
+    println!("WDDM bytes {:?}", paging(&device).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

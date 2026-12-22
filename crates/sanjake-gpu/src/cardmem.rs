@@ -120,14 +120,9 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// Leave room for the render targets that arrive after the first streaming burst.
+    /// Keep the same margin for idle cache eviction and detail pressure.
     pub(crate) fn target(&self) -> u64 {
-        let margin = if self.budget < 7680 << 20 {
-            (512 << 20).max(self.budget / 100 * 12)
-        } else {
-            (self.budget / 32).max(MARGIN_LEAST)
-        };
-        self.budget.saturating_sub(margin)
+        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -149,13 +144,12 @@ const MARGIN_LEAST: u64 = 160 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
-/// How long figures are held when no frame begins (a load).
-const HELD: Duration = Duration::from_millis(50);
+/// Bound DXGI polling even when several frames fit in one refresh interval.
+const HELD: Duration = Duration::from_millis(16);
 
-/// The last look at the system: the frame and the time of it, what it
+/// The last look at the system: the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
-    frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     recover_at: Option<Instant>,
@@ -164,12 +158,10 @@ struct Look {
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
-    frame: 0, at: None, figures: None, recover_at: None, heaps: 0, placed: placement::Placement::new(),
+    at: None, figures: None, recover_at: None, heaps: 0, placed: placement::Placement::new(),
 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
+/// The most recent figures and streamed texture heap bytes, cached for [`HELD`].
 fn look() -> (Option<Figures>, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
@@ -194,15 +186,33 @@ fn stable_budget(previous: u64, budget: u64, recover_at: &mut Option<Instant>, n
     budget
 }
 
+// Clancy 05b4857: make a simulated smaller card see the same budget
+// contractions as the real adapter. Keep the existing recovery hysteresis.
+fn followed_budget(asked: u64, system: u64, peak: u64) -> u64 {
+    asked.saturating_sub(peak.saturating_sub(system)).max(asked / 2).min(system)
+}
+
+fn effective_budget(asked: u64, system: u64) -> u64 {
+    static FOLLOW: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| sanjake_core::switch::on("SANJAKE_CARD_BUDGET_FOLLOW"));
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    if asked == 0 {
+        system
+    } else if *FOLLOW {
+        followed_budget(asked, system, PEAK.fetch_max(system, Relaxed))
+    } else {
+        system.min(asked)
+    }
+}
+
 fn refresh_look(l: &mut Look) {
-    let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if l.at.is_some_and(|at| at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
     let previous = l.figures;
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(asked, system),
         system,
         used,
     });
@@ -213,10 +223,96 @@ fn refresh_look(l: &mut Look) {
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed.refresh();
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    l.at = Some(Instant::now());
     add(LOOKS, 1);
+    OVER_TARGET.store(card_most(l.figures) > 0, Relaxed);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
+    }
+    if let Some(host) = crate::host::host() {
+        reserve_look(host, l.figures);
+    }
+}
+
+const RESERVE_SMALL_CARD: u64 = 10 << 30;
+const RESERVE_EVERY: Duration = Duration::from_secs(1);
+const RESERVE_STEP: u64 = 32 << 20;
+const RESERVE_SAID: u64 = 256 << 20;
+const RESERVE_TRIES: u32 = 5;
+
+fn reserve_on(host: &crate::host::Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let memory = host.adapter_memory();
+        let set = std::env::var("SANJAKE_VRAM_RESERVE").ok();
+        let asked = set.as_deref().map(|v| v.trim().to_ascii_lowercase());
+        let on = match asked.as_deref() {
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => false,
+        };
+        tracing::info!(
+            on,
+            card_mb = memory >> 20,
+            "card memory: VRAM reservation for cards under 10 GiB (SANJAKE_VRAM_RESERVE={})",
+            set.as_deref().map_or("auto", str::trim)
+        );
+        on
+    })
+}
+
+struct Reservation {
+    at: Option<Instant>,
+    set: Option<u64>,
+    refused: u32,
+}
+
+static RESERVATION: Mutex<Reservation> = Mutex::new(Reservation { at: None, set: None, refused: 0 });
+
+fn reserve_look(host: &crate::host::Host, figures: Option<Figures>) {
+    let Some(f) = figures else { return };
+    if !reserve_on(host) {
+        return;
+    }
+    let mut r = match RESERVATION.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if r.refused >= RESERVE_TRIES || r.at.is_some_and(|at| at.elapsed() < RESERVE_EVERY) {
+        return;
+    }
+    r.at = Some(Instant::now());
+    let Some([[_, _, available, current], _]) = host.video_memory_groups() else { return };
+    let target = available.max(current).min(f.budget);
+    if target == 0
+        || r.set.is_some_and(|s| s.abs_diff(target) < RESERVE_STEP && current.saturating_add(RESERVE_STEP) >= target)
+    {
+        return;
+    }
+    match host.reserve_video_memory(target) {
+        Ok(()) => {
+            let now = host.video_memory_groups().map_or(target, |[own, _]| own[3]);
+            if r.set.is_none_or(|s| s.abs_diff(target) >= RESERVE_SAID) {
+                tracing::info!(
+                    reserved_mb = now >> 20,
+                    asked_mb = target >> 20,
+                    available_mb = available >> 20,
+                    budget_mb = f.budget >> 20,
+                    "card memory: VRAM reserved via SetVideoMemoryReservation (SANJAKE_VRAM_RESERVE)"
+                );
+            }
+            (r.set, r.refused) = (Some(target), 0);
+        }
+        Err(e) => {
+            r.refused += 1;
+            if r.refused == 1 || r.refused == RESERVE_TRIES {
+                tracing::warn!(
+                    asked_mb = target >> 20,
+                    error = %e,
+                    "card memory: SetVideoMemoryReservation refused"
+                );
+            }
+        }
     }
 }
 
@@ -265,7 +361,14 @@ pub fn texture_drop() -> u32 {
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let detail = if city_detail() { 0 } else { texture_drop() };
+    detail.max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+}
+
+pub fn city_detail() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| sanjake_core::switch::on("SANJAKE_CITY_DETAIL"));
+    *ON
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -349,7 +452,7 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
+const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 /// The pool is full at this many thousandths of its budget.
@@ -362,6 +465,7 @@ const POOL_FULL_MILLI: u64 = 950;
 /// and the level comes back down once the use is under the budget again.
 fn card_most(f: Option<Figures>) -> u32 {
     match f {
+        Some(f) if f.budget == 0 => 0,
         Some(f) if f.used > f.budget => MOST_PRESSURE,
         Some(f) if f.used > f.target() => CARD_OVER_MOST,
         _ => 0,
@@ -431,6 +535,13 @@ impl Pressure {
 
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+static OVER_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Reclaim idle memory even when the player disables mip demotion.
+pub(crate) fn over_target() -> bool {
+    OVER_TARGET.load(Relaxed)
+}
+
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal counts (all, then for the budget) at its last step.
@@ -502,6 +613,9 @@ pub(crate) fn pressure_tick(frame: u64) {
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
+            dxgi_budget_mb = ?card.map(|f| f.system >> 20),
+            local_used_mb = ?card.map(|f| f.used >> 20),
+            detail_target_mb = ?card.map(|f| f.target() >> 20),
             refused,
             short,
             card_over = card_level > 0,
@@ -548,6 +662,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        streamed_free_mb = mb(a.streamed_free),
+        buffer_free_mb = mb(a.free[crate::hostmem::Place::Card as usize].saturating_sub(a.streamed_free)),
+        dxgi_budget_mb = mb(f.system),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -569,6 +686,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    if f.used > f.target() {
+        tracing::info!("placed buffer heaps under pressure: {}", crate::heaps::line());
+    }
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -663,6 +783,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0 || crate::xefg::presents()
+}
+
+// Vodka #1008: start looking for fragmentation before optional placements stop.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler_on()))
 }
 
 fn placement_room() -> u64 {
@@ -775,7 +900,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if ASKED.load(Relaxed) != 0 && f.budget < f.system {
+            " (manual cap or delayed recovery)"
+        } else if f.budget < f.system {
+            " (delayed recovery)"
+        } else {
+            ""
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -798,6 +929,14 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn named_budget_tracks_losses_without_exceeding_the_system_budget() {
+        assert_eq!(followed_budget(8 * GIB, 16 * GIB, 0), 8 * GIB);
+        assert_eq!(followed_budget(8 * GIB, 15 * GIB, 16 * GIB), 7 * GIB);
+        assert_eq!(followed_budget(8 * GIB, 7 * GIB, 16 * GIB), 4 * GIB);
+        assert_eq!(followed_budget(8 * GIB, 3 * GIB, 16 * GIB), 3 * GIB);
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
@@ -825,7 +964,7 @@ mod tests {
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 100 * 12);
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
     }
 
     // LarpCity PR #5691: the streaming pressure.
@@ -834,6 +973,16 @@ mod tests {
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn a_busy_pool_recovers_one_level_per_150_calm_frames() {
+        let mut p = Pressure { level: MOST_PRESSURE, ..Pressure::NEW };
+        let busy = Sample { pool_milli: 999, ..CALM };
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run(&mut p, busy, 149).is_empty());
+            assert_eq!(p.step(busy), Some(level));
+        }
     }
 
     #[test]
@@ -898,6 +1047,7 @@ mod tests {
     fn card_use_alone_raises_according_to_target_and_budget() {
         let f = |used: u64| Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used };
         let target = f(0).target();
+        assert_eq!(card_most(Some(Figures { budget: 0, ..f(1) })), 0);
         assert_eq!(card_most(Some(f(0))), 0);
         assert_eq!(card_most(Some(f(target))), 0);
         assert_eq!(card_most(Some(f(target + 1))), CARD_OVER_MOST);
@@ -918,11 +1068,11 @@ mod tests {
     }
 
     #[test]
-    fn small_budgets_reserve_twelve_percent_or_at_least_512_mib() {
+    fn target_reserves_one_thirty_second_or_at_least_160_mib() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        assert_eq!(f(5226 << 20).target() >> 20, 4598);
-        assert_eq!(f(4096 << 20).target(), (4096 - 512) << 20);
-        assert_eq!(f(256 << 20).target(), 0);
+        assert_eq!(f(6307 << 20).target() >> 20, 6109);
+        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        assert_eq!(f(128 << 20).target(), 0);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }

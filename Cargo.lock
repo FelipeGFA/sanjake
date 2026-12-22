@@ -472,6 +472,7 @@ dependencies = [
  "blake3",
  "opus-pure",
  "sanjake-core",
+ "sanjake-deflate",
  "sanjake-formats",
  "sanjake-game",
  "sanjake-gpu",

@@ -47,15 +47,7 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
-    }
+    pub(crate) type Stamp = std::time::Instant;
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
@@ -77,15 +69,7 @@ mod on {
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted.
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
-        }
-    }
+    pub(crate) type Stamp = std::time::Instant;
 
     const PHASES: usize = 5;
     /// Plain, decoded, stored (failed requests are counted, not timed).
@@ -145,7 +129,7 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        push(&QUEUE_US, queued.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
@@ -190,7 +174,7 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        push(&STATUS_US, submitted.elapsed().as_micros());
     }
 
     /// Requests waiting for a worker after a submission.
@@ -241,6 +225,7 @@ mod on {
             *interval = Some(Instant::now());
         }
         drop(interval);
+        super::super::rereads::report();
         let seconds = since.elapsed().as_secs_f64();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {

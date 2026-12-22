@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 sanjake-core.workspace = true
+sanjake-deflate.workspace = true
 sanjake-gpu.workspace = true
 sanjake-loader.workspace = true
 sanjake-pe.workspace = true

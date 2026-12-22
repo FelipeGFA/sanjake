@@ -1141,7 +1141,10 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     sanjake_hle::reflex::tick_begin();
-    let result = original(state);
+    let result = {
+        let _storage = sanjake_hle::modules::dstorage::simulation();
+        original(state)
+    };
     sanjake_hle::reflex::tick_end();
     result
 }

@@ -5,6 +5,54 @@
 
 use std::time::Duration;
 
+// PengVIn framegen::BaseRate. Count title frames only, including while interpolation is paused.
+#[derive(Default)]
+pub(crate) struct BaseRate {
+    last: Option<std::time::Instant>,
+    elapsed: Duration,
+    frames: u32,
+    streak: u8,
+    paused: bool,
+}
+
+impl BaseRate {
+    pub(crate) fn paused(&mut self, now: std::time::Instant) -> bool {
+        static ENABLED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| sanjake_core::switch::on("SANJAKE_FG_RATE_GUARD"));
+        if !*ENABLED {
+            return false;
+        }
+        if let Some(last) = self.last.replace(now) {
+            self.observe(now.saturating_duration_since(last));
+        }
+        self.paused
+    }
+
+    fn observe(&mut self, step: Duration) {
+        if step >= MAX_INTERVAL {
+            self.elapsed = Duration::ZERO;
+            self.frames = 0;
+            self.streak = 0;
+            return;
+        }
+        self.elapsed += step;
+        self.frames += 1;
+        if self.elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let fps = f64::from(self.frames) / self.elapsed.as_secs_f64();
+        self.elapsed = Duration::ZERO;
+        self.frames = 0;
+        let crossing = if self.paused { fps > 40.0 } else { fps < 30.0 };
+        self.streak = if crossing { self.streak + 1 } else { 0 };
+        if self.streak >= if self.paused { 2 } else { 3 } {
+            self.streak = 0;
+            self.paused = !self.paused;
+            tracing::info!(fps, paused = self.paused, "frame generation: base rate changed");
+        }
+    }
+}
+
 const MAX_INTERVAL: Duration = Duration::from_millis(250);
 const MIN_INTERVAL: Duration = Duration::from_millis(4);
 
@@ -41,6 +89,28 @@ mod tests {
     use super::*;
 
     fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+    #[test]
+    fn base_rate_requires_consecutive_slow_or_fast_seconds() {
+        let mut rate = BaseRate::default();
+        let run = |rate: &mut BaseRate, count, step| {
+            for _ in 0..count {
+                rate.observe(ms(step));
+            }
+        };
+        run(&mut rate, 50, 40);
+        rate.observe(ms(250));
+        run(&mut rate, 50, 40);
+        assert!(!rate.paused);
+        run(&mut rate, 25, 40);
+        assert!(rate.paused);
+        run(&mut rate, 50, 20);
+        run(&mut rate, 40, 25);
+        run(&mut rate, 50, 20);
+        assert!(rate.paused);
+        run(&mut rate, 50, 20);
+        assert!(!rate.paused);
+    }
 
     #[test]
     fn stable_low_fps_remains_eligible() {

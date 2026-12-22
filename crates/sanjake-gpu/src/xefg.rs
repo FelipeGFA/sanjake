@@ -208,6 +208,11 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
+/// Extra pictures reported by Intel's swap chain, excluding the title's presents.
+pub(crate) fn generated_frames() -> u64 {
+    GENERATED.load(Relaxed)
+}
+
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
@@ -304,6 +309,7 @@ struct Running {
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
+    base_rate: crate::fgcadence::BaseRate,
     /// The frames interpolated to each now (the multiplier less one), and the most the card offers.
     interpolated: u32,
     most: u32,
@@ -457,7 +463,10 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new(), interpolated, most });
+    *held() = Some(Running {
+        fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new(),
+        base_rate: crate::fgcadence::BaseRate::default(), interpolated, most,
+    });
     PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
@@ -510,6 +519,11 @@ pub(crate) fn tag(
     // Off in the menu (frame generation off, or another generator named): presented as it is.
     let multiplier = asked();
     if !generating_named() || multiplier < 2 {
+        r.base_rate = crate::fgcadence::BaseRate::default();
+        set_enabled(api, r, false);
+        return None;
+    }
+    if r.base_rate.paused(std::time::Instant::now()) {
         set_enabled(api, r, false);
         return None;
     }

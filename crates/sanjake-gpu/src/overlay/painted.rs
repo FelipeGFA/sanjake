@@ -49,7 +49,7 @@ struct Recorder {
     start: Instant,
     /// The last minute's counted frames: when each ended (ms since `start`) and its time.
     minute: VecDeque<(f64, f32)>,
-    /// The presents' count and the time at the last paint, and the title's frames since.
+    /// Pictures shown and time at the last paint, and the title's frames since.
     counts: (u64, f64, u32),
     last_paint: f64,
     /// When the last frame was noted.
@@ -70,7 +70,7 @@ pub(super) fn frame(presents: u64) {
     let r = held.get_or_insert_with(|| Recorder {
         start: Instant::now(),
         minute: VecDeque::new(),
-        counts: (presents, 0.0, 0),
+        counts: (presents + crate::xefg::generated_frames(), 0.0, 0),
         last_paint: -1e9,
         last_frame: None,
         to_paint: painter(),
@@ -113,14 +113,20 @@ pub(super) fn sized(size: super::perf::Size) {
 
 impl Recorder {
     fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+        self.sample(now, presents, crate::xefg::generated_frames(), super::perf::generation())
+    }
+
+    fn sample(&mut self, now: f64, presents: u64, xess_extra: u64, generation: (u32, &str, bool, bool)) -> Snapshot {
         // Rates over the last paint's while.
-        let (presents0, at0, frames) = self.counts;
+        let (shown0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
         let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
-        self.counts = (presents, now, 0);
+        // Intel presents extra pictures internally, including only those it actually generated.
+        let shown = presents + xess_extra;
+        let screen = (shown - shown0) as f64 / secs;
+        self.counts = (shown, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, _, amd, streamline) = generation;
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
@@ -230,6 +236,18 @@ mod tests {
             last_frame: None,
             to_paint,
         }
+    }
+
+    #[test]
+    fn xess_counts_only_reported_extra_frames() {
+        let mut r = recorder_with(0);
+        r.counts = (150, 0.0, 30);
+        let fg = (2, "XeSS", false, false);
+        let s = r.sample(1000.0, 130, 80, fg);
+        assert_eq!((s.fps, s.screen_fps), (30.0, 60.0));
+        r.counts.2 = 30;
+        let s = r.sample(2000.0, 160, 105, fg);
+        assert_eq!((s.fps, s.screen_fps), (30.0, 55.0));
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.

@@ -190,7 +190,7 @@ enum Command {
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(512..=4294967295))]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).

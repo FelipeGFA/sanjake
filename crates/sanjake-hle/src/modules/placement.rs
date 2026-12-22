@@ -153,6 +153,10 @@ fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
     bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
 }
 
+pub(crate) fn physical_cores() -> Option<usize> {
+    classed_cores().ok().map(|cores| cores.len())
+}
+
 /// The host's cores: of each, its efficiency class and its processors.
 fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
@@ -341,6 +345,13 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+}
+
+/// Logical processors available to the title's frame workers after placement.
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
 fn chosen() -> Option<usize> {

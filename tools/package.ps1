@@ -88,6 +88,11 @@ if (Test-Path -LiteralPath $scripts) {
     Get-ChildItem -LiteralPath $scripts -Filter '*.ps1' -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Out 'scripts') -Force
     }
+    foreach ($f in 'suite.py', 'visual.py', 'LICENSE') {
+        Copy-Necessary (Join-Path $scripts "virage\$f") (Join-Path $Out "scripts\virage\$f")
+    }
+    Copy-Item -LiteralPath (Join-Path $scripts 'virage\zones') -Destination (Join-Path $Out 'scripts\virage\zones') -Recurse
+    Copy-Necessary (Join-Path $repo 'profile_sampler.ps1') (Join-Path $Out 'profile_sampler.ps1')
 }
 
 # Copy runtime DLLs already present in the working tree (local builds), then optionally fetch

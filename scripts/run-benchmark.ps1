@@ -8,6 +8,10 @@ param(
     [string]$Tag = '',
     [int]$RecordSeconds = 0,
     [int]$Route = 0,
+    [ValidateRange(1, 10)][int]$Runs = 1,
+    [switch]$Warmup,
+    [string]$Virage = '',
+    [switch]$Visual,
     [string]$Console = '',
     [string]$Preset = '',
     [string]$RunDir = '',
@@ -34,6 +38,17 @@ if (-not $Tag) { $Tag = 'bench-' + (Get-Date -Format 'yyyyMMdd-HHmmss') }
 if (-not $RunDir) { $RunDir = Join-Path $repoRoot (Join-Path 'logs\benchmark' $Tag) }
 New-Item -ItemType Directory -Force $RunDir | Out-Null
 if (-not $ReportFile) { $ReportFile = Join-Path $RunDir 'report.json' }
+if ($Virage) {
+    if ($Mode -ne 'replay') { throw 'VIrage requires replay mode' }
+    $params = @('run', $Virage, '--out', $RunDir, '--runs', $Runs)
+    if ($Visual) { $params += '--visual' }
+    if ($Warmup) { $params += '--warmup' }
+    if ($Console) { $params += @('--console', $Console) }
+    if ($Preset) { $params += @('--preset', $Preset) }
+    & python -B (Join-Path $PSScriptRoot 'virage\suite.py') @params
+    if ($LASTEXITCODE) { throw 'VIrage failed. See the run folder.' }
+    return
+}
 
 if (-not $Console) {
     $consoleFile = Join-Path $repoRoot 'launcher.ini'
@@ -73,6 +88,7 @@ function Get-RouteSeconds([string]$path) {
 }
 
 function Find-RouteFile([int]$n) {
+    if ($n -eq 1 -and $env:SANJAKE_BENCH_TRACK) { return $env:SANJAKE_BENCH_TRACK }
     foreach ($folder in @((Join-Path $dataDir 'benchmark'), (Join-Path $bin 'benchmark'))) {
         $candidate = Join-Path $folder ("route-$n.txt")
         if (Test-Path -LiteralPath $candidate) { return $candidate }
@@ -100,6 +116,12 @@ if ($Mode -eq 'replay') {
     if (-not $routeFile) { throw "Rota $Route nÃ£o encontrada em benchmark\." }
 }
 
+if ($Runs -gt 1 -or $Warmup) {
+    if ($Mode -ne 'replay') { throw 'Runs and Warmup require replay mode.' }
+    . (Join-Path $PSScriptRoot 'benchmark-series.ps1')
+    Invoke-BenchmarkSeries -Runner $PSCommandPath
+    return
+}
 $started = [DateTime]::UtcNow
 $startedUtc = $started.ToString('yyyy-MM-dd HH:mm:ss')
 $frameTimes = Join-Path $RunDir 'frame-times.csv'
@@ -229,6 +251,12 @@ while ($true) {
         }
         if (-not $benchStarted -and ($content -match 'benchmark: (a recording started by itself|recording a route|a run started by itself|a run starts)')) {
             $benchStarted = $true
+            if ($env:SANJAKE_VIRAGE_VIDEO) {
+                $window = (Get-SanjakeGame).MainWindowHandle
+                if ($window -and $window -ne [IntPtr]::Zero) {
+                    [IO.File]::WriteAllText((Join-Path $RunDir 'window.txt'), $window.ToInt64().ToString())
+                }
+            }
         }
         if ($Mode -eq 'record') {
             if ($content -match 'benchmark: route recorded') {

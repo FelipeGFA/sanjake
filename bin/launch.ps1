@@ -28,7 +28,7 @@ if (-not (Test-Path -LiteralPath $title -PathType Leaf)) { throw "no game at ${t
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ card_times = 'off'; mods = 'on'; perf_overlay = 'small'; frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'drawn'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = '2'; game_taa = 'auto'; subrender_workers = 'default'; kept_mips_mb = 'default'; pipeline_bg_threads = 'default' }
+$opt = @{ card_times = 'off'; mods = 'on'; perf_overlay = 'small'; frame_rate = 'default'; card_budget = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'drawn'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = '2'; game_taa = 'auto'; subrender_workers = 'default'; kept_mips_mb = 'default'; pipeline_bg_threads = 'default' }
 . (Join-Path $PSScriptRoot 'sanjake-engine.ps1')
 $opt.skip_intro = 'on'
 $opt.store_owned = ''
@@ -213,7 +213,13 @@ function Get-Xess {
 $xess = $opt['xess_fg'] -ne 'off' -and (Get-Xess)
 
 # Only these switches: none taken over from the shell this is started in.
+$benchTrackKeep = $env:SANJAKE_BENCH_TRACK
+$benchSceneKeep = $env:SANJAKE_BENCH_SCENE
 Get-ChildItem env:SANJAKE_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+if ($BenchMode -eq 'replay') {
+    if ($benchTrackKeep) { $env:SANJAKE_BENCH_TRACK = $benchTrackKeep }
+    if ($benchSceneKeep) { $env:SANJAKE_BENCH_SCENE = $benchSceneKeep }
+}
 # Keep cache and data outside the source repository (required by sanjake-core policy).
 $env:SANJAKE_CACHE_DIR = if ($prefs.cache_dir) { $prefs.cache_dir } else { Join-Path $env:LOCALAPPDATA 'sanjake\cache' }
 $env:SANJAKE_DATA_DIR = if ($prefs.data_dir) { $prefs.data_dir } else { Join-Path $env:LOCALAPPDATA 'sanjake\data' }
@@ -276,6 +282,10 @@ if ($opt['kept_mips_mb'] -ne 'default') { $env:SANJAKE_KEPT_MIPS_MB = $opt['kept
 if ($opt['pipeline_bg_threads'] -ne 'default') { $env:SANJAKE_PIPELINE_BACKGROUND_THREADS = $opt['pipeline_bg_threads'] }
 $env:SANJAKE_NO_SPEED_DROP = '1'
 $env:SANJAKE_STREAM_PRESSURE = '1'
+$env:SANJAKE_DEFER_LISTS = '0'
+$env:SANJAKE_HEAP_GAP = '4096'
+$env:SANJAKE_COPY_MEMO = '1'
+$env:SANJAKE_TEXTURE_AT_CACHE = '1'
 $env:SANJAKE_PERF_OVERLAY = $opt.perf_overlay
 if ($opt.card_times -eq 'on') { $env:SANJAKE_CARD_TIMES = '1' }
 Set-EngineOptions $opt
@@ -330,6 +340,12 @@ try {
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
+if ($opt['card_budget'] -notin @('', 'default')) {
+    if ($opt['card_budget'] -notmatch '^[0-9]{1,10}$' -or [long]$opt['card_budget'] -lt 512 -or [long]$opt['card_budget'] -gt [uint32]::MaxValue) {
+        throw 'card_budget must be default or an integer of at least 512 MB'
+    }
+    $args_ += @('--card-budget', $opt['card_budget'])
+}
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
 $args_ += '--'
 if (-not $Intro -and $opt.skip_intro -eq 'on') { $args_ += '-skipToIIS' }

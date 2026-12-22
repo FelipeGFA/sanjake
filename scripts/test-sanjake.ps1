@@ -11,6 +11,7 @@ try {
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo $ps), [ref]$tokens, [ref]$errors)
         if ($errors.Count -gt 0) { throw ("${ps}: " + $errors[0].Message) }
     }
+    & (Join-Path $repo 'scripts\test-benchmark-series.ps1')
     node --check (Join-Path $repo 'launcher\ui\app.js')
     if ($LASTEXITCODE -ne 0) { throw 'app.js inválido' }
     node --check (Join-Path $repo 'launcher\ui\i18n.js')

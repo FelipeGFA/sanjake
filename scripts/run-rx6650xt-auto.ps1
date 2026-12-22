@@ -39,7 +39,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 $ini = Join-Path $repoRoot 'options.ini'
 $opt = @{
     mods = 'on'; perf_overlay = 'default'
-    frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'
+    frame_rate = 'default'; card_budget = 'default'; stream_budget = 'default'; wave_lanes = 'default'
     darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'
     mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'
     audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on'
@@ -203,6 +203,12 @@ $cfgLines.Add("=========================================")
 Set-Content -LiteralPath $LogFile -Value $cfgLines -Encoding UTF8
 
 $args_ = @('run', "`"$title`"", '--execute', '--console', 'series-s')
+if ($opt['card_budget'] -notin @('', 'default')) {
+    if ($opt['card_budget'] -notmatch '^[0-9]{1,10}$' -or [long]$opt['card_budget'] -lt 512 -or [long]$opt['card_budget'] -gt [uint32]::MaxValue) {
+        throw 'card_budget must be default or an integer of at least 512 MB'
+    }
+    $args_ += @('--card-budget', $opt['card_budget'])
+}
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
 $args_ += @('--', '-skipToIIS')
 

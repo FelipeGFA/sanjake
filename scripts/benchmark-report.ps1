@@ -54,6 +54,7 @@ function Round2($v) {
     return [math]::Round([double]$v, 2)
 }
 function Find-RouteFile([int]$n) {
+    if ($n -eq 1 -and $env:SANJAKE_BENCH_TRACK) { return $env:SANJAKE_BENCH_TRACK }
     if ($n -lt 1) { return $null }
     foreach ($folder in @((Join-Path $DataDir 'benchmark'), (Join-Path $BinDir 'benchmark'))) {
         $candidate = Join-Path $folder ("route-$n.txt")
@@ -109,7 +110,7 @@ $routeSaved = [bool]($routeFile -and (Test-Path -LiteralPath $routeFile))
 # Engine result: one BENCH_RESULT line from bench.rs (precise gameplay phase).
 $metrics = $null
 $metricsSource = 'none'
-$m = [regex]::Matches($logText, 'BENCH_RESULT mode=(\w+) route=(\d+) seconds=([\d.]+) frames=(\d+) average=([\d.]+) low1=([\d.]+) low01=([\d.]+) least=([\d.]+) most=([\d.]+) median_ms=([\d.]+) p99_ms=([\d.]+)')
+$m = [regex]::Matches($logText, 'BENCH_RESULT mode=(\w+) route=(\d+) seconds=([\d.]+) frames=(\d+) average=([\d.]+) low1=([\d.]+) low01=([\d.]+) least=([\d.]+) most=([\d.]+) median_ms=([\d.]+) p99_ms=([\d.]+)(?: p95_ms=([\d.]+) over33=(\d+) over50=(\d+) over100=(\d+))?')
 if ($m.Count -gt 0) {
     $g = $m[$m.Count - 1].Groups
     $least = [double]$g[8].Value
@@ -123,6 +124,10 @@ if ($m.Count -gt 0) {
         most = [double]$g[9].Value
         medianMs = [double]$g[10].Value
         p99Ms = [double]$g[11].Value
+        p95Ms = $(if ($g[12].Success) { [double]$g[12].Value })
+        over33 = $(if ($g[13].Success) { [int]$g[13].Value })
+        over50 = $(if ($g[14].Success) { [int]$g[14].Value })
+        over100 = $(if ($g[15].Success) { [int]$g[15].Value })
         worstMs = $(if ($least -gt 0) { 1000.0 / $least } else { $null })
     }
     $metricsSource = 'engine'
@@ -180,6 +185,10 @@ function Read-FrameTimes([string]$path, [double]$windowSeconds) {
         most = 1000.0 / $sorted[0]
         medianMs = $median
         p99Ms = $sorted[$p99Index]
+        p95Ms = $sorted[$count - 1 - [int][math]::Floor(($count - 1) * 0.05)]
+        over33 = @($sorted.Where({ $_ -gt 33.33 })).Count
+        over50 = @($sorted.Where({ $_ -gt 50 })).Count
+        over100 = @($sorted.Where({ $_ -gt 100 })).Count
         worstMs = $worst
     }
 }
@@ -272,6 +281,10 @@ $report = [ordered]@{
     finishedUtc = $FinishedUtc
     reason = $Reason
     metricsSource = $metricsSource
+    p95Ms = $metrics.p95Ms
+    over33 = $metrics.over33
+    over50 = $metrics.over50
+    over100 = $metrics.over100
     durationSeconds = $(if ($metrics) { Round2 $metrics.seconds } else { $null })
     frames = $(if ($metrics) { $metrics.frames } else { $null })
     averageFps = $(if ($metrics) { Round2 $metrics.average } else { $null })

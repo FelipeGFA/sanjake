@@ -79,9 +79,9 @@ const LONGEST: Duration = Duration::from_secs(900);
 /// The player is held at a route's start at least this long, and until the title says the
 /// collision around him is loaded, at most that long.
 const HOLD_LEAST: Duration = Duration::from_secs(3);
-const HOLD_MOST: Duration = Duration::from_secs(20);
+const HOLD_MOST: Duration = Duration::from_secs(45);
 /// A route whose game clock stays still this long while presents keep coming is blocked.
-const STALL_AFTER: Duration = Duration::from_secs(4);
+const STALL_AFTER: Duration = Duration::from_secs(15);
 const STALL_PRESENTS: usize = 10;
 
 fn stalled(quiet: Duration, presents: usize) -> bool {
@@ -142,6 +142,7 @@ struct Bench {
     /// The seconds of the routes shown so far and this one.
     played: Duration,
     plan: Plan,
+    scene: Option<String>,
     /// The weather and the clock are set.
     weathered: bool,
     /// Since when the route's start is being set up ([`PREPARING`]; none: not begun).
@@ -204,6 +205,12 @@ fn dir() -> PathBuf {
 /// A file of the benchmark's and its text: the data folder's (a recording made here), else
 /// the one given with the package, beside `sanjake.exe`.
 fn file(name: &str) -> Option<(PathBuf, String)> {
+    if name == "route-1.txt" {
+        if let Some(path) = std::env::var_os("SANJAKE_BENCH_TRACK") {
+            let path = PathBuf::from(path);
+            return std::fs::read_to_string(&path).ok().map(|text| (path, text));
+        }
+    }
     let given = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("benchmark")));
     [Some(dir()), given]
         .into_iter()
@@ -490,6 +497,14 @@ fn plan() -> Plan {
 }
 
 fn new_bench(route: usize, record: bool, (shots, length): Route, rest: Vec<(usize, Vec<Shot>, Duration)>) -> Bench {
+    let scene = std::env::var("SANJAKE_BENCH_SCENE").ok().filter(|s| {
+        !record && matches!(s.as_str(), "rain-day-night" | "day-night" | "fast-drive")
+    });
+    let plan = match scene.as_deref() {
+        Some("rain-day-night") => Plan { weather: Some("am_rain".into()), ..Plan::default() },
+        Some(_) => Plan::default(),
+        None => plan(),
+    };
     Bench {
         started: Instant::now(),
         route,
@@ -506,7 +521,8 @@ fn new_bench(route: usize, record: bool, (shots, length): Route, rest: Vec<(usiz
         walls: Vec::new(),
         rest,
         played: length,
-        plan: plan(),
+        plan,
+        scene,
         weathered: false,
         preparing: None,
         failed: None,
@@ -845,6 +861,8 @@ fn show(camera: i32, shot: &Shot, player: natives::Entity) {
     call(SET_CAM_COORD, &[handle, at[0], at[1], 0]);
     call(SET_CAM_ROT, &[handle, turned[0], turned[1], 2, 0]);
     call(SET_CAM_FOV, &[handle, float(shot.fov)]);
+    call(SET_CAM_ACTIVE, &[handle, 1]);
+    call(RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
     call(SET_ENTITY_COORDS, &[player[0], player[1], carried[0], carried[1], 0, 0, 0, 0, float(-1.0)]);
 }
 
@@ -1029,7 +1047,19 @@ pub(crate) fn frame() {
         return;
     }
     // This frame is drawn a step of the game's clock after the one before.
+    let previous = b.clock;
     b.clock += step;
+    if let Some(scene) = b.scene.as_deref() {
+        let hour = scene_hour(scene, b.clock, b.length);
+        let changed = b.plan.clock != Some((hour, 0));
+        if changed {
+            call(SET_CLOCK_TIME, &[u64::from(hour), 0, 0, 0]);
+            b.plan.clock = Some((hour, 0));
+        }
+        if changed || previous.is_zero() || previous.as_secs() != b.clock.as_secs() {
+            tracing::info!(ms = b.clock.as_millis() as u64, hour, scene = ?b.scene, "benchmark: scene");
+        }
+    }
     if !step.is_zero() {
         b.clock_at = Instant::now();
         b.frames_at_clock = b.frames.len();
@@ -1039,6 +1069,24 @@ pub(crate) fn frame() {
         b.shown = Some(shot.camera);
         b.rode += 1;
     }
+}
+
+// VIrage v0.7.0 tracks/zones: fast-drive changes at 30, 60 and 90 seconds.
+fn scene_hour(scene: &str, elapsed: Duration, length: Duration) -> u32 {
+    let night = if scene == "fast-drive" {
+        matches!(elapsed.as_secs(), 30..60 | 90..)
+    } else {
+        elapsed >= length / 2
+    };
+    if night { 22 } else { 12 }
+}
+
+#[test]
+fn virage_clock_changes_at_track_boundaries() {
+    let hour = |s, t| scene_hour(s, Duration::from_millis(t), Duration::from_secs(45));
+    assert_eq!(hour("rain-day-night", 22499), 12);
+    assert_eq!(hour("rain-day-night", 22500), 22);
+    assert_eq!([0, 30, 60, 90, 120].map(|t| hour("fast-drive", t * 1000)), [12, 22, 12, 22, 22]);
 }
 
 /// After a run or a recording: the weather and the clock handed back, the title's own
@@ -1073,7 +1121,7 @@ fn restore() {
 /// A run or recording's numbers, in one line a log reader can pick out.
 fn log_result(mode: &str, route: usize, r: &Result_, least: f32, most: f32) {
     tracing::info!(
-        "BENCH_RESULT mode={} route={} seconds={:.1} frames={} average={:.1} low1={:.1} low01={:.1} least={:.1} most={:.1} median_ms={:.2} p99_ms={:.2}",
+        "BENCH_RESULT mode={} route={} seconds={:.1} frames={} average={:.1} low1={:.1} low01={:.1} least={:.1} most={:.1} median_ms={:.2} p99_ms={:.2} p95_ms={:.2} over33={} over50={} over100={}",
         mode,
         route,
         r.seconds,
@@ -1084,7 +1132,7 @@ fn log_result(mode: &str, route: usize, r: &Result_, least: f32, most: f32) {
         least,
         most,
         r.median_ms,
-        r.p99_ms
+        r.p99_ms, r.p95_ms, r.over[0], r.over[1], r.over[2]
     );
 }
 
@@ -1203,6 +1251,8 @@ struct Result_ {
     most: f32,
     median_ms: f32,
     p99_ms: f32,
+    p95_ms: f32,
+    over: [usize; 3],
 }
 
 /// Frames a second from the mean of the longest `share` of the frame times (at least one).
@@ -1229,6 +1279,8 @@ fn result(frames: &[f32]) -> Option<Result_> {
         most: 1000.0 / sorted[sorted.len() - 1],
         median_ms: at(0.5),
         p99_ms: at(0.01),
+        p95_ms: at(0.05),
+        over: [33.33, 50.0, 100.0].map(|ms| sorted.partition_point(|&frame| frame > ms)),
     })
 }
 
@@ -1520,6 +1572,10 @@ mod tests {
         assert!((r.low_01 - 20.0).abs() < 0.01);
         assert!((r.least - 20.0).abs() < 0.01 && (r.most - 100.0).abs() < 0.01);
         assert!((r.median_ms - 10.0).abs() < 0.01 && (r.p99_ms - 50.0).abs() < 0.01);
+        assert_eq!(r.p95_ms, 10.0);
+        assert_eq!(r.over, [10, 0, 0]);
+        frames.extend([33.33, 100.0, 101.0]);
+        assert_eq!(result(&frames).unwrap().over, [12, 2, 1]);
         assert!(result(&frames[..5]).is_none());
     }
 

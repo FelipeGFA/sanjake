@@ -2,6 +2,27 @@
 
 Notas de versão do SANJAKE em português. O histórico anterior à 0.1.1 está em [CHANGELOG.md](CHANGELOG.md).
 
+## [0.1.4] - 2026-12-22
+
+### Adicionado
+
+- O launcher permite repetir benchmarks com aquecimento opcional. O relatório separa rodadas interrompidas e mostra a mediana e a variação dos FPS.
+- Sete rotas do VIrage e comparação de vídeos gravados. As rotas exigem Python 3.11 ou superior. A comparação visual também requer FFmpeg, OpenCV e NumPy.
+
+### Corrigido
+
+- O painel pequeno do F9 agora soma os quadros extras informados pelo XeSS ao FPS do jogo.
+- A fila de envio pode acordar quando a última cópia pendente do heap termina. O diagnóstico de quadros longos separa as esperas da iluminação e da fase 11.
+
+### Alterado
+
+- Ajustes no cache do DirectStorage, na distribuição do trabalho entre threads e no temporizador de alta resolução dos quadros.
+
+- Adaptações do [Vodka 0.8.1](https://github.com/skuza-oss/vodka/tree/da4549a) e do [Clancy 1.11.0](https://github.com/ka1qux/clancy-larp/tree/5f75983) para CPU e texturas. O SANJAKE reutiliza layouts de textura, cálculos de upload e buffers temporários. Leituras de mips em buffers privados dispensam uma cópia.
+- Com orçamento baixo de VRAM, os tiles passam a usar heaps dedicados de 16 MiB. Quando o limite de memória comprometida do Windows se aproxima, o cache de mips ociosos diminui. Novas opções controlam blocos de geometria, compartilhamento de memória e orçamento manual.
+- A tradução de shaders tenta primeiro a condição mais recente e repete na ordem original se a tabela lotar. Passes grandes de rastros e espalhamento de luz são divididos. Ajustes na resolução de MSAA, no filtro de viés de mip e na retenção dos recursos da geração de quadros.
+- Adicionadas threads temporárias de inicialização com cache aquecido, liberação gradual de DXIL, reutilização de heaps vazios, iluminação dividida com preservação do filtro dos espelhos e um passe independente de profundidade para o MVFG.
+
 ## [0.1.3] - 2026-12-19
 
 ### Alterado

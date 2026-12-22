@@ -3,6 +3,27 @@
 Changes of SANJAKE (and of the `iceboerg00/larp-amd` fork before it) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.4] - 2026-12-22
+
+### Added
+
+- Run repeated benchmarks with an optional warmup from the launcher. The report separates interrupted runs and shows median FPS and variability.
+- Replay seven VIrage routes and compare recorded videos. Route playback requires Python 3.11 or later. Visual comparisons also require FFmpeg, OpenCV and NumPy.
+
+### Fixed
+
+- The small F9 panel now counts extra frames reported by XeSS instead of repeating the game's frame rate.
+- The submission thread can wake when the last pending heap copy completes. Long-frame diagnostics now separate waits for lighting and phase 11.
+
+### Changed
+
+- Updated DirectStorage caching, CPU work scheduling and high-resolution frame pacing.
+
+- Adapted texture streaming and CPU optimizations from [Vodka 0.8.1](https://github.com/skuza-oss/vodka/tree/da4549a) and [Clancy 1.11.0](https://github.com/ka1qux/clancy-larp/tree/5f75983). Texture layouts and upload footprints are cached, private mip reads bypass a copy, and shadow refresh reuses scratch storage.
+- On tight VRAM budgets, sparse tiles use dedicated 16 MiB heaps. Windows commit pressure reduces the idle mip cache. Optional settings control geometry chunks, alias packing and manual budget tracking.
+- Shader translation tries the newest lane condition first and retries in the original order if the table fills. Oversized trail and scattering dispatches run in parts. Updated MSAA resolve checks, mip bias filtering and frame generation resource lifetimes.
+- Added temporary startup workers for warm caches, incremental DXIL release, empty texture heap reuse, split lighting with mirror filter preservation and an independent MVFG depth pass.
+
 ## [0.1.3] - 2026-12-19
 
 ### Changed

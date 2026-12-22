@@ -64,6 +64,8 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
+mod detail;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -478,9 +480,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` of a texture with description flag 0x40 that still
+    /// names memory: the title's assert at 0x144FB0508.
+    ReleaseFlag40,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -656,6 +661,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
             loop {
                 let entry = Entry(entries + 16 * i as usize);
                 let texinfo = entry.texinfo();
+                if sanjake_hle::cardmem::city_detail() {
+                    detail::sync(texinfo, false);
+                }
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
                 if cur >= w {
@@ -1135,6 +1143,9 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
                 }
             }
         }
+    }
+    if sanjake_hle::cardmem::city_detail() {
+        detail::sync(texinfo, true);
     }
     // SAFETY: as above; `tex_mip_slot_push_free_q(texinfo)`.
     unsafe {
@@ -1753,7 +1764,19 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
     let t = at();
-    let c = &t.m.calls;
+    // SAFETY: the title passes a live texture and consumes the parts synchronously.
+    unsafe {
+        release_with(texture, |parts| {
+            t.call1(t.m.calls.release_parts, parts.at() as u64);
+        });
+    }
+    0
+}
+
+/// # Safety
+/// The texture and any depth attributes must be live and writable for
+/// the duration of the title's release. The callback must consume the parts.
+unsafe fn release_with(texture: u64, release_parts: impl FnOnce(&Block<32>)) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1761,7 +1784,16 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508: an assert, `int3` then `jmp 0x144FB0479`: the
+            // title goes on with the release below and leaves the memory
+            // to its owner. The title's own textures do not reach it; a
+            // script picture given back (a mod's `picture_release`) does.
+            warn(Warn::ReleaseFlag40, || {
+                format!(
+                    "tex_release of a texture with description flag 0x40 and memory {memory:#x} (the title's assert \
+                     at 0x144fb0508); released as the title goes on after it, the memory left to its owner"
+                )
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1801,14 +1833,15 @@ extern "system" fn release(texture: u64) -> u64 {
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
-                let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let t = at();
+                let at = t.call2(t.m.calls.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
             }
         }
         // 0x144FB04BC
-        t.call1(c.release_parts, parts.at() as u64);
+        release_parts(&parts);
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
@@ -1816,7 +1849,6 @@ extern "system" fn release(texture: u64) -> u64 {
             ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
-    0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2654,6 +2686,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
         ("tex_rows_u32_read_from_memory_q", &m.rows_from_memory, rows_from_memory as *const () as usize),
     ];
+    if sanjake_hle::cardmem::city_detail() {
+        replacements.push(("tex_mip_top_detail", &detail::TOP, detail::top as *const () as usize));
+        replacements.push(("tex_mip_slot_is_ready_q", &detail::READY, detail::ready as *const () as usize));
+    }
     for ((name, hook), f) in FILLS.iter().zip(&m.fills) {
         replacements.push((*name, &f.function, *hook as *const () as usize));
     }
@@ -2720,6 +2756,41 @@ mod row_tests {
         });
         layer::field_names(handle, true);
         handle
+    }
+
+    #[test]
+    fn release_flag40_keeps_borrowed_memory_and_releases_the_object() {
+        for (flags, memory, object) in [(0, 123, 9), (0x40, 0, 7), (0x40, 123, 0), (0x40, 456, 9)] {
+            let mut tex = Block::<0x50>::new();
+            tex.0[0x44] = flags;
+            tex.u64(0x18, memory);
+            tex.u64(0x20, object);
+            let mut released = None;
+            // SAFETY: a complete non-depth fixture without an owned GPU address.
+            unsafe {
+                release_with(tex.at_mut() as u64, |parts| {
+                    released = Some((parts.get64(0), parts.get64(8)));
+                });
+            }
+            assert_eq!(released, Some((object, 0)));
+            assert_eq!(tex.get64(0x18), memory);
+            assert_eq!(tex.get64(0x20), 0);
+        }
+        assert!(WARNED[Warn::ReleaseFlag40 as usize].load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn release_flag40_drops_the_loaded_field_reference_after_parts() {
+        let handle = loaded(&[1; 32], 32);
+        let mut tex = Block::<0x50>::new();
+        tex.0[0x44] = 0x40;
+        tex.u64(0x18, handle);
+        // SAFETY: non-depth fixture with a live loaded handle and no owned address.
+        unsafe {
+            release_with(tex.at_mut() as u64, |_| assert!(layer::is_loaded(handle)));
+        }
+        assert!(!layer::is_loaded(handle));
+        assert_eq!(tex.get64(0x18), handle);
     }
 
     #[test]

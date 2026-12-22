@@ -95,7 +95,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -826,9 +827,47 @@ impl Hosted {
         self.early_state.drained(&UNDRAINED);
     }
 
+    // D3D12 exposes the requested heap, not WDDM's transient residency.
+    fn spilled_texture(&self) -> Option<(ID3D12Resource, u64)> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| sanjake_core::switch::on("SANJAKE_MIP_SPILL"));
+        if self.kind != MIP_HANDLE || !*ON || !crate::cardmem::over_target() || crate::hostmem::commit_tight()
+            || self.desc.Flags != D3D12_RESOURCE_FLAG_NONE || self.desc.SampleDesc.Count != 1
+        {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let bytes = crate::hostmem::allocation_bytes(&self.desc)?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: identical texture layout and initial state. Unsupported heaps fall back to the normal allocator.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &self.desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut resource).ok()?;
+        }
+        let resource = resource?;
+        crate::hostmem::committed(crate::hostmem::Pool::Streamed, &heap, &resource);
+        Some((resource, bytes))
+    }
+
+    pub(crate) fn spilled(&self) -> bool {
+        if self.heap() != 0 { return false; }
+        let Some(resource) = self.made() else { return false };
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: resource lives through the query.
+        unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_ok()
+            && matches!(crate::hostmem::place_of(&heap), crate::hostmem::Place::Pc)
+    }
+
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = sanjake_tracy::zone!("texture events: a host texture for the placement");
-        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        let (texture, bytes) = self.spilled_texture().or_else(|| crate::resource::placed_host_texture(&self.title))?;
         // SAFETY: a live resource. Its allocation size was already returned by the allocator.
         let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
@@ -954,6 +993,211 @@ struct Entry {
     chain: [u64; crate::writers::DEPTH],
 }
 
+/// Which title slots the registry may know, asked without its lock
+/// ([`forget_shown`]). Most slots made again or made null never showed a
+/// texture of the registry, and each took the lock to find that out.
+mod shown {
+    use std::collections::hash_map::Entry;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    /// The filter helps only while most buckets are empty. With 10,000
+    /// slots in tables of 24 spread over a heap, 74 % of 32,768 buckets
+    /// (64 KiB) are, 29 % of 8,192 and 1 % of 2,048.
+    const BITS: u32 = 15;
+
+    /// How many entries of the [`Counted`] maps that share it have their
+    /// slot in each bucket, and how many [`Claim`]s.
+    ///
+    /// A count is raised before its entry is in a map and lowered after it
+    /// is out, so it is never below the entries there are. That alone does
+    /// not say what a thread inside the registry's lock is about to do: it
+    /// may have taken the slot's old entry out and not put the new one in.
+    /// Whoever may do that claims the slot before it takes the lock. So a
+    /// bucket read as 0 without the lock says that no slot of the bucket is
+    /// in a map, and that no thread that may note one has the lock.
+    pub(super) struct Filter([AtomicU16; 1 << BITS]);
+
+    /// The slot at `handle` is about to be noted, or what is known of it
+    /// changed in more than one step, by a thread that is yet to take the
+    /// registry's lock: until this is dropped, after the last of it, the
+    /// bucket of the slot does not read 0 ([`Filter::claim`]).
+    pub(super) struct Claim<'a> {
+        filter: &'a Filter,
+        handle: u64,
+    }
+
+    impl Claim<'_> {
+        pub(super) fn handle(&self) -> u64 {
+            self.handle
+        }
+    }
+
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            self.filter.change(self.handle, one_less);
+        }
+    }
+
+    /// A bucket that reached the top no longer says how many there are: it
+    /// stays, and its slots are looked up under the lock from then on.
+    const fn one_more(count: u16) -> u16 {
+        count.saturating_add(1)
+    }
+
+    /// (From 0, which no removal can find: the count is wrong, and what may
+    /// be in the maps must not be missed, so the bucket stays in use.)
+    const fn one_less(count: u16) -> u16 {
+        match count {
+            0 | u16::MAX => u16::MAX,
+            n => n - 1,
+        }
+    }
+
+    const fn bucket(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BITS)) as usize
+    }
+
+    impl Filter {
+        pub(super) const fn new() -> Self {
+            Self([const { AtomicU16::new(0) }; 1 << BITS])
+        }
+
+        /// Whether the slot at `handle` may be in a map, or come to one
+        /// under a lock taken already: never no for one that is or does.
+        ///
+        /// Every change of a count is a read-modify-write, so a 0 read here
+        /// comes after all that led to it: the entries counted before are
+        /// out and the claims before are over, and a claim this does not
+        /// see is made after, its lock not taken yet.
+        pub(super) fn may_have(&self, handle: u64) -> bool {
+            self.0[bucket(handle)].load(Ordering::Acquire) != 0
+        }
+
+        /// To be called before the registry's lock is taken.
+        pub(super) fn claim(&self, handle: u64) -> Claim<'_> {
+            self.change(handle, one_more);
+            Claim { filter: self, handle }
+        }
+
+        /// (Claims come and go without the registry's lock: no plain store.)
+        fn change(&self, handle: u64, next: fn(u16) -> u16) {
+            let _ = self.0[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
+        }
+    }
+
+    /// A map by title slot that keeps its [`Filter`] (if it has one: a
+    /// registry of a test may have none) in step: the map itself changes
+    /// only here, so no change can be left uncounted.
+    pub(super) struct Counted<V> {
+        map: crate::host::FastMap<u64, V>,
+        filter: Option<&'static Filter>,
+    }
+
+    impl<V> Default for Counted<V> {
+        fn default() -> Self {
+            Self { map: Default::default(), filter: None }
+        }
+    }
+
+    impl<V> std::ops::Deref for Counted<V> {
+        type Target = crate::host::FastMap<u64, V>;
+        fn deref(&self) -> &Self::Target {
+            &self.map
+        }
+    }
+
+    impl<V> Counted<V> {
+        pub(super) fn new(filter: &'static Filter) -> Self {
+            Self { map: Default::default(), filter: Some(filter) }
+        }
+
+        pub(super) fn get_mut(&mut self, handle: &u64) -> Option<&mut V> {
+            self.map.get_mut(handle)
+        }
+
+        pub(super) fn insert(&mut self, handle: u64, value: V) -> Option<V> {
+            // Counted before it is there. One in its place is one entry
+            // still, and the count does not read 0 meanwhile.
+            if let Some(filter) = self.filter {
+                filter.change(handle, one_more);
+            }
+            let old = self.map.insert(handle, value);
+            if let (Some(_), Some(filter)) = (&old, self.filter) {
+                filter.change(handle, one_less);
+            }
+            old
+        }
+
+        pub(super) fn remove(&mut self, handle: &u64) -> Option<V> {
+            let old = self.map.remove(handle);
+            if let (Some(_), Some(filter)) = (&old, self.filter) {
+                filter.change(*handle, one_less);
+            }
+            old
+        }
+
+        /// Moves the entry of `handle`, if there is one, into `to`, as
+        /// `made` of it. The bucket never reads 0 meanwhile, as it would
+        /// between a removal and an insertion: a slot torn down at that
+        /// moment would not be looked up and would stay in `to`.
+        pub(super) fn hand_over<W>(&mut self, handle: u64, to: &mut Counted<W>, made: impl FnOnce(V) -> W) {
+            debug_assert_eq!(self.filter.map(std::ptr::from_ref), to.filter.map(std::ptr::from_ref));
+            let Some(value) = self.map.remove(&handle) else { return };
+            match to.map.entry(handle) {
+                // One entry left `self` and one came to `to`.
+                Entry::Vacant(at) => {
+                    at.insert(made(value));
+                }
+                // Two entries of the slot are one now.
+                Entry::Occupied(mut at) => {
+                    at.insert(made(value));
+                    if let Some(filter) = self.filter {
+                        filter.change(handle, one_less);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claims_and_colliding_slots_survive_transfers_and_replacements() {
+        static FILTER: Filter = Filter::new();
+        let slot = 32;
+        let other = (1..).map(|i| slot + 32 * i).find(|h| bucket(*h) == bucket(slot)).unwrap();
+        let mut live = Counted::new(&FILTER);
+        let mut lingering = Counted::new(&FILTER);
+        assert!(!FILTER.may_have(slot));
+        let claim = FILTER.claim(slot);
+        assert!(FILTER.may_have(slot));
+        live.insert(slot, 1);
+        live.insert(slot, 2);
+        drop(claim);
+        live.hand_over(slot, &mut lingering, |v| v);
+        assert!(FILTER.may_have(slot));
+        live.insert(slot, 3);
+        live.hand_over(slot, &mut lingering, |v| v);
+        live.insert(other, 4);
+        assert_eq!(lingering.remove(&slot), Some(3));
+        assert!(FILTER.may_have(other));
+        assert_eq!(live.remove(&other), Some(4));
+        assert!(!FILTER.may_have(slot));
+    }
+
+    #[test]
+    fn a_count_at_either_end_never_says_the_slot_is_absent() {
+        assert_eq!((one_more(0), one_more(1), one_less(2), one_less(1)), (1, 2, 1, 0));
+        // Full: it stays, however many leave after.
+        assert_eq!(one_more(u16::MAX - 1), u16::MAX);
+        assert_eq!((one_more(u16::MAX), one_less(u16::MAX)), (u16::MAX, u16::MAX));
+        // One too many taken out: in use for good, and not 0 after the next.
+        assert_eq!((one_less(0), one_more(one_less(0))), (u16::MAX, u16::MAX));
+    }
+}
+use shown::Counted;
+
+/// [`REGISTRY`]'s.
+static SHOWN: shown::Filter = shown::Filter::new();
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
@@ -962,7 +1206,7 @@ struct Registry {
     /// textures.
     // Slot and handle lookups are exact. Only entries and by_address need
     // ordered ranges when the title releases an address interval.
-    by_handle: crate::host::FastMap<u64, Shown>,
+    by_handle: Counted<Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
@@ -973,7 +1217,7 @@ struct Registry {
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: Counted<(Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handles_sent`]).
@@ -986,7 +1230,8 @@ struct Registry {
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
+    fn show(&mut self, claim: &shown::Claim<'_>, view: &View, found: &Found) {
+        let handle = claim.handle();
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
             self.forget_slot(handle);
             return;
@@ -1064,7 +1309,11 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Registry::default))
+    f(g.get_or_insert_with(|| Registry {
+        by_handle: Counted::new(&SHOWN),
+        lingering: Counted::new(&SHOWN),
+        ..Registry::default()
+    }))
 }
 
 /// An upload waiting for a drain.
@@ -1086,21 +1335,46 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    read_by: ReadBy,
     state: Mutex<Bytes>,
-    /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
-    settled: std::sync::Condvar,
+    /// Both readers must finish this event before advancing in queue order.
+    settled: Condvar,
+    /// Only a blocked head registers a wake. The upload queue owns the
+    /// event through settlement. Never keep its worker alive through it.
+    deferred: OnceLock<std::sync::Weak<Shard>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
 // SAFETY: as above.
 unsafe impl Sync for Late {}
 
+enum ReadBy {
+    Either,
+    /// `ours` can run before the write. Only the drain may read its result.
+    DrainOnly,
+}
+
+enum ReadTurn<'a> {
+    Drain,
+    Worker,
+    Defer(&'a Arc<Shard>),
+}
+
+/// A worker owns this charge until publication. Keep it outside the
+/// unwinding read so cancellation and panic follow the same refund path.
+/// Adapted from @Nik1313132 (#4678).
+struct UploadCharge {
+    bytes: u64,
+    epoch: u64,
+}
+
 enum Bytes {
     /// Not read yet.
     Waiting,
     /// One thread is reading them.
     Reading,
+    /// Released while reading. The reader still owns its turn until it exits.
+    Cancelled,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
@@ -1109,50 +1383,201 @@ enum Bytes {
     Dropped,
 }
 
+impl Bytes {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Waiting | Self::Reading | Self::Cancelled)
+    }
+}
+
+// Initialized with the reader pool, never from inside an event lock.
+static REPORT_READ_WAITS: OnceLock<bool> = OnceLock::new();
+
 impl Late {
-    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
+        Arc::new(Late {
+            hosted, shape, address, read_by,
+            state: Mutex::new(Bytes::Waiting),
+            settled: Condvar::new(),
+            deferred: OnceLock::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn read_with(&self, by_drain: bool, read: impl FnOnce(&mut Option<UploadCharge>) -> Bytes) {
+        self.read_turn(if by_drain { ReadTurn::Drain } else { ReadTurn::Worker }, read);
+    }
+
+    // Register under the state lock, before the drain/release can settle
+    // this head. A wake queued before the worker records the address is
+    // safe: only that same worker can consume it, on its next turn.
+    fn defer(&self, shard: &Arc<Shard>) {
+        self.deferred.get_or_init(|| Arc::downgrade(shard));
+    }
+
+    fn resume_address(&self) {
+        if let Some(shard) = self.deferred.get().and_then(std::sync::Weak::upgrade) {
+            shard.resume(self.address);
+        }
+    }
+
+    // One warning per long drain wait, even on spurious wakes. Reporting
+    // takes no event lock. A timeout is never permission to consume bytes:
+    // only the reader may leave Reading/Cancelled, including during logging.
+    #[cold]
+    fn wait_for_worker<'a>(
+        &'a self,
+        state: std::sync::MutexGuard<'a, Bytes>,
+        after: std::time::Duration,
+        warn: impl FnOnce(bool),
+    ) -> std::sync::MutexGuard<'a, Bytes> {
+        let busy = |s: &mut Bytes| matches!(s, Bytes::Reading | Bytes::Cancelled);
+        let (state, timeout) = self.settled.wait_timeout_while(state, after, busy)
+            .unwrap_or_else(|e| e.into_inner());
+        if !timeout.timed_out() || !matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+            return state;
+        }
+        let cancelled = matches!(*state, Bytes::Cancelled);
+        drop(state);
+        warn(cancelled);
+        self.settled.wait_while(self.state(), busy).unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Both queues follow registry order per address. False leaves just
+    // this address to the drain. A blocking reader waits with only the
+    // event mutex, never the shard, registry or upload queue.
+    fn read_turn(&self, turn: ReadTurn<'_>, read: impl FnOnce(&mut Option<UploadCharge>) -> Bytes) -> bool {
+        let by_drain = matches!(turn, ReadTurn::Drain);
+        {
+            let mut state = self.state();
+            // A drain-only event holds the worker's place even before its
+            // read starts. The drain always reaches it before later uploads.
+            let wait_for_drain = !by_drain && matches!(self.read_by, ReadBy::DrainOnly);
+            while matches!(*state, Bytes::Reading | Bytes::Cancelled)
+                || (wait_for_drain && matches!(*state, Bytes::Waiting))
+            {
+                if let ReadTurn::Defer(shard) = turn {
+                    self.defer(shard);
+                    return false;
+                }
+                state = if by_drain && REPORT_READ_WAITS.get() == Some(&true) {
+                    self.wait_for_worker(state, std::time::Duration::from_secs(2), |cancelled| {
+                        tracing::warn!(
+                            address = format_args!("{:#x}", self.address),
+                            level = self.shape.base,
+                            cancelled,
+                            "texture events: drain still waiting for a texture worker after 2 s"
+                        );
+                    })
+                } else {
+                    self.settled.wait(state).unwrap_or_else(|e| e.into_inner())
+                };
+            }
+            if !matches!(*state, Bytes::Waiting) {
+                return true;
+            }
+            *state = Bytes::Reading;
+        }
+
+        // Keep Reading visible through all metadata updates. A panic on
+        // either path must also release the other reader.
+        let mut charge = None;
+        let (mut next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&mut charge))) {
+            Ok(next) => (next, None),
+            Err(error) => (Bytes::Waiting, Some(error)),
+        };
+        // take() cannot advance the epoch while this read is pending.
+        // Sample before locking state to preserve QUEUE -> state ordering.
+        #[cfg(debug_assertions)]
+        let publication_epoch = charge.as_ref().map(|_| with_queue(|q| q.bytes_epoch));
+        let mut state = self.state();
+        if let Some(charge) = charge {
+            if let Bytes::Read(_, counted) = &mut next
+                && matches!(*state, Bytes::Reading)
+            {
+                // Transfer to the published event under the same lock as
+                // discard(). Release or take now owns the accounted bytes.
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(publication_epoch, Some(charge.epoch));
+                *counted = charge.bytes;
+            } else {
+                // Reading/Cancelled remains reader-owned until settlement.
+                // Never acquire QUEUE under state. Recheck for a concurrent
+                // cancellation after the refund, before waking either reader.
+                drop(state);
+                with_queue(|q| q.refund(charge));
+                state = self.state();
+            }
+        }
+        *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
+        self.settled.notify_all();
+        if by_drain {
+            let done = !state.pending();
+            drop(state);
+            if done {
+                self.resume_address();
+            }
+            if let Some(error) = panic {
+                std::panic::resume_unwind(error);
+            }
+            return done;
+        }
+        if panic.is_some() {
+            drop(state);
+            tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
+            state = self.state();
+        }
+        // A worker over the upload bound hands this read back to the drain.
+        // A later, smaller upload must not overtake it.
+        while state.pending() {
+            if let ReadTurn::Defer(shard) = turn {
+                self.defer(shard);
+                return false;
+            }
+            state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        true
+    }
+
+    // Only Waiting -> Dropped unblocks an address here. A cancelled
+    // reader still owns its turn. Read was already settled, so neither
+    // release nor take may send a second wake for a now different head.
+    fn discard(&self) -> Option<u64> {
+        let mut state = self.state();
+        let (next, freed, resume) = match *state {
+            Bytes::Dropped | Bytes::Cancelled => return None,
+            Bytes::Read(_, bytes) => (Bytes::Dropped, bytes, false),
+            Bytes::Waiting => (Bytes::Dropped, 0, true),
+            Bytes::Reading => (Bytes::Cancelled, 0, false),
+        };
+        *state = next;
+        drop(state);
+        self.settled.notify_all();
+        if resume {
+            self.resume_address();
+        }
+        Some(freed)
+    }
 }
 
-/// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
+/// Reads and detiles `late`'s bytes unless done or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
-        }
-        *state = Bytes::Reading;
-    }
+    late.read_with(by_drain, |charge| read_bytes(late, by_drain, charge));
+}
+
+fn read_bytes(late: &Late, by_drain: bool, charge: &mut Option<UploadCharge>) -> Bytes {
     let _zone = sanjake_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if matches!(*late.state(), Bytes::Reading) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -1165,16 +1590,22 @@ fn read_late(late: &Late, by_drain: bool) {
                 told(late.address);
             }
         }
-        return;
+        return Bytes::Read(None, 0);
     }
+    if !matches!(*late.state(), Bytes::Reading) {
+        add(READ_RELEASED, 1);
+        return Bytes::Dropped;
+    }
+    // Texture creation has already finished. No queue or registry lock
+    // is needed to prime the view, including on the drain fallback.
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| q.may_upload(late, by_drain, f.total),
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    *charge = Some(q.charge(f.total));
                 }
                 cut
             },
@@ -1182,8 +1613,7 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
-        return;
+        return if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting };
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
@@ -1193,17 +1623,16 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !matches!(*late.state(), Bytes::Reading) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
-        return;
+        return Bytes::Dropped;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
-        return;
+        return Bytes::Read(None, 0);
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
@@ -1230,8 +1659,104 @@ fn read_late(late: &Late, by_drain: bool) {
             }
         });
     }
+    Bytes::Read(Some((buffer, offset)), 0)
 }
 
+type QueuedRead = Arc<Late>;
+
+enum ShardWork {
+    Read(QueuedRead),
+    Resume(u64),
+    #[cfg(test)]
+    Stop,
+}
+
+// Producers enqueue under the registry lock, in the drain's order.
+// The shard lock is a leaf: never inspect an event or read under it.
+#[derive(Default)]
+struct Shard {
+    waiting: Mutex<VecDeque<ShardWork>>,
+    ready: Condvar,
+}
+
+impl Shard {
+    fn push(&self, late: Arc<Late>) {
+        let queued = late;
+        lock(&self.waiting).push_back(ShardWork::Read(queued));
+        self.ready.notify_one();
+    }
+
+    // External settlement is the only wake for a blocked address. Queue
+    // the address itself so neither incoming work nor a wake has to scan
+    // other heads. The same mutex protects the predicate and the wait.
+    fn resume(&self, address: u64) {
+        lock(&self.waiting).push_front(ShardWork::Resume(address));
+        self.ready.notify_one();
+    }
+
+    fn next(&self) -> ShardWork {
+        let mut waiting = lock(&self.waiting);
+        loop {
+            if let Some(item) = waiting.pop_front() {
+                return item;
+            }
+            waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn pop(&self) -> Arc<Late> {
+        let ShardWork::Read(late) = self.next() else {
+            unreachable!("a sequential shard never defers an address");
+        };
+        late
+    }
+
+    fn run_deferred(self: &Arc<Self>, mut read: impl FnMut(&Late, &mut Option<UploadCharge>) -> Bytes) {
+        // A key means the head is still owned by the drain. Only its
+        // followers live here and keep their queue-pressure markers until
+        // actually dequeued. The upload queue still owns every event.
+        let mut blocked = HashMap::<u64, VecDeque<QueuedRead>>::new();
+        let mut try_read = |late: QueuedRead| {
+            late.read_turn(ReadTurn::Defer(self), |charge| read(&late, charge))
+        };
+        'work: loop {
+            match self.next() {
+                ShardWork::Read(item) => {
+                    let address = item.address;
+                    if let Some(followers) = blocked.get_mut(&address) {
+                        followers.push_back(item);
+                    } else if !try_read(item) {
+                        blocked.insert(address, VecDeque::new());
+                    }
+                }
+                ShardWork::Resume(address) => {
+                    let Some(followers) = blocked.get_mut(&address) else {
+                        debug_assert!(false, "only a blocked head may resume its address");
+                        continue;
+                    };
+                    while let Some(item) = followers.pop_front() {
+                        if !try_read(item) {
+                            continue 'work;
+                        }
+                    }
+                    blocked.remove(&address);
+                }
+                #[cfg(test)]
+                ShardWork::Stop => return,
+            }
+        }
+    }
+
+    fn run(self: &Arc<Self>, defer_blocked: bool) {
+        if defer_blocked {
+            self.run_deferred(|late, charge| read_bytes(late, false, charge));
+        } else {
+            loop {
+                read_late(&self.pop(), false);
+            }
+        }
+    }
+}
 fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
     if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
         return n.clamp(1, 8);
@@ -1254,62 +1779,86 @@ fn texevent_shard_for(address: u64, shards: usize) -> usize {
     let mixed = (address >> 12) ^ (address >> 24);
     (mixed as usize) % shards
 }
+fn init_reader_flags() -> bool {
+    REPORT_READ_WAITS.get_or_init(|| {
+        crate::perf_flags::env_default_on("SANJAKE_TEXEVENTS_WAIT_LOG", "report long texture drain waits")
+    });
+    crate::perf_flags::env_default_on("SANJAKE_TEXEVENTS_DEFER_BLOCKED", "defer blocked texture addresses independently")
+}
 
-/// Hands `late` to a small sharded pool of texture worker threads (started on
-/// first use) so distinct streamed textures detile across cores ahead of
-/// submissions while all updates for the same texture stay strictly in-order.
-/// Ported from `vodka-rdna` #80 (GPL-3.0-or-later).
-fn send_late(late: &Arc<Late>) {
-    struct Shard {
-        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
-        more: std::sync::Condvar,
-    }
+/// Route only over successful starts. With no readers the drain still
+/// owns every pending upload and reads it inline.
+fn texture_shards() -> &'static [Arc<Shard>] {
     static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
-    let shards = POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let raw = std::env::var("SANJAKE_TEXEVENT_THREADS").ok();
-        let count = texevent_threads_for(logical, raw.as_deref());
+    POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let count = texevent_threads_for(logical, std::env::var("SANJAKE_TEXEVENT_THREADS").ok().as_deref());
+        let defer_blocked = init_reader_flags();
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
-            let shard = Arc::new(Shard {
-                queue: Mutex::new(std::collections::VecDeque::new()),
-                more: std::sync::Condvar::new(),
-            });
-            let s = shard.clone();
-            let work = move || {
+            let shard = Arc::new(Shard::default());
+            let reader = shard.clone();
+            let name = format!("sanjake-textures-{i}");
+            let builder = std::thread::Builder::new().name(name.clone());
+            let run = move || {
                 crate::host::frame_thread();
-                loop {
-                    let next = {
-                        let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(item) = q.pop_front() {
-                                break item;
-                            }
-                            q = s.more.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    read_late(&next, false);
-                }
+                reader.run(defer_blocked);
             };
-            match std::thread::Builder::new().name(format!("sanjake-textures-{i}")).spawn(work) {
+            match builder.spawn(run) {
                 Ok(_) => shards.push(shard),
-                Err(e) => {
-                    tracing::warn!("texture events: texture thread {i} failed to start: {e}");
-                }
+                Err(error) => tracing::warn!(%error, i, "texture events: reader unavailable"),
             }
         }
-        if !shards.is_empty() {
-            tracing::info!(workers = shards.len(), "texture events: sharded detile pool started (SANJAKE_TEXEVENT_THREADS)");
-        }
         shards
-    });
-    if shards.is_empty() {
-        return;
+    })
+}
+
+
+impl Queue {
+    // upload_then rechecks this under QUEUE after every arena wait.
+    fn may_upload(&self, late: &Late, by_drain: bool, len: u64) -> bool {
+        (by_drain || self.bytes == 0 || self.bytes.saturating_add(len) <= BOUND)
+            && matches!(*late.state(), Bytes::Reading)
     }
-    let idx = texevent_shard_for(late.address as u64, shards.len());
-    let shard = &shards[idx];
-    shard.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
-    shard.more.notify_one();
+
+    fn charge(&mut self, bytes: u64) -> UploadCharge {
+        self.bytes += bytes;
+        UploadCharge { bytes, epoch: self.bytes_epoch }
+    }
+
+    fn refund(&mut self, charge: UploadCharge) {
+        if charge.epoch == self.bytes_epoch {
+            debug_assert!(self.bytes >= charge.bytes, "upload refund exceeds the queued bytes");
+            self.bytes = self.bytes.saturating_sub(charge.bytes);
+        }
+    }
+
+    fn clear_bytes(&mut self) {
+        self.bytes = 0;
+        self.bytes_epoch = self.bytes_epoch.wrapping_add(1);
+    }
+
+    // Under the registry lock, give both readers the same order, including
+    // uploads the worker must wait for without reading.
+    fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
+        late.hosted.queued.fetch_add(1, Relaxed);
+        self.uploads.push(Pending { late: late.clone(), frame });
+        if !shards.is_empty() {
+            shards[texevent_shard_for(late.address, shards.len())].push(late);
+        }
+    }
+}
+
+#[test]
+fn cancelled_reads_refund_only_their_own_generation() {
+    let mut q = Queue::default();
+    let stale = q.charge(64);
+    q.clear_bytes();
+    let current = q.charge(128);
+    q.refund(stale);
+    assert_eq!(q.bytes, 128);
+    q.refund(current);
+    assert_eq!(q.bytes, 0);
 }
 
 struct Arena {
@@ -1329,6 +1878,7 @@ struct Queue {
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
+    bytes_epoch: u64,
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
@@ -1902,10 +2452,9 @@ fn filled_watch() {
                 return;
             }
             FILLED[2].fetch_add(1, Relaxed);
-            hosted.queued.fetch_add(1, Relaxed);
-            let late = Late::new(hosted.clone(), shape.clone(), address);
-            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
-            send_late(&late);
+            let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+            let shards = texture_shards();
+            with_queue(|q| q.enqueue(late, frame, shards));
         });
     }
     if !done.is_empty() {
@@ -2109,11 +2658,9 @@ pub(crate) fn placed(view: &View) {
             }
         }
         // Under the registry's lock: the queue's order is the registry's.
-        hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
-        let _zone = sanjake_tracy::zone!("texture events: the placement handed to the reader");
-        send_late(&late);
+        let late = Late::new(hosted, shape, address, ReadBy::Either);
+        let shards = texture_shards();
+        with_queue(|q| q.enqueue(late, frame, shards));
     });
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
@@ -2357,16 +2904,25 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     true
 }
 
+/// Overlapping title heaps have independent locks. A writer claims its
+/// bucket before taking the registry lock, including while moving a slot
+/// between maps. Only a definitely empty bucket may bypass the lock.
+fn forget_shown(handle: u64) {
+    if SHOWN.may_have(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
+}
+
 /// The title slot at `handle`, noted by [`hold`] as showing the texture it
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
     not_held(handle);
 }
 
@@ -2675,6 +3231,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    let claim = SHOWN.claim(handle);
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2691,7 +3248,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.show(&claim, view, &texture);
             }
             return (texture, Err(released));
         };
@@ -2754,10 +3311,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(&claim, view, &texture);
         }
         (texture, Ok((new, class, early, keep, diag)))
     });
+    drop(claim);
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -3062,6 +3620,7 @@ pub fn unmapped(at: usize, len: usize) {
 pub(crate) fn slot_freed(handle: u64) {
     let began = crate::host::started();
     let frame = crate::frame::current();
+    let claim = SHOWN.claim(handle);
     let showed = with_registry(|r| {
         r.written.remove(&handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
@@ -3088,6 +3647,7 @@ pub(crate) fn slot_freed(handle: u64) {
         }
         showed.is_some()
     });
+    drop(claim);
     if showed {
         add(FREED_SHOWING, 1);
     }
@@ -3387,9 +3947,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
-                }
+                r.by_handle.hand_over(handle, &mut r.lingering, |shown| (shown, hosted.clone()));
                 unbind.push((handle, hosted));
             }
         }
@@ -3398,14 +3956,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
-                drop(state);
-                p.late.settled.notify_all();
+                let Some(bytes) = p.late.discard() else { continue };
+                freed += bytes;
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -3442,12 +3994,8 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
-                    e.hosted.queued.fetch_add(1, Relaxed);
-                    // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
-                        frame: crate::frame::current(),
-                    });
+                let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
+                q.enqueue(late, crate::frame::current(), texture_shards());
                 }
             });
         });
@@ -4438,7 +4986,7 @@ pub(crate) fn take() -> Option<Drained> {
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
             let unread: Vec<_> = q.uploads.iter()
-                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                .filter(|p| p.late.state().pending())
                 .map(|p| p.late.clone())
                 .collect();
             if !unread.is_empty() {
@@ -4447,7 +4995,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                 return Ok(None);
             }
-            q.bytes = 0;
+            q.clear_bytes();
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -5775,7 +6323,7 @@ mod registry_tests {
             desc[4] = level;
             let view = View::Placed(false, [0; 14], desc);
             let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
-            r.show(slot, &view, &found);
+            r.show(&SHOWN.claim(slot), &view, &found);
         };
         show(&mut registry, 1, 4096, 0, &first);
         show(&mut registry, 1, 4096, 1, &second);

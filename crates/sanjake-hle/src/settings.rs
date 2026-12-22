@@ -166,6 +166,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 const LOD_KEY: &str = "object_detail_distance";
 /// The value `LOD_KEY` asks this run for, as f32 bits (`0` = nothing asked).
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+static LOD_COPIES: AtomicBool = AtomicBool::new(false);
 /// Where the title keeps its world LOD scale, in the image, plus the base.
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections logged so far (sixteen lines a run, then silence).
@@ -208,6 +209,24 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     // SAFETY: as above; same width and alignment the title stores it with.
     unsafe { (at as *mut u32).write_volatile(want) };
     Some(was)
+}
+
+// PengVIn 9293224 lod_scale.rs: current + three settings copies, validated independently.
+// SAFETY: the caller supplies the known manager layout between updates.
+unsafe fn lod_copies(manager: usize, want: u32) {
+    if want == 0 || manager == 0 {
+        return;
+    }
+    for index in 0..4 {
+        let block = manager + 0x848 + index * BLOCK_SIZE;
+        // SAFETY: the two texture scale fields belong to this manager block.
+        let (high, distant) = unsafe {
+            (((block + 0x52c) as *const f32).read_unaligned(), ((block + 0x548) as *const f32).read_unaligned())
+        };
+        if high == 0.25 && distant == 2.0 {
+            lod_hold(want, block + 0x524);
+        }
+    }
 }
 
 fn lod_say() -> bool {
@@ -873,6 +892,8 @@ fn alt_enter_switched(borderless: bool) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LOD_COPIES.store(live && manager.current_at == 0x848 && manager.pending_flag_at == 0x2488
+        && manager.restart_flag_at == 0x248b && BLOCK_SIZE == 0x6f8, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1247,6 +1268,14 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    if LOD_COPIES.load(Ordering::Relaxed) && !QUEUED.load(Ordering::Acquire) {
+        // SAFETY: this is the manager's update condition. Skip its pending changes.
+        unsafe {
+            if *((manager + 0x2488) as *const u8) == 0 && *((manager + 0x248b) as *const u8) == 0 {
+                lod_copies(manager, LOD_WANT.load(Ordering::Relaxed));
+            }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1283,6 +1312,10 @@ pub unsafe fn asking(manager: usize) {
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        if o.def.key == LOD_KEY {
+            // A live pick must go through the manager's own comparison and set.
+            LOD_COPIES.store(false, Ordering::Relaxed);
+        }
         o.running = pick;
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
@@ -1452,6 +1485,22 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    #[test]
+    fn lod_writes_only_recognized_manager_copies() {
+        let mut data = vec![0.0f32; 0x248c / 4];
+        let copies = [0xc98, 0x1390, 0x1a88, 0x2180].map(|at| (at + 0x90 + 0x44) / 4);
+        for i in copies {
+            data[i] = 1.0;
+            data[i + 2] = 0.25;
+            data[i + 9] = 2.0;
+        }
+        data[copies[1] + 2] = 0.5;
+        data[copies[2] + 9] = 3.0;
+        // SAFETY: aligned backing for all four manager copies.
+        unsafe { lod_copies(data.as_mut_ptr() as usize, 1.5f32.to_bits()) };
+        assert_eq!(copies.map(|i| data[i]), [1.5, 1.0, 1.0, 1.5]);
     }
 
     #[test]

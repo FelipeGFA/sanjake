@@ -32,6 +32,10 @@ use sanjake_shader::resource::RootIndexedView;
 use sanjake_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+
+pub(crate) fn in_use() -> bool {
+    CACHE.get().is_some()
+}
 /// The cache's folder: where the stale mark goes ([`stale_mark`]).
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);

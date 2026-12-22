@@ -109,7 +109,10 @@ fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
 }
 fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("SANJAKE_SHED_DXIL").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let setting = std::env::var("SANJAKE_SHED_DXIL").or_else(|_| std::env::var("SANJAKE_RELEASE_SHADER_CODE"));
+        shed_dxil_enabled_from(setting.ok().as_deref())
+    })
 }
 /// Reloads translated DXIL from the on-disk shader cache for `container`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
@@ -126,37 +129,58 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
         }
     }
 }
-/// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
-/// finished, keeping `Shader::container` and binding metadata resident. Late
-/// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
-/// Only sheds a slot whose reload probe returns the held bytes, so a shed
-/// entry is always persisted/reproducible from the shader cache.
-pub(crate) fn shed_dxil() {
-    if !shed_dxil_enabled() {
-        return;
-    }
-    let snapshot: Vec<Arc<Shader>> = {
+/// Clancy 94cc52d. Only the progress thread owns the snapshot. Pipeline
+/// creation can retain an Arc to any code still in use during the release.
+#[derive(Default)]
+struct CodeRelease {
+    left: Vec<Arc<Shader>>,
+    freed: u64,
+    count: u64,
+}
+
+impl CodeRelease {
+    fn start(&mut self) {
+        if !shed_dxil_enabled() || !crate::shader_cache::in_use() {
+            return;
+        }
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
-    let mut count = 0u64;
-    let mut freed = 0u64;
-    for s in &snapshot {
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
-                count += 1;
-                freed += bytes;
+        if let Some(shaders) = guard.as_ref() {
+            self.left.clear();
+            self.left.extend(shaders.values().cloned());
+        }
+    }
+
+    fn advance(&mut self) {
+        if !self.left.is_empty() {
+            self.release_slice(64 << 20, &reload_dxil);
+        }
+    }
+
+    fn release_slice(&mut self, budget: u64, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) {
+        let began = std::time::Instant::now();
+        let before = self.freed;
+        while let Some(s) = self.left.pop() {
+            let released = [
+                s.shed_dxil_if_safe_with(false, true, reload),
+                s.shed_dxil_if_safe_with(true, true, reload),
+                s.shed_unreplaced_if_safe_with(true, reload),
+            ];
+            for bytes in released.into_iter().flatten() {
+                self.count += 1;
+                self.freed += bytes;
+            }
+            // Cache probes perform disk I/O. Also bound time spent away from progress reporting.
+            if self.freed - before >= budget || began.elapsed().as_millis() >= 20 {
+                break;
             }
         }
-        if let Some(bytes) = s.shed_unreplaced_if_safe() {
-            count += 1;
-            freed += bytes;
+        if self.left.is_empty() {
+            tracing::info!(count = self.count, freed_bytes = self.freed, "shader translations: released DXIL");
+            *self = Self::default();
         }
     }
-    if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
-    }
 }
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
@@ -204,7 +228,7 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
-    /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
+    /// Host DXIL bytecode; shed after warmup ([`CodeRelease`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
 }
@@ -251,7 +275,17 @@ impl Shader {
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        self.dxil_bytes_with(quad, fallback, &|container, quad| {
+            reload_dxil(container, quad).or_else(|| {
+                // A cache directory can become inaccessible after the release probe.
+                use sanjake_shader::emit;
+                let strips = crate::shader_cache::postfx_strips(container);
+                let shader = emit::with_postfx_strips(strips, || {
+                    if quad { emit::translate_quad_masked(container) } else { emit::translate(container) }
+                }).ok()?;
+                Some(Arc::from(shader.dxil))
+            })
+        })
     }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
@@ -264,18 +298,12 @@ impl Shader {
         reload(&self.container, quad)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
-    pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &reload_dxil)
-    }
     fn shed_dxil_if_safe_with(&self, quad: bool, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
         }
         let slot = if quad { &self.quad } else { &self.translated };
         shed_slot(slot, &self.container, quad, reload)
-    }
-    pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &reload_dxil)
     }
     fn shed_unreplaced_if_safe_with(&self, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
@@ -1233,6 +1261,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+pub(crate) use make::pace_background;
 
 /// Whether the AMD host's compiler makes the breakable-glass prepass (`make`).
 pub(crate) fn set_glass_safe(safe: bool) {
@@ -1483,6 +1512,23 @@ mod shed_tests {
         assert!(after[3] >= before[3] + 4);
         rebalance(&t);
     }
+    #[test]
+    fn release_slices_keep_in_flight_bytes_valid_and_resume() {
+        let make = || Arc::new(shader("pixel", b"input", Some(translated(vec![1, 2], false)), None));
+        let (first, last) = (make(), make());
+        let reload = |_: &[u8], _: bool| Some(Arc::from(&[1u8, 2][..]));
+        let held = first.dxil_bytes(false, false).unwrap();
+        let mut release = CodeRelease { left: vec![last.clone(), first.clone()], ..Default::default() };
+        release.release_slice(2, &reload);
+        assert_eq!((release.left.len(), release.freed, release.count), (1, 2, 1));
+        assert_eq!(&*held, &[1, 2]);
+        assert!(first.translated().unwrap().dxil.lock().unwrap().is_none());
+        assert!(last.translated().unwrap().dxil.lock().unwrap().is_some());
+        release.release_slice(2, &reload);
+        assert!(release.left.is_empty());
+        assert!(last.translated().unwrap().dxil.lock().unwrap().is_none());
+    }
+
     #[test]
     fn shed_and_reload_round_trip_normal_and_quad_masked() {
         let s = shader("pixel", b"fake-container-normal", Some(translated(vec![1, 2, 3, 4], false)), None);

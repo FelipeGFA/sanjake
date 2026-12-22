@@ -837,6 +837,12 @@ static COUNTS: Counts = Counts {
 };
 
 /// Blobs the host refused at creation, by result code.
+static REFUSED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn uncached_creations() -> u64 {
+    COUNTS.absent.load(Relaxed) + COUNTS.damaged.load(Relaxed) + REFUSED_COUNT.load(Relaxed)
+}
+
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
@@ -914,6 +920,7 @@ pub(crate) fn pipeline(
                 Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     invalidate_indexed(name);
+                    REFUSED_COUNT.fetch_add(1, Relaxed);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();

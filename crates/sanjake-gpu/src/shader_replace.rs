@@ -203,8 +203,24 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
+
+fn amd_excluded(hash: &str, stage: &str) -> bool {
+    if stage != "compute" || !crate::host::host().is_some_and(|h| h.is_amd()) {
+        return false;
+    }
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    match ASKED.get_or_init(|| std::env::var("SANJAKE_AMD_REPLACE_EXCLUDE").ok()).as_deref() {
+        Some(v) if !v.trim().is_empty() => v.split(',').any(|s| s.trim().eq_ignore_ascii_case(hash)),
+        _ => false,
+    }
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    if amd_excluded(hash, stage) {
+        return None;
+    }
     // The upstream facial replacement is validated on AMD and the portable
     // heap build names its null slot directly. Use the translator otherwise.
     if hash == "0aa7934094794dbf"

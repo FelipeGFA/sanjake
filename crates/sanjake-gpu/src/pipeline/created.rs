@@ -172,7 +172,7 @@ struct Noted {
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
-    fresh_drawn: Vec<String>,
+    fresh_drawn: Vec<(String, u64)>,
     dispatched: HashSet<String>,
     fresh_dispatched: Vec<String>,
 }
@@ -213,14 +213,14 @@ pub(crate) fn note_quad(key: &str) {
 
 /// A draw asked for the graphics pipeline with `key` (its first ask in
 /// this run, `make::ready`).
-pub(crate) fn note_drawn(key: &str) {
+pub(crate) fn note_drawn(key: &str, wait_us: u64) {
     if super::blobs::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
-        noted.fresh_drawn.push(key.to_owned());
+        noted.fresh_drawn.push((key.to_owned(), wait_us));
     }
 }
 
@@ -337,7 +337,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let new_drawn = fresh_drawn;
     let new_dispatched: Vec<_> = fresh_dispatched.into_iter().filter(|key| !disk.dispatched.contains(key)).collect();
     let put_back =
-        |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_dispatched: Vec<String>| {
+        |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<(String, u64)>, new_dispatched: Vec<String>| {
             if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
                 noted.fresh.extend::<Vec<_>>(new);
@@ -404,11 +404,16 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        let (kept, session) = drawn_kept();
-        let lines = |entries: &mut dyn Iterator<Item = (&str, u32)>| {
-            entries.map(|(key, session)| format!("{key} {session}\n")).collect::<String>()
+        let (kept, session, history) = drawn_kept();
+        let line = |key: &str, session: u32, fresh: Option<u64>| {
+            let (mut runs, mut wait) = history.get(key).copied().unwrap_or_default();
+            if let Some(us) = fresh {
+                runs = runs.saturating_add(1);
+                wait = us.max(wait / 2);
+            }
+            format!("{key} {session} {runs} {wait}\n")
         };
-        let fresh_lines = lines(&mut new_drawn.iter().map(|key| (key.as_str(), *session)));
+        let fresh_lines: String = new_drawn.iter().map(|(key, us)| line(key, *session, Some(*us))).collect();
         // The run's first write puts the aged and capped list in place of
         // the file (whole, then renamed over it), and this session's lines
         // behind it; later writes append.
@@ -419,7 +424,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 .open(dir.join(DRAWN_FILE))
                 .and_then(|mut f| f.write_all(fresh_lines.as_bytes()))
         } else {
-            let mut text = lines(&mut kept.iter().map(|(key, session)| (key.as_str(), *session)));
+            let mut text: String = kept.iter().map(|(key, session)| line(key, *session, None)).collect();
             text.push_str(&fresh_lines);
             let whole = dir.join(format!("{DRAWN_FILE}.new"));
             std::fs::write(&whole, text).and_then(|()| std::fs::rename(&whole, dir.join(DRAWN_FILE)))
@@ -501,21 +506,47 @@ pub(crate) fn dispatched() -> HashSet<String> {
 /// The keys of the graphics pipelines a draw of an earlier run asked for
 /// and the list keeps ([`drawn_kept`]), and this session's number.
 pub(crate) fn drawn() -> (HashSet<String>, u32) {
-    let (kept, session) = drawn_kept();
+    let (kept, session, _) = drawn_kept();
     (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
 }
 
 /// The drawn list as this run reads it once ([`drawn_list`] of
 /// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
 /// first save writes it back so ([`save`]).
-fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
-    static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
+type DrawnHistory = (Vec<(String, u32)>, u32, HashMap<String, (u32, u64)>);
+
+fn drawn_kept() -> &'static DrawnHistory {
+    static KEPT: OnceLock<DrawnHistory> = OnceLock::new();
     KEPT.get_or_init(|| {
         let text = super::blobs::dir()
             .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
             .unwrap_or_default();
-        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+        history_of(&text)
     })
+}
+
+// The two optional trailing columns preserve older two-column readers and files.
+fn history_of(text: &str) -> DrawnHistory {
+    let (kept, session) = drawn_list(text, DRAWN_CAP, DRAWN_AGE);
+    let mut history: HashMap<_, _> = kept.iter().map(|(k, n)| (k.clone(), (*n, 1u32, 0u64))).collect();
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(entry) = cols.next().and_then(|k| history.get_mut(k)) else { continue };
+        if cols.next().and_then(|s| s.parse().ok()) == Some(entry.0) {
+            entry.1 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            entry.2 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+    (kept, session, history.into_iter().map(|(key, (_, runs, us))| (key, (runs, us))).collect())
+}
+
+// PengVIn precompile/smart.rs: prioritize recurring stalls within the existing warm-up lanes.
+pub(super) fn warm_score(key: &str) -> u64 {
+    score(drawn_kept().2.get(key).copied())
+}
+
+fn score(history: Option<(u32, u64)>) -> u64 {
+    history.map_or(0, |(runs, us)| (u64::from(runs.min(100)) + 1) * (us.min(120_000_000) + 1000))
 }
 
 /// Reads the drawn list's `text`: each key with the last session it was
@@ -703,6 +734,16 @@ mod tests {
 
     fn keys(list: &[(String, u32)]) -> Vec<&str> {
         list.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    #[test]
+    fn warm_history_preserves_old_lines_and_ignores_stale_scores() {
+        let (_, _, h) = history_of("old 1\nslow 3 4 30000\nslow 2 8 99999\n");
+        assert_eq!(h["old"], (1, 0));
+        assert_eq!(h["slow"], (4, 30000));
+        assert!(score(Some(h["slow"])) > score(Some(h["old"])));
+        assert!(score(Some(h["old"])) > score(None));
+        assert_eq!(score(Some((u32::MAX, u64::MAX))), score(Some((100, 120_000_000))));
     }
 
     #[test]

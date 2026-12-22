@@ -117,6 +117,24 @@ const RUNTIME_ONLY: &[&str] = &[
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "SANJAKE_OWNED",
     "SANJAKE_DSTORAGE_CACHE_GB",
+    "SANJAKE_SUBRENDER_BOOST_PRIORITY",
+    "SANJAKE_SUBRENDER_LPT",
+    "SANJAKE_SUBRENDER_FAST_POP",
+    "SANJAKE_SUBRENDER_A2_FIRST",
+    "SANJAKE_LPT_HOIST_DEP",
+    "SANJAKE_LPT_DYNAMIC_POP",
+    "SANJAKE_LIGHTING_SPLIT",
+    "SANJAKE_LIGHTING_SPLIT_3WAY",
+    "SANJAKE_LIGHTING_SPLIT_4WAY",
+    "SANJAKE_LIGHTING_3WAY_SYNC",
+    "SANJAKE_LIGHTING_BOOST",
+    "SANJAKE_LIGHTING_PROF",
+    "SANJAKE_P11_SPLIT",
+    "SANJAKE_RT_PHASE_BOOST",
+    "SANJAKE_MVFG_MOTION_GRID",
+    "SANJAKE_PIPELINE_WORKERS",
+    "SANJAKE_SHED_DXIL",
+    "SANJAKE_RELEASE_SHADER_CODE",
     "SANJAKE_SUBRENDER_WORKERS",
     "SANJAKE_ASYNC_COMPUTE",
     "SANJAKE_HEAP_DIRECT",
@@ -222,21 +240,21 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
-pub(crate) fn load() {
+pub(crate) fn load() -> bool {
     if MANIFEST.get().is_some() {
-        return;
+        return false;
     }
     let mode = parse_mode(std::env::var_os("SANJAKE_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (SANJAKE_WARM_MANIFEST)");
-        return;
+        return false;
     }
     let Some(dir) = super::blobs::entries_dir() else {
         tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
-        return;
+        return false;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some(identity) = identity_now(dir) else { return false };
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -252,7 +270,7 @@ pub(crate) fn load() {
     let count = entries.len();
     let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
-        return;
+        return false;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
@@ -265,6 +283,7 @@ pub(crate) fn load() {
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
+    count > 0
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.

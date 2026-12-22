@@ -256,7 +256,14 @@ impl Pending {
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
+        // Reuse already-built shadow/bake variants instead of recreating them on a blocking draw.
+        let family = made.is_some() && !drawn && self.family_queued.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX && self.lasting()
+            && keep_drawn() && keep_drawn_resident()
+            && crate::cardmem::figures().is_some_and(|f| f.used < f.target())
+            && crate::host::available_commit_headroom().is_some_and(|room| room >= 4 << 30)
+            && reserve_family(&FAMILY_KEPT);
+        let keep = made.is_none() || compute || drawn || family || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -266,6 +273,13 @@ impl Pending {
             asked
         };
         if keep {
+            if let Some(p) = made.as_ref()
+                && p.mesh
+                && !holding_input()
+                && mesh_warm()
+            {
+                warm_mesh(p);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -603,24 +617,37 @@ const BACKGROUND_WORKERS: usize = 2;
 /// would raise another thread ([`raise_maker`]).
 static WORKER_THREADS: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
 
-/// A title thread raised the worker ([`raise_maker`]): it sets its own
-/// priority again before its next pipeline.
-static WORKER_RAISED: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
+// Serialize donation with completion only, never with compilation. A delayed
+// request must not boost the next job on a reused worker (Vodka #1896).
+static DONATED: [Mutex<bool>; 32] = [const { Mutex::new(false) }; 32];
+
+fn finish_maker(owner: &AtomicUsize, worker: usize) -> bool {
+    let mut donated = DONATED[worker].lock().unwrap_or_else(|e| e.into_inner());
+    // A released warmup can already have been requeued on another worker.
+    let _ = owner.compare_exchange(worker + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
+    std::mem::take(&mut *donated)
+}
+
+#[test]
+fn finishing_a_warmup_keeps_a_requeued_compilers_owner() {
+    let owner = AtomicUsize::new(2);
+    finish_maker(&owner, 0);
+    assert_eq!(owner.load(Ordering::Acquire), 2);
+    finish_maker(&owner, 1);
+    assert_eq!(owner.load(Ordering::Acquire), 0);
+}
 
 /// Workers raised for a title thread that waited ([`raise_maker`]).
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
-/// A draw or dispatch asks for `p`, not made yet: a worker that makes it at
-/// the lowest priority (one of the rest after a `drawn` hold, taken before
-/// anything asked) is raised to normal, the title thread's own, so the
-/// wait is not left to the time the title's threads leave over. What is
-/// asked for is never taken at the lowest priority ([`workers`]); this is
-/// for what was taken before the ask. The worker may have gone on to its
-/// next pipeline meanwhile, which then has the raise; it sets its own
-/// priority again before the one after ([`WORKER_RAISED`]).
+/// A draw needs the pipeline currently being compiled by a background worker.
 fn raise_maker(p: &Pending) {
-    let maker = p.maker.load(Ordering::Relaxed);
+    let maker = p.maker.load(Ordering::Acquire);
     let Some(i) = maker.checked_sub(1) else { return };
+    let mut donated = DONATED[i].lock().unwrap_or_else(|e| e.into_inner());
+    if *donated || p.maker.load(Ordering::Acquire) != maker {
+        return;
+    }
     let Some(handle) = WORKER_THREADS.get(i).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
         return;
     };
@@ -628,12 +655,10 @@ fn raise_maker(p: &Pending) {
     use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
     // SAFETY: a worker's thread handle, open for the process's life; a
     // thread that has ended is not changed by it.
-    let _ = unsafe { SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL) };
-    // Marked after the raise: a worker that looked at its mark just before
-    // keeps the raise for one pipeline more, never for good.
-    if let Some(raised) = WORKER_RAISED.get(i) {
-        raised.store(true, Ordering::Relaxed);
+    if unsafe { SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL) }.is_err() {
+        return;
     }
+    *donated = true;
     if RAISED.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::debug!(
             worker = i,
@@ -710,15 +735,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         // The next start keeps it once made ([`drawn_before`]); a `drawn`
         // hold makes it first ([`Pending::first_lane`]).
-        if keep_drawn() {
-            if p.computes() {
-                super::created::note_dispatched(&p.key);
-            } else {
-                super::created::note_drawn(&p.key);
-            }
+        if keep_drawn() && p.computes() {
+            super::created::note_dispatched(&p.key);
         }
     }
     let missing = p.made.get().is_none();
+    let measure = first_ask && keep_drawn() && !p.computes();
+    let began = (measure && missing).then(Instant::now);
     if missing {
         start(p, REQUESTED);
         raise_maker(p);
@@ -750,6 +773,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_lasting(p, frame);
             }
         }
+    }
+    if measure {
+        super::created::note_drawn(&p.key, began.map_or(0, |t| t.elapsed().as_micros() as u64));
     }
     p.made.get()?.as_ref()
 }
@@ -1689,6 +1715,11 @@ fn probe_verdict() -> bool {
 /// Families asked for ([`ask_family`]) and their pipelines asked ahead.
 static FAMILIES_ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static FAMILY_USED: AtomicU64 = AtomicU64::new(0);
+static FAMILY_KEPT: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_family(kept: &AtomicU64) -> bool {
+    kept.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < FAMILY_MAX as u64).then_some(n + 1)).is_ok()
+}
 static FAMILY_PREDICTED: AtomicU64 = AtomicU64::new(0);
 static QUEUE_METRICS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -1826,18 +1857,23 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("sanjake-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        super::manifest::load();
+        let warm = super::manifest::load();
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let mut target_sets = HashSet::new();
+        let mut ranked: Vec<_> = list.iter().map(|listed| {
+            let key = listed.key();
+            if with_variant.contains(&key) && let Some(g) = listed.graphics() {
+                target_sets.insert(g.target_set());
+            }
+            let score = if keep_drawn() { super::created::warm_score(&key) } else { 0 };
+            (std::cmp::Reverse(score), listed)
+        }).collect();
+        ranked.sort_by_key(|&(score, _)| score);
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        for (_, listed) in ranked {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1851,6 +1887,9 @@ fn listed() {
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
+            if warm && queued == 0 {
+                add_warm_workers();
+            }
             queued += 1;
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
@@ -2023,9 +2062,11 @@ fn progress() {
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
         // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
+        let mut release = super::CodeRelease::default();
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            release.advance();
             let finished = FINISHED.load(Ordering::Relaxed);
             let all_waiting = WAITING.load(Ordering::Relaxed);
             if finished != still.0 || all_waiting == 0 {
@@ -2080,7 +2121,7 @@ fn progress() {
                 if probe_verdict() {
                     background = Some((Instant::now(), FINISHED.load(Ordering::Relaxed)));
                 } else {
-                    crate::pipeline::shed_dxil();
+                    release.start();
                 }
             }
             let waiting = counted.load(Ordering::Relaxed);
@@ -2097,6 +2138,10 @@ fn progress() {
                         continue;
                     }
                     HOLD.store(false, Ordering::Relaxed);
+                    if !drawn {
+                        let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        AVAILABLE.notify_all();
+                    }
                     if drawn {
                         {
                             // Under the queue's lock, then every worker
@@ -2115,7 +2160,6 @@ fn progress() {
                             "pipelines: those drawn and dispatched before are made, the title gets its input \
                              (SANJAKE_PIPELINE_HOLD=drawn)"
                         );
-                        crate::pipeline::shed_dxil();
                     } else {
                         tracing::info!(
                             made,
@@ -2123,6 +2167,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    release.start();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);
@@ -2290,6 +2335,7 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     queued_compute: VecDeque<Arc<Pending>>,
     family: VecDeque<Arc<Pending>>,
+    predicting: Vec<usize>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader of every pipeline taken so far ([`Pending::programs`]): the first
     /// pipeline with one has the driver compile it.
@@ -2331,6 +2377,7 @@ impl Queue {
             queued: VecDeque::new(),
             queued_compute: VecDeque::new(),
             family: VecDeque::new(),
+            predicting: Vec::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
@@ -2364,8 +2411,8 @@ impl Queue {
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if priority == FAMILY_REQUESTED {
-            if crate::cardzones::times() && p.asked.load(Ordering::Relaxed) == u64::MAX
-                && !p.family_queued.swap(true, Ordering::Relaxed)
+            if p.asked.load(Ordering::Relaxed) == u64::MAX
+                && !p.family_queued.swap(true, Ordering::Relaxed) && crate::cardzones::times()
             {
                 FAMILY_PREDICTED.fetch_add(1, Ordering::Relaxed);
             }
@@ -2382,7 +2429,13 @@ impl Queue {
     /// The next for worker `worker` to make, and whether it is of the rest (not asked
     /// for, not of the first lane); of the rest only if `rest`. The worker has made what
     /// it took last.
+    #[cfg(test)]
     fn pop(&mut self, rest: bool, worker: usize) -> Option<(Arc<Pending>, bool)> {
+        self.pop_ready(rest, worker, false)
+    }
+
+    fn pop_ready(&mut self, rest: bool, worker: usize, paused: bool) -> Option<(Arc<Pending>, bool)> {
+        self.predicting.retain(|&by| by != worker);
         self.compiling.retain(|&(by, _)| by != worker);
         // A requested entry can have been claimed by a title thread ([`claim`]);
         // a queued one can have been asked for since, and claimed.
@@ -2392,7 +2445,10 @@ impl Queue {
             (p, false)
         } else if let Some(p) = take_apart(&mut self.first, &self.compiling) {
             (p, false)
-        } else if let Some(p) = take_at(&mut self.family, FAMILY_REQUESTED) {
+        } else if paused {
+            return None;
+        } else if self.predicting.len() < 2 && let Some(p) = take_at(&mut self.family, FAMILY_REQUESTED) {
+            self.predicting.push(worker);
             (p, false)
         } else if !rest {
             return None;
@@ -2418,6 +2474,9 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED {
+        PAUSE_UNTIL.fetch_max(queue_clock().saturating_add(750_000), Ordering::Relaxed);
+    }
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
@@ -2454,11 +2513,114 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn mesh_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("SANJAKE_MESH_WARM")
+            .ok()
+            .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+    })
+}
+
+thread_local! {
+    static WARM_LIST: std::cell::RefCell<Option<WarmList>> = const { std::cell::RefCell::new(None) };
+}
+
+struct WarmList {
+    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
+    heaps: [Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>; 2],
+}
+
+impl WarmList {
+    fn new(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> windows::core::Result<(crate::allocators::Lease, WarmList)> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let heap = |kind| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }
+        };
+        let heaps = [
+            Some(heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?),
+            Some(heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?),
+        ];
+        let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, device)?;
+        match list.cast::<ID3D12GraphicsCommandList6>() {
+            Ok(list) => Ok((lease, WarmList { list, heaps })),
+            Err(e) => {
+                let _ = unsafe { list.Close() };
+                lease.closed();
+                Err(e)
+            }
+        }
+    }
+}
+
+fn warm_mesh(p: &HostPipeline) {
+    let Some(host) = crate::host::host() else { return };
+    let _ = WARM_LIST.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let opened = match slot.take() {
+            Some(warm) => {
+                use windows::core::Interface;
+                warm.list
+                    .cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>()
+                    .and_then(|list| crate::allocators::open(crate::allocators::DIRECT, &list))
+                    .map(|lease| (lease, warm))
+            }
+            None => WarmList::new(&host.device),
+        };
+        let Ok((lease, warm)) = opened else { return };
+        let closed = unsafe {
+            warm.list.SetDescriptorHeaps(&warm.heaps);
+            warm.list.SetGraphicsRootSignature(&p.root);
+            warm.list.SetPipelineState(&p.pso);
+            warm.list.DispatchMesh(1, 1, 1);
+            warm.list.Close()
+        };
+        lease.closed();
+        drop(lease);
+        if closed.is_ok() {
+            *slot = Some(warm);
+        }
+    });
+}
+
+// PengVIn objects/warm/pacing.rs. Only defer speculative work, never a draw or the startup hold.
+static PAUSE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pace_background() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static TYPICAL: AtomicU64 = AtomicU64::new(0);
+    let now = queue_clock();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if last == 0 || holding_input() {
+        return;
+    }
+    let step = now.saturating_sub(last);
+    let typical = TYPICAL.load(Ordering::Relaxed);
+    if typical > 0 && step > typical * 3 / 2 + 2_000 {
+        PAUSE_UNTIL.fetch_max(now.saturating_add(750_000), Ordering::Relaxed);
+    }
+    if (1_000..=150_000).contains(&step) {
+        TYPICAL.store(if typical == 0 { step } else { (typical * 15 + step) / 16 }, Ordering::Relaxed);
+    }
+}
+
 /// The next pipeline worker `index` of `workers` makes ([`role`]), and
 /// whether it is of the rest; `None` when the worker is to end.
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if index >= workers && (!HOLD.load(Ordering::Relaxed) || super::blobs::uncached_creations() > 8) {
+            return None;
+        }
         let role = match role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed)) {
             // Kept for what draws ask for, a family among it ([`ask_family`]):
             // idle, it waits here and costs nothing.
@@ -2468,10 +2630,19 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any, index) {
+        let delay = if !holding_input() && (!queue.family.is_empty() || !queue.queued.is_empty() || !queue.queued_compute.is_empty()) {
+            PAUSE_UNTIL.load(Ordering::Relaxed).saturating_sub(queue_clock())
+        } else {
+            0
+        };
+        if let Some(job) = queue.pop_ready(role == Role::Any, index, delay != 0) {
             return Some(job);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if delay == 0 {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        } else {
+            AVAILABLE.wait_timeout(queue, Duration::from_micros(delay)).unwrap_or_else(|e| e.into_inner()).0
+        };
     }
 }
 
@@ -2487,7 +2658,7 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
-fn worker_count() -> usize {
+fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("SANJAKE_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("SANJAKE_PRELOAD_THREADS"))
@@ -2503,9 +2674,11 @@ fn worker_count() -> usize {
     };
     // On AMD the default is at most 8: the driver's compiler (amdxc64) crashes under parallel
     // load (gamingwithhomie/larp #208, v1.1.12-amd); SANJAKE_PRELOAD_THREADS still wins.
-    let workers = if env_val.is_none() && sanjake_shader::emit::host_is_amd_now() { workers.min(8) } else { workers };
+    let amd = sanjake_shader::emit::host_is_amd_now();
+    let workers = if env_val.is_none() && amd { workers.min(8) } else { workers.min(WORKER_THREADS.len()) };
+    let ceiling = if env_val.is_some() || amd { workers } else { logical.clamp(2, 24) };
     tracing::info!(workers, "host pipeline workers: started");
-    workers
+    (workers, ceiling)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -2583,82 +2756,117 @@ fn wait_for_commit(worker: usize) {
     WAITING.store(false, Ordering::Relaxed);
 }
 
+static POOL: OnceLock<(usize, usize, usize)> = OnceLock::new();
+
 fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
-        let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("sanjake-pipelines-{i}"))
-                .spawn(move || {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
-                    };
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    // A handle a title thread that waits can raise this one
-                    // by ([`raise_maker`]); kept open for the process's life.
-                    if let Some(slot) = WORKER_THREADS.get(i) {
-                        // SAFETY: this thread's own id.
-                        let own = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, GetCurrentThreadId()) };
-                        if let Ok(h) = own {
-                            slot.store(h.0 as usize, Ordering::Relaxed);
-                        }
-                    }
-                    // Lower still for the rest after a `drawn` hold, beside
-                    // the title's world ([`hold_drawn`]); `None` once a title
-                    // thread raised it ([`WORKER_RAISED`]).
-                    let mut lowest = Some(false);
-                    loop {
-                        // Before it takes one, not with one in hand ([`wait_for_commit`]).
-                        wait_for_commit(i);
-                        let asked = Instant::now();
-                        let Some((p, of_rest)) = next(i, workers) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
-                            return;
-                        };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
-                        if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
-                            lowest = None;
-                        }
-                        if lowest != Some(low) {
-                            lowest = Some(low);
-                            let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                            // SAFETY: as above.
-                            unsafe {
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
-                            }
-                        }
-                        if low {
-                            p.maker.store(i + 1, Ordering::Relaxed);
-                        }
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        note_service(&p, began.elapsed());
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        p.maker.store(0, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished(&p);
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
-            }
+    POOL.get_or_init(|| {
+        let (workers, ceiling) = worker_count();
+        let started = (0..workers).filter(|&i| spawn_worker(i, workers)).count();
+        (workers, ceiling, started)
+    }).2 > 0
+}
+
+// Vodka d349171. Leave room for the base pool and the local commit throttle.
+fn warm_target(workers: usize, ceiling: usize, headroom: u64, uncached: u64) -> usize {
+    if uncached > 8 {
+        return workers;
+    }
+    let reserved = COMMIT_ENOUGH + workers as u64 * (3 << 29);
+    let extra = headroom.saturating_sub(reserved) >> 29;
+    (workers + extra as usize).min(ceiling).max(workers)
+}
+
+// The listing thread has loaded a compatible manifest and queued its first job.
+// Normal workers have already started, even if the title queued work first.
+fn add_warm_workers() {
+    let Some(&(workers, ceiling, started)) = POOL.get() else { return };
+    if started != workers || ceiling <= workers || !HOLD.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((ram, commit)) = crate::host::available_physical_ram().zip(left_to_commit()) else { return };
+    let target = warm_target(workers, ceiling, ram.min(commit), super::blobs::uncached_creations());
+    for i in workers..target {
+        if !spawn_worker(i, workers) {
+            break;
         }
-        running
-    })
+    }
+}
+
+#[test]
+fn warm_pool_respects_caps_memory_and_cold_starts() {
+    assert_eq!(warm_target(8, 8, u64::MAX, 0), 8);
+    assert_eq!(warm_target(8, 12, 18 << 30, 0), 8);
+    assert_eq!(warm_target(8, 12, 19 << 30, 8), 10);
+    assert_eq!(warm_target(8, 12, 32 << 30, 9), 8);
+    assert_eq!(warm_target(8, 12, 32 << 30, 0), 12);
+}
+
+fn spawn_worker(i: usize, workers: usize) -> bool {
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("sanjake-pipelines-{i}"))
+        .spawn(move || {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+            };
+            // Below the title's own threads (loading, recording).
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            // A handle a title thread that waits can raise this one
+            // by ([`raise_maker`]); kept open for the process's life.
+            if let Some(slot) = WORKER_THREADS.get(i) {
+                // SAFETY: this thread's own id.
+                let own = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, GetCurrentThreadId()) };
+                if let Ok(h) = own {
+                    slot.store(h.0 as usize, Ordering::Relaxed);
+                }
+            }
+            let mut lowest = false;
+            loop {
+                // Before it takes one, not with one in hand ([`wait_for_commit`]).
+                wait_for_commit(i);
+                let asked = Instant::now();
+                let Some((p, of_rest)) = next(i, workers) else {
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
+                    return;
+                };
+                let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                if lowest != low {
+                    // SAFETY: only the current worker changes its base priority.
+                    if unsafe { SetThreadPriority(GetCurrentThread(), priority) }.is_ok() {
+                        lowest = low;
+                    }
+                }
+                p.maker.store(i + 1, Ordering::Release);
+                if p.asked.load(Ordering::Acquire) != u64::MAX {
+                    raise_maker(&p);
+                }
+                let began = Instant::now();
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                p.make();
+                note_service(&p, began.elapsed());
+                BUSY.fetch_sub(1, Ordering::Relaxed);
+                if finish_maker(&p.maker, i) {
+                    // SAFETY: the worker owns its thread and has revoked this job's donation.
+                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                finished(&p);
+            }
+        });
+    if let Err(e) = spawned {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!(error = %e, "host pipeline workers: one not started");
+        return false;
+    }
+    true
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -2679,6 +2887,7 @@ fn say_drained() {
             queue_us = QUEUE_METRICS[1].load(Ordering::Relaxed),
             services = QUEUE_METRICS[2].load(Ordering::Relaxed),
             service_us = QUEUE_METRICS[3].load(Ordering::Relaxed),
+            family_kept = FAMILY_KEPT.load(Ordering::Relaxed),
             family_predicted = FAMILY_PREDICTED.load(Ordering::Relaxed),
             family_first_asked = FAMILY_USED.load(Ordering::Relaxed),
             "pipeline: cumulative queue and service diagnostics (thread times overlap)"
@@ -3126,10 +3335,36 @@ mod tests {
     }
 
     #[test]
+    fn pacing_defers_only_speculation_and_caps_parallel_predictions() {
+        let mut q = Queue::new();
+        for name in ["one", "two", "three"] {
+            q.push(&pending("vertex", name), FAMILY_REQUESTED, false);
+        }
+        assert!(q.pop(true, 0).is_some());
+        assert!(q.pop(true, 1).is_some());
+        assert!(q.pop(true, 2).is_none());
+        q.push(&pending("vertex", "rest"), QUEUED, false);
+        assert!(q.pop_ready(true, 0, true).is_none());
+        for (name, priority) in [("draw", REQUESTED), ("startup", QUEUED)] {
+            q.push(&pending("vertex", name), priority, true);
+            assert_eq!(q.pop_ready(true, 2, true).unwrap().0.shaders[0].hash, name);
+        }
+        assert_eq!(drained(&mut q, true), named(&[("three", false), ("rest", true)]));
+    }
+
+    #[test]
+    fn speculative_pipeline_retention_is_bounded() {
+        let kept = AtomicU64::new(FAMILY_MAX as u64 - 1);
+        assert!(reserve_family(&kept));
+        assert!(!reserve_family(&kept));
+    }
+
+    #[test]
     fn real_requests_precede_and_promote_family_without_duplicate_claims() {
         let mut queue = Queue::new();
         let [family, promoted, actual] = [pending("vertex", "family"), pending("vertex", "promoted"), pending("vertex", "actual")];
         assert_eq!(queue.push(&family, FAMILY_REQUESTED, false), Some(true));
+        assert!(family.family_queued.load(Ordering::Relaxed));
         assert_eq!(queue.push(&promoted, FAMILY_REQUESTED, false), Some(true));
         assert_eq!(queue.push(&actual, REQUESTED, false), Some(true));
         assert_eq!(queue.push(&promoted, REQUESTED, false), Some(false));

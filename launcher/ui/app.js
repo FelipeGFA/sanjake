@@ -119,7 +119,7 @@ const NEW_OPTION_DEFAULTS = {
 };
 
 const RUNTIME_DEFAULTS = {
-  stream_budget: 'default', kept_mips_mb: 'default', subrender_workers: 'default', pipeline_bg_threads: 'default',
+  card_budget: 'default', stream_budget: 'default', kept_mips_mb: 'default', subrender_workers: 'default', pipeline_bg_threads: 'default',
   audio_gain: 'default', audio_reverb: 'on', gpu_debug: 'on', pipeline_wait: 'full', pipeline_hold: 'drawn',
   fg_proxy: 'off', game_taa: 'auto', heap_first_lane: 'default', fsr_fg_version: 'default', cpu_cores: 'fast',
   compile_threads: 'default', wave_lanes: 'default', skip_intro: 'on', perf_overlay: 'small', card_times: 'off', mods: 'on',
@@ -169,7 +169,27 @@ let lastStandardFsr = 'default';
 let benchLoaded = false;
 let benchList = [];
 let benchDuration = 90;
+let benchRuns = 1;
+let benchWarmup = false;
 let benchSelectedRoute = null;
+let virageTrack = 'vodka-gate';
+let virageVisual = false;
+const VIRAGE_TRACK_OPTIONS = [
+  ['vodka-gate', 'Suite: Vodka Gate (3 zonas)'],
+  ['vodka-visual-gate', 'Suite: Vodka Visual Gate (2 zonas)'],
+  ['vodka-fast-drive-visual', 'Suite: Fast Drive Visual (180 km/h)'],
+  ['vodka-visual-all-zones', 'Suite: Todas as 7 zonas'],
+  ['vodka-rain-gate', 'Suite: Rain Gate (chuva dia/noite)'],
+  ['all', 'Suite: Tudo (7 zonas + chuva)'],
+  ['jason-house', 'Zona: Jason House (dia/noite)'],
+  ['vice-city-downtown-1', 'Zona: Vice City Downtown 1 (dia/noite)'],
+  ['fast-drive', 'Zona: Fast Drive (alta velocidade)'],
+  ['abismo-key-road', 'Zona: Abismo Key Road (dia/noite)'],
+  ['atlantic-coast', 'Zona: Atlantic Coast (dia/noite)'],
+  ['emerald-spring', 'Zona: Emerald Spring (dia/noite)'],
+  ['port-gellhorn-road', 'Zona: Port Gellhorn Road (dia/noite)'],
+  ['rain-day-night', 'Zona: Rain Day/Night (chuva local)'],
+];
 let benchStateCache = null;
 let benchWasRunning = false;
 let updateVersion = '';
@@ -613,16 +633,12 @@ function bootDOM() {
   const titlebar = h('header', { class: 'titlebar', 'data-tauri-drag-region': true },
     brand, h('nav', { class: 'nav', id: 'nav', 'aria-label': 'Navegação principal' }),
     h('div', { class: 'win-controls' },
-      h('select', {
-        class: 'language', 'aria-label': 'Idioma do launcher', title: 'Idioma do launcher',
-        onchange: (event) => {
-          setLocale(event.target.value);
-          bootDOM();
-          setPage(currentPage);
-          document.querySelector('.language').focus();
-        },
-      }, h('option', { value: 'pt-BR', selected: locale === 'pt-BR' }, 'Português (BR)'),
-         h('option', { value: 'en', selected: locale === 'en' }, 'English')),
+      cycleControl(['pt-BR', 'en'], ['Português (BR)', 'English'], locale, value => {
+        setLocale(value);
+        bootDOM();
+        setPage(currentPage);
+        document.querySelector('.language').focus();
+      }, { name: 'Idioma do launcher', compact: true }),
       h('button', { class: 'win-btn', title: 'Minimizar', 'aria-label': 'Minimizar', html: ICONS.min, onclick: () => { try { getWindow().minimize(); } catch {} } }),
       h('button', { class: 'win-btn', title: 'Maximizar ou restaurar', 'aria-label': 'Maximizar', html: ICONS.max, onclick: () => { try { getWindow().toggleMaximize(); } catch {} } }),
       h('button', { class: 'win-btn close', title: 'Fechar', 'aria-label': 'Fechar', html: ICONS.close, onclick: () => { try { getWindow().close(); } catch {} } }),
@@ -713,57 +729,74 @@ function isReady() {
 // ---------- Controls ----------
 function spacer() { return h('div'); }
 
-function updateModeSizes(select) {
-  const resolution = getSetting('resolution', 'default');
-  const [width, height] = resolution.split('x').map(Number);
+function modeLabel(value) {
+  const label = t(labelFor('upscaler_mode', value));
+  const [width, height] = getSetting('resolution', 'default').split('x').map(Number);
   const scales = { default: 0.5, native: 1, 'ultra quality': 0.77, quality: 2 / 3, balanced: 0.58, performance: 0.5, 'ultra performance': 1 / 3 };
-  for (const option of select.options) {
-    const label = t(labelFor('upscaler_mode', option.value));
-    const scale = Math.fround(scales[option.value]);
-    // Match dlss::render_size for FSR and DLSS, including the output grid limit.
-    const side = n => 16 * Math.max(1, Math.min(Math.floor(n / 16), Math.round(n * scale / 16)));
-    option.textContent = width && height && scale
-      ? label.split(' (')[0] + ' · ' + side(width) + ' × ' + side(height)
-      : label;
-  }
+  const scale = Math.fround(scales[value]);
+  if (!width || !height || !scale) return label;
+  // Match dlss::render_size, including the output grid limit.
+  const side = n => 16 * Math.max(1, Math.min(Math.floor(n / 16), Math.round(n * scale / 16)));
+  return label.split(' (')[0] + ' · ' + side(width) + ' × ' + side(height);
 }
 
-function selectControl(key, values, current, onChange, width) {
-  const sel = h('select', { onchange: (e) => onChange(e.target.value) });
-  const all = [...values];
-  if (!all.includes(current)) all.unshift(current);
-  for (const v of all) {
-    const o = h('option', { value: v, selected: v === current }, labelFor(key, v, values));
-    sel.append(o);
-  }
-  if (key === 'upscaler_mode') updateModeSizes(sel);
-  if (key === 'resolution') sel.addEventListener('change', () => {
-    const modes = document.querySelector('[data-key="upscaler_mode"] select');
-    if (modes) updateModeSizes(modes);
+function selectControl(key, values, current, onChange) {
+  const all = values.includes(current) ? values : [current, ...values];
+  const labels = key === 'upscaler_mode' ? modeLabel : all.map(v => labelFor(key, v, values));
+  return cycleControl(all, labels, current, value => {
+    onChange(value);
+    if (key === 'resolution') {
+      document.querySelector('[data-key="upscaler_mode"] .cycle')?.dispatchEvent(new Event('refresh'));
+    }
   });
-  const wrap = h('span', { class: 'select-wrap' }, sel);
-  if (width) wrap.style.minWidth = width;
-  return wrap;
 }
 
-function segmentedControl(values, labels, current, onChange) {
-  const wrap = h('div', { class: 'segmented', role: 'group' });
-  values.forEach((v, i) => {
-    const btn = h('button', {
-      type: 'button', class: v === current ? 'on' : '', 'aria-pressed': v === current ? 'true' : 'false',
-      onclick: () => {
-        if (v === current) return;
-        current = v;
-        for (const item of wrap.children) {
-          item.classList.toggle('on', item === btn);
-          item.setAttribute('aria-pressed', String(item === btn));
-        }
-        onChange(v);
-      },
-    }, labels[i]);
-    wrap.append(btn);
+function cycleControl(values, labels, current, onChange, { name, disabled, compact } = {}) {
+  const count = values.length;
+  let index = Math.max(0, values.indexOf(current));
+  const label = h('span', { class: 'cycle-label' });
+  const track = h('span', { class: 'cycle-track', 'aria-hidden': 'true', hidden: count < 2 });
+  const segments = Math.min(count, 20);
+  for (let i = 0; i < segments; i++) track.append(h('i'));
+  const arrow = direction => h('span', {
+    class: direction < 0 ? 'cycle-prev' : 'cycle-next', 'aria-hidden': 'true',
+    onclick: () => choose(index + direction),
   });
-  return wrap;
+  const control = h('div', {
+    class: 'cycle' + (compact ? ' language' : ''), role: 'spinbutton',
+    'aria-label': name, 'aria-valuemin': 1, 'aria-valuemax': count,
+  }, arrow(-1), h('span', { class: 'cycle-center' }, label, track), arrow(1));
+  function refresh() {
+    label.textContent = typeof labels === 'function' ? labels(values[index]) : t(labels[index]);
+    control.title = label.textContent + ' (' + (index + 1) + '/' + count + ')';
+    control.setAttribute('aria-valuenow', index + 1);
+    control.setAttribute('aria-valuetext', label.textContent);
+    const active = count > segments ? Math.round(index * (segments - 1) / (count - 1)) : index;
+    Array.from(track.children).forEach((dot, i) => dot.classList.toggle('on', i === active));
+  }
+  function choose(next) {
+    if (control.getAttribute('aria-disabled') === 'true') return;
+    next = (next + count) % count;
+    if (next === index) return;
+    index = next;
+    refresh();
+    onChange(values[index]);
+  }
+  control.tabIndex = disabled || count < 2 ? -1 : 0;
+  if (control.tabIndex < 0) control.setAttribute('aria-disabled', 'true');
+  control.addEventListener('refresh', refresh);
+  control.addEventListener('keydown', e => {
+    const keys = { ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1, ArrowUp: index + 1, Home: 0, End: count - 1 };
+    if (!Object.hasOwn(keys, e.key)) return;
+    e.preventDefault();
+    choose(keys[e.key]);
+  });
+  track.addEventListener('click', e => {
+    const box = track.getBoundingClientRect();
+    choose(Math.min(count - 1, Math.floor((e.clientX - box.left) * count / box.width)));
+  });
+  refresh();
+  return control;
 }
 
 function toggleControl(checked, onChange, onLabel = 'Ligado', offLabel = 'Desligado') {
@@ -843,10 +876,6 @@ function choiceControl(defKey, choices, current, onChange, compact, defaultChoic
   if (isNumericSteps(choices)) {
     return sliderControl(defKey, choices, current, onChange, defaultChoice);
   }
-  const labels = choices.map((v) => labelFor(defKey, v, choices));
-  if (choices.length <= 3 && labels.every((l) => l.length <= 24)) {
-    return segmentedControl(choices, labels, current, onChange);
-  }
   return selectControl(defKey, choices, current, onChange);
 }
 
@@ -860,9 +889,13 @@ function rowNode({ key, label, hint, control, compact = false, disabled = false,
     h('div', { class: 'row-control' + (compact ? '' : (control && control.dataset && control.dataset.wide ? ' wide' : '')) }, control),
   );
   row.dataset.key = key || '';
-  for (const field of row.querySelectorAll('select, input, [role="switch"], [role="group"]')) {
+  for (const field of row.querySelectorAll('input, [role="switch"], [role="spinbutton"]')) {
     field.setAttribute('aria-label', t(label));
     if (disabled && 'disabled' in field) field.disabled = true;
+    if (disabled && field.classList.contains('cycle')) {
+      field.tabIndex = -1;
+      field.setAttribute('aria-disabled', 'true');
+    }
   }
   row.dataset.search = `${searchKey || key || ''} ${t(label || '')} ${t(hint || '')}`.toLowerCase();
   return row;
@@ -872,6 +905,21 @@ function defRow(def, kind) {
   const isSettings = kind === 'settings';
   const fallback = kind === 'runtime' ? (RUNTIME_DEFAULTS[def.key] ?? def.choices[0]) : (def.choices.includes('default') ? 'default' : def.choices[0]);
   const current = isSettings ? (state.settings[def.key] ?? 'default') : (state.options[def.key] ?? fallback);
+  if (def.key === 'card_budget') {
+    const saved = current === 'default' ? '' : current;
+    const control = h('input', {
+      class: 'input', type: 'number', min: '512', max: '4294967295', step: '1',
+      placeholder: t('Padrão'), value: saved, 'aria-label': t(def.label) + ' (MB)',
+    });
+    control.addEventListener('change', () => {
+      if (!control.reportValidity() || !/^[0-9]*$/.test(control.value)) {
+        control.value = opt(def.key, 'default') === 'default' ? '' : state.options[def.key];
+        return;
+      }
+      mutate(() => setOptionRaw(def.key, control.value || 'default'));
+    });
+    return rowNode({ key: def.key, label: def.label, hint: def.hint, control, searchKey: def.key });
+  }
   const choices = def.key === 'fsr_version' && !(state.status && state.status.fsrModified)
     ? def.choices.filter((c) => c !== 'modified')
     : [...def.choices];
@@ -1292,27 +1340,11 @@ function fsrModifiedRow() {
     controls.push(h('span', { class: 'status-val', style: 'color:#ff8f8f;max-width:340px;white-space:normal', role: 'alert' }, fsrModListError));
     controls.push(h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadFsrModChoices(true) }, 'Tentar de novo'));
   } else {
-    const sel = h('select', {
-      'aria-label': tr('Versão do FSR modificado', 'Modified FSR version'),
-      disabled: fsrModLoading || fsrModBusy,
-      onchange: async (e) => {
-        fsrModChoice = e.target.value;
-        if (fsrModChoice === 'off' && fsrVersion() === 'modified') {
-          const restore = lastStandardFsr && lastStandardFsr !== 'modified' ? lastStandardFsr : 'default';
-          mutate(() => setOptionRaw('fsr_version', restore));
-          const ok = await saveNow(false);
-          if (ok) toast(tr('FSR modificado desativado. FSR padrão reativado.', 'Modified FSR disabled. Standard FSR restored.'), 'ok');
-        }
-        if (currentPage === 'image' || currentPage === 'tools') renderPage();
-      },
-      style: 'min-width:260px;max-width:380px',
-    });
-    sel.append(h('option', { value: 'off', selected: fsrModChoice === 'off' }, tr('Desativado (FSR padrão)', 'Disabled (standard FSR)')));
+    const versions = ['off'];
+    const labels = [tr('Desativado (FSR padrão)', 'Disabled (standard FSR)')];
     if (fsrModLoading) {
-      sel.append(h('option', { value: '', disabled: true }, 'Carregando versões...'));
-    } else if (choices.length === 0) {
-      sel.append(h('option', { value: '', disabled: true }, 'Nenhuma versão disponível'));
-    } else {
+      labels[0] = tr('Carregando versões...', 'Loading versions...');
+    } else if (choices.length || installedTag) {
       const options = [...choices];
       if (installedTag && !options.some((c) => c.tag === installedTag)) {
         options.unshift({ tag: installedTag, name: prettyFsrModTag(installedTag), sizeMb: 0, recommended: false });
@@ -1321,10 +1353,20 @@ function fsrModifiedRow() {
       for (const c of options) {
         const mb = c.sizeMb ? ` • ${Number(c.sizeMb).toLocaleString(locale, { maximumFractionDigits: 1 })} MB` : '';
         const label = `${c.name || c.tag}${c.recommended ? tr(' (recomendada)', ' (recommended)') : ''}${mb}`;
-        sel.append(h('option', { value: c.tag, selected: c.tag === fsrModChoice }, label));
+        versions.push(c.tag);
+        labels.push(label);
       }
     }
-    controls.push(h('span', { class: 'select-wrap' }, sel));
+    controls.push(cycleControl(versions, labels, fsrModChoice, async value => {
+      fsrModChoice = value;
+      if (fsrModChoice === 'off' && fsrVersion() === 'modified') {
+        const restore = lastStandardFsr && lastStandardFsr !== 'modified' ? lastStandardFsr : 'default';
+        mutate(() => setOptionRaw('fsr_version', restore));
+        const ok = await saveNow(false);
+        if (ok) toast(tr('FSR modificado desativado. FSR padrão reativado.', 'Modified FSR disabled. Standard FSR restored.'), 'ok');
+      }
+      if (currentPage === 'image' || currentPage === 'tools') renderPage();
+    }, { name: tr('Versão do FSR modificado', 'Modified FSR version'), disabled: fsrModLoading || fsrModBusy }));
 
     const sameInstalled = !!installedTag && fsrModChoice === installedTag;
     let btnLabel = tr('Baixar', 'Download');
@@ -1510,9 +1552,7 @@ function frameGenControl() {
   const cur = readFrameGen();
   const opts = frameGenOptions();
   const vals = opts.includes(cur) ? opts : [...opts, cur];
-  const sel = h('select', { onchange: (e) => mutate(() => applyFrameGen(e.target.value)) });
-  for (const v of vals) sel.append(h('option', { value: v, selected: v === cur }, SPECIAL_LABELS.frame_gen_ui[v] || v));
-  return h('span', { class: 'select-wrap' }, sel);
+  return cycleControl(vals, vals.map(v => SPECIAL_LABELS.frame_gen_ui[v] || v), cur, v => mutate(() => applyFrameGen(v)));
 }
 function sharpeningChoices() { return ['default', 'off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']; }
 
@@ -1551,7 +1591,7 @@ function folderCard() {
 function displayRows(list) {
   list.append(customRow({
     key: 'console', label: 'Console', hint: 'A opção Series S usa menos recursos. A Series X prioriza a qualidade visual.',
-    control: segmentedControl(['x', 's'], ['Xbox Series X', 'Xbox Series S'], state.console, (v) => mutate(() => { state.console = v; })),
+    control: cycleControl(['x', 's'], ['Xbox Series X', 'Xbox Series S'], state.console, (v) => mutate(() => { state.console = v; })),
   }));
   list.append(customRow({
     key: 'resolution', label: 'Resolução', hint: 'Define o tamanho da imagem enviada à tela. Se o jogo ficar lento, experimente uma resolução menor.',
@@ -1585,20 +1625,16 @@ function renderGame(content) {
   displayRows(list);
   list.append(customRow({
     key: 'window_mode', label: 'Modo de janela', hint: 'Alterna entre janela, tela cheia sem bordas e tela cheia. Alt+Enter também alterna durante o jogo.',
-    control: segmentedControl(['windowed', 'borderless', 'fullscreen'], ['Janela', 'Sem bordas', 'Tela cheia'], getWindowMode(), (v) => mutate(() => applyWindowMode(v))),
+    control: cycleControl(['windowed', 'borderless', 'fullscreen'], ['Janela', 'Sem bordas', 'Tela cheia'], getWindowMode(), (v) => mutate(() => applyWindowMode(v))),
   }));
   const displays = hw().displays || [];
   if (displays.length > 1) {
     const monVals = ['primary', ...displays.map((d) => d.device)];
     const monLabels = ['Principal (o que o Windows escolhe)', ...displays.map((d, i) => `Monitor ${i + 1}: ${d.width} × ${d.height}, ${d.hz} Hz${d.primary ? t(' (principal)') : ''}`)];
     const cur = opt('monitor', 'primary');
-    const wrap = h('div', { class: 'segmented' });
-    // select com rótulos próprios
-    const sel = h('select', { onchange: (e) => mutate(() => setOptionRaw('monitor', e.target.value)) });
-    monVals.forEach((v, i) => sel.append(h('option', { value: v, selected: v === cur }, monLabels[i])));
     list.append(customRow({
       key: 'monitor', label: 'Monitor', hint: 'Onde o jogo abre, num PC com dois monitores ou mais.',
-      control: h('span', { class: 'select-wrap' }, sel),
+      control: cycleControl(monVals, monLabels, cur, v => mutate(() => setOptionRaw('monitor', v))),
     }));
   }
   list.append(customRow({
@@ -1734,7 +1770,7 @@ function renderWorld(content) {
 function renderMemory(content) {
   const sec = h('section', { class: 'section' });
   sec.append(sectionTitle('Memória e áudio', 'Ajuste o som e o carregamento do cenário. Em caso de dúvida, mantenha os valores padrão.'));
-  const memKeys = ['stream_budget', 'kept_mips_mb', 'subrender_workers', 'pipeline_bg_threads'];
+  const memKeys = ['card_budget', 'stream_budget', 'kept_mips_mb', 'subrender_workers', 'pipeline_bg_threads'];
   const runtime = maps.runtimeByKey;
   for (const k of memKeys) if (runtime[k]) sec.append(defRow(runtime[k], 'runtime'));
   renderDefsSection(sec, state.engineDefs.filter((d) => d.section === 'Memória e áudio'), 'engine');
@@ -1863,6 +1899,9 @@ function benchReasonLabel(reason) {
   const labels = {
     RECORDED: ['Concluído', 'Completed'],
     RUN_OK: ['Concluído', 'Completed'],
+    INCOMPLETE: ['Série incompleta', 'Incomplete series'],
+    INPUT_CHANGED: ['Configuração, rota ou executável alterado', 'Settings, route or executable changed'],
+    CLOCK_STALLED: ['Relógio da rota parado', 'Route clock stalled'],
     GAME_EXITED: ['Encerrado pelo jogador', 'Ended by player'],
     STOPPED: ['Interrompido', 'Stopped'],
     TOO_SHORT: ['Gravação curta demais', 'Recording too short'],
@@ -1904,6 +1943,19 @@ function benchReportNode(report) {
   ));
   if (r.preset) wrap.append(h('div', { class: 'bench-result-line' }, tr('Preset: ', 'Preset: ') + r.preset));
   const metrics = [];
+  if (r.series) {
+    const s = r.series;
+    metrics.push(tr('Execuções válidas', 'Valid runs') + ' ' + s.valid + '/' + s.requested);
+    for (const a of s.attempts) {
+      const title = a.warmup ? tr('Aquecimento', 'Warmup') : '#' + a.index;
+      metrics.push(title + ' • ' + (a.valid ? a.averageFps + ' FPS • 1% low ' + a.low1Fps : benchReasonLabel(a.reason)));
+    }
+    if (s.valid && s.over50PerMinute != null) metrics.push(
+      tr('Quadros acima de 50 ms por minuto', 'Frames above 50 ms per minute') + ' • ' + Number(s.over50PerMinute).toFixed(1) +
+      ' • MAD ' + Number(s.fpsMad).toFixed(2) + ' FPS');
+    if (s.valid) metrics.push(tr('Medianas das execuções válidas', 'Medians of valid runs') +
+      ' • ' + s.minFps + '–' + s.maxFps + ' FPS (min–max)');
+  }
   if (r.averageFps != null) {
     const f = (v) => Number(v).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     const ms = (v) => Number(v).toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1946,7 +1998,12 @@ function updateBenchLive(st) {
   if (!el) return;
   if (st && st.running) {
     const counter = el.querySelector('[data-bench-elapsed]');
-    if (counter) counter.textContent = `${st.elapsedSeconds || 0} s`;
+    if (counter) {
+      const s = st.report?.series;
+      const done = s?.attempts.filter(a => !a.warmup).length || 0;
+      const progress = s ? `${done}/${s.requested} • ` : '';
+      counter.textContent = `${progress}${st.elapsedSeconds || 0} s`;
+    }
     return;
   }
   const key = `${st?.tag || ''}|${st?.report?.reason || ''}|${st?.error || ''}|${st?.report ? 'report' : 'idle'}`;
@@ -1993,76 +2050,61 @@ function renderTools(content) {
   const live = benchStateCache || {};
   const benchBusy = !!live.running;
   const gameBusy = gameRunning;
-  // Benchmark
+  // Benchmark (VIrage)
   const bench = h('section', { class: 'section' });
   bench.append(sectionTitle(
-    tr('Teste de desempenho e resultados', 'Benchmark and results'),
-    tr('Comece gravando uma partida ou reproduza um benchmark já gravado. O jogo abre com o preset atual e o resultado aparece quando ele fecha.', 'Start recording a session or replay a saved benchmark. The game opens with the current preset and the result appears when it closes.'),
+    tr('Benchmark VIrage e resultados', 'VIrage benchmark and results'),
+    tr('Execute qualquer suite ou zona do VIrage com o preset atual. O resultado aparece quando o jogo fecha.', 'Run any VIrage suite or zone with the current preset. The result appears when the game closes.'),
   ));
   const benchCard = h('div', { class: 'tool-card wide' },
-    h('div', { class: 'tool-title' }, tr('Benchmark • gravar e reproduzir', 'Benchmark • record and replay')),
+    h('div', { class: 'tool-title' }, tr('VIrage • todas as rotas e comparação visual', 'VIrage • all routes and visual comparison')),
     h('div', { class: 'tool-note' }, tr(
-      'Começar benchmark abre o jogo gravando a rota e medindo quadros e memória; ao sair (ou ao fim da duração), a rota e o resultado são salvos.',
-      'Start benchmark opens the game recording the route and measuring frames and memory; on exit (or when the duration ends), the route and result are saved.',
+      'Escolha uma suite completa ou zona individual (dia/noite, chuva, alta velocidade). Ative a captura visual para gravar vídeo e comparar SSIM/PSNR/nitidez.',
+      'Choose a full suite or individual zone (day/night, rain, fast drive). Enable visual capture to record video and compare SSIM/PSNR/sharpness.',
     )),
     h('div', { class: 'tool-note' }, tr('Preset atual: ', 'Current preset: ') + currentPresetSummary()),
   );
 
-  if (!benchLoaded) {
-    refreshBenchmarkList();
+  if (!st.benchmarkReady || !st.virageReady) {
+    benchCard.append(h('div', { class: 'tool-note' }, tr('Indisponível: scripts\\virage\\suite.py ou scripts\\run-benchmark.ps1 não encontrado.', 'Unavailable: scripts\\virage\\suite.py or scripts\\run-benchmark.ps1 not found.')));
   } else {
-    const durationInput = h('input', {
-      class: 'input', type: 'number', min: '0', max: '86400', step: '1',
-      value: String(benchDuration), 'aria-label': tr('Duração da gravação em segundos', 'Recording duration in seconds'),
-      style: 'width:110px',
-    });
-    durationInput.addEventListener('change', () => {
-      const n = Math.max(0, Math.min(86400, Math.round(Number(durationInput.value) || 0)));
-      benchDuration = n;
-      durationInput.value = String(n);
-    });
-    const startBtn = h('button', {
-      class: 'btn primary', disabled: !st.benchmarkReady || benchBusy || gameBusy, onclick: startBenchmark,
-    }, icon('flame'), tr('Começar benchmark', 'Start benchmark'));
-
-    let selected = benchSelectedRoute;
-    if (benchList.length && !benchList.some((r) => r.route === selected)) selected = benchList[0].route;
-    if (!benchList.length) selected = null;
-    benchSelectedRoute = selected;
-    const routeSelect = h('select', {
-      'aria-label': tr('Benchmark para reproduzir', 'Benchmark to replay'),
-      disabled: !benchList.length || benchBusy || gameBusy,
-      onchange: (e) => { benchSelectedRoute = Number(e.target.value) || null; },
-    });
-    if (!benchList.length) {
-      routeSelect.append(h('option', { value: '', selected: true }, tr('Nenhum benchmark gravado ainda', 'No benchmark recorded yet')));
-    } else {
-      for (const r of benchList) {
-        routeSelect.append(h('option', { value: String(r.route), selected: r.route === selected },
-          `#${r.route} • ${fmtRouteSeconds(r.seconds)}${r.modifiedMs ? ' • ' + fmtDateTime(r.modifiedMs) : ''}`));
-      }
-    }
-    const replayBtn = h('button', {
-      class: 'btn', disabled: !st.benchmarkReady || !benchList.length || benchBusy || gameBusy, onclick: replayBenchmark,
-    }, icon('play'), tr('Reproduzir benchmark', 'Replay benchmark'));
-
+    const suites = VIRAGE_TRACK_OPTIONS.slice(0, 6);
+    const zones = VIRAGE_TRACK_OPTIONS.slice(6);
+    const makeChip = ([id, label]) => h('button', {
+      class: 'btn btn-sm' + (virageTrack === id ? ' primary' : ' ghost'),
+      disabled: benchBusy || gameBusy,
+      onclick: () => { virageTrack = id; renderPage(); },
+    }, label.replace(/^(Suite|Zona): /, ''));
+    const virageRunBtn = h('button', {
+      class: 'btn primary', disabled: benchBusy || gameBusy, onclick: runVirageBenchmark,
+    }, icon('play'), tr('Executar VIrage: ', 'Run VIrage: ') + virageTrack);
+    const virageCmpBtn = h('button', {
+      class: 'btn ghost', disabled: benchBusy, onclick: compareVirageVideos,
+    }, tr('Comparar vídeos', 'Compare videos'));
     benchCard.append(
-      h('div', { class: 'bench-controls', style: 'margin-top:10px' },
-        h('label', { class: 'bench-field' },
-          h('span', null, tr('Duração da gravação (segundos; 0 = sem limite)', 'Recording duration (seconds; 0 = unlimited)')),
-          durationInput,
-        ),
-        startBtn,
+      h('div', { style: 'margin-top:12px' },
+        h('div', { class: 'tool-note', style: 'margin-bottom:6px;font-weight:600' }, tr('Suites VIrage', 'VIrage Suites')),
+        h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px' }, ...suites.map(makeChip)),
+        h('div', { class: 'tool-note', style: 'margin-bottom:6px;font-weight:600' }, tr('Zonas individuais', 'Individual Zones')),
+        h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px' }, ...zones.map(makeChip)),
+      ),
+      h('div', { class: 'bench-controls', style: 'padding-top:10px;border-top:1px solid rgba(255,255,255,.08)' },
         h('span', { class: 'bench-field' },
-          h('span', null, tr('Benchmark gravado para reproduzir', 'Saved benchmark to replay')),
-          h('span', { class: 'select-wrap' }, routeSelect),
-        ),
-        replayBtn,
+          h('span', null, tr('Execuções medidas', 'Measured runs')),
+          cycleControl([1, 2, 3, 5, 10], ['1', '2', '3', '5', '10'], benchRuns, v => { benchRuns = v; },
+            { name: tr('Execuções medidas', 'Measured runs'), disabled: benchBusy || gameBusy || virageVisual })),
+        h('label', null, h('input', { type: 'checkbox', checked: benchWarmup, disabled: benchBusy || gameBusy || virageVisual,
+          onchange: e => { benchWarmup = e.target.checked; } }), tr(' Aquecimento extra', ' Extra warmup')),
+        h('label', null, h('input', {
+          type: 'checkbox', checked: virageVisual, disabled: benchBusy || gameBusy,
+          onchange: (e) => { virageVisual = e.target.checked; renderPage(); },
+        }), tr(' Captura visual (vídeo)', ' Visual capture (video)')),
+        virageRunBtn,
+        virageCmpBtn,
       ),
     );
-    if (!st.benchmarkReady) benchCard.append(h('div', { class: 'tool-note' }, tr('Indisponível: scripts\\run-benchmark.ps1 ou scripts\\benchmark-report.ps1 não encontrado.', 'Unavailable: scripts\\run-benchmark.ps1 or scripts\\benchmark-report.ps1 not found.')));
-    benchCard.append(benchLiveContent(benchStateCache));
   }
+  benchCard.append(benchLiveContent(benchStateCache));
   bench.append(benchCard);
   renderStatus(content);
 
@@ -2490,12 +2532,54 @@ async function replayBenchmark() {
       setPage('game');
       return;
     }
-    const st = await invoke('benchmark_replay', { route: Number(benchSelectedRoute), preset: currentPresetSummary() });
+    const st = await invoke('benchmark_replay', { route: Number(benchSelectedRoute), runs: benchRuns, warmup: benchWarmup, preset: currentPresetSummary() });
     benchStateCache = st;
     benchWasRunning = true;
     renderPage();
     toast(tr('Reprodução do benchmark iniciada.', 'Benchmark replay started.'), 'ok');
     refreshGameRunning();
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function runVirageBenchmark() {
+  try {
+    const saved = await saveNow(false);
+    if (!saved) return;
+    if (!state.gameDir || !state.status || state.status.gameExeState !== 'ok') {
+      toast(tr('Escolha a pasta do jogo antes do benchmark.', 'Choose the game folder before running the benchmark.'), 'warn');
+      setPage('game');
+      return;
+    }
+    const st = await invoke('benchmark_virage', {
+      track: virageTrack,
+      runs: virageVisual ? 1 : benchRuns,
+      warmup: virageVisual ? false : benchWarmup,
+      visual: virageVisual,
+      preset: currentPresetSummary(),
+    });
+    benchStateCache = st;
+    benchWasRunning = true;
+    renderPage();
+    toast(tr('VIrage iniciado: ', 'VIrage started: ') + virageTrack, 'ok');
+    refreshGameRunning();
+  } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
+}
+
+async function compareVirageVideos() {
+  try {
+    const base = await dialogOpen({ directory: true, multiple: false, title: tr('Escolha a pasta do vídeo BASE (baseline)', 'Choose BASELINE video run folder') });
+    if (!base) return;
+    const cand = await dialogOpen({ directory: true, multiple: false, title: tr('Escolha a pasta do vídeo CANDIDATO', 'Choose CANDIDATE video run folder') });
+    if (!cand) return;
+    toast(tr('Comparando vídeos…', 'Comparing videos…'), 'ok');
+    const res = await invoke('benchmark_virage_compare', {
+      baseline: Array.isArray(base) ? String(base[0]) : String(base),
+      candidate: Array.isArray(cand) ? String(cand[0]) : String(cand),
+    });
+    const zones = Object.entries(res.zones || {})
+      .map(([k, z]) => `${k}: ${z.verdict} (SSIM ${z.meanSsim}, PSNR ${z.meanPsnrDb} dB, Nitidez ${z.sharpnessRatio}x)`)
+      .join(' | ');
+    toast(`${res.verdict}: ${zones}`, res.verdict === 'PASS' ? 'ok' : 'warn');
   } catch (e) { toast(typeof e === 'string' ? e : e.message || String(e), 'err'); }
 }
 

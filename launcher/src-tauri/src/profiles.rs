@@ -209,17 +209,31 @@ fn reset_ps5_pro_overrides(cs: &mut ChangeSet) {
     }
 }
 
+// On 8 GiB cards let streaming pressure reduce distant detail only when needed.
+fn texture_detail(vram: f64) -> &'static str {
+    if vram > 0.0 && vram < 7.0 {
+        "2 levels down"
+    } else if vram > 0.0 && vram < 7.5 {
+        "1 level down"
+    } else {
+        "full"
+    }
+}
+
 pub fn profile_changes(hw: &Hardware, name: &str, root: &Path) -> Result<ChangeSet, String> {
     let mut cs = ChangeSet::default();
     // PS5 Pro overrides stay in settings.ini after another profile is chosen unless cleared here.
     reset_ps5_pro_overrides(&mut cs);
     let by = provider(hw);
+    if hw.vram_gb >= 7.5 {
+        cs.set("texture_distance_all", "1");
+    }
     match name {
         "Desempenho" => {
             cs.console = Some("s".into());
             cs.set("upscaler", by);
             cs.set("upscaler_mode", "performance");
-            cs.set("texture_detail", "1 level down");
+            cs.set("texture_detail", if hw.vram_gb >= 7.5 { "full" } else { "1 level down" });
             cs.set("motion_blur", "off");
             cs.set("depth_of_field", "0");
         }
@@ -243,17 +257,11 @@ pub fn profile_changes(hw: &Hardware, name: &str, root: &Path) -> Result<ChangeS
             let v = hw.vram_gb;
             let known = v > 0.0;
             let (mode, rate, texture, console, ultra_off, render, grass, textures, people) = match name {
-                "Leve" => ("performance", "30", if known && v < 7.0 { "2 levels down" } else { "1 level down" }, "s", true, "0.75", "0.5", "0.75", "50"),
+                "Leve" => ("performance", "30", if known { texture_detail(v) } else { "1 level down" }, "s", true, "0.75", "0.5", if v >= 7.5 { "1" } else { "0.75" }, "50"),
                 "Balanceado" => (
                     "quality",
                     "60",
-                    if known && v < 7.0 {
-                        "2 levels down"
-                    } else if known && v < 9.0 {
-                        "1 level down"
-                    } else {
-                        "full"
-                    },
+                    texture_detail(v),
                     if known && v < 9.0 { "s" } else { "x" },
                     true,
                     "1",
@@ -264,7 +272,7 @@ pub fn profile_changes(hw: &Hardware, name: &str, root: &Path) -> Result<ChangeS
                 "Alto" => (
                     if hw.screen_h > 0 && hw.screen_h <= 1080 { "native" } else { "quality" },
                     "60",
-                    if known && v < 9.0 { "1 level down" } else { "full" },
+                    if known && v < 7.5 { "1 level down" } else { "full" },
                     "x",
                     false,
                     "1.5",
@@ -272,7 +280,7 @@ pub fn profile_changes(hw: &Hardware, name: &str, root: &Path) -> Result<ChangeS
                     "1",
                     "100",
                 ),
-                _ => ("quality", "60", if known && v < 9.0 { "1 level down" } else { "full" }, "x", false, "1", "1", "1", "100"),
+                _ => ("quality", "60", if known && v < 7.5 { "1 level down" } else { "full" }, "x", false, "1", "1", "1", "100"),
             };
             cs.console = Some(console.into());
             cs.set("upscaler", by);
@@ -384,15 +392,9 @@ pub fn recommendation_changes(hw: &Hardware) -> ChangeSet {
     cs.set("frame_rate", rate);
     cs.opt("frame_rate", "default");
     let small = v > 0.0 && v < 9.0;
-    let texture = if v > 0.0 && v < 7.0 {
-        "2 levels down"
-    } else if small {
-        "1 level down"
-    } else {
-        "full"
-    };
-    cs.set("texture_detail", texture);
+    cs.set("texture_detail", texture_detail(v));
     cs.console = Some(if small { "s" } else { "x" }.into());
+    cs.opt("card_budget", "default");
     cs.opt("stream_budget", "default");
     let upgrades = if v >= 11.5 && tier == Tier::High { "20" } else { "default" };
     cs.set("texture_upgrades_a_frame", upgrades);
@@ -425,6 +427,9 @@ pub fn recommendation_changes(hw: &Hardware) -> ChangeSet {
         cs.set("grass_lod", "0.5");
         cs.set("texture_distance_all", "0.75");
     }
+    if v >= 7.5 {
+        cs.set("texture_distance_all", "1");
+    }
     cs.set("motion_blur", "off");
     cs
 }
@@ -454,6 +459,14 @@ mod tests {
     #[test]
     fn profiles_set_the_expected_choices() {
         let rx = hw("AMD Radeon RX 6650 XT", 8.0, 1920, 1080, 60);
+        for name in ["Desempenho", "Equilíbrio", "Qualidade", "Leve", "Balanceado", "Alto"] {
+            let changes = profile_changes(&rx, name, std::path::Path::new(".")).unwrap();
+            assert_eq!(changes.settings["texture_detail"], "full", "{name}");
+            assert_eq!(changes.settings["texture_distance_all"], "1", "{name}");
+        }
+        assert_eq!(texture_detail(6.0), "2 levels down");
+        assert_eq!(texture_detail(7.0), "1 level down");
+        assert_eq!(texture_detail(7.96), "full");
         let light = profile_changes(&rx, "Leve", std::path::Path::new(".")).unwrap();
         assert_eq!(light.settings["upscaler_mode"], "performance");
         assert_eq!(light.console.as_deref(), Some("s"));
@@ -473,7 +486,8 @@ mod tests {
         let rx = hw("AMD Radeon RX 6650 XT", 8.0, 1920, 1080, 60);
         let r = recommendation_changes(&rx);
         assert_eq!(r.settings["resolution"], "1920x1080");
-        assert_eq!(r.settings["texture_detail"], "1 level down");
+        assert_eq!(r.settings["texture_detail"], "full");
+        assert_eq!(r.settings["texture_distance_all"], "1");
         assert_eq!(r.console.as_deref(), Some("s"));
         assert_eq!(r.options["crowd_density"], "100");
         assert_eq!(r.settings["frame_rate"], "30");

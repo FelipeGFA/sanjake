@@ -87,6 +87,7 @@ struct Status {
     streamline: bool,
     shader_count: usize,
     benchmark_ready: bool,
+    virage_ready: bool,
     cache_exists: bool,
     settings_exists: bool,
 }
@@ -331,6 +332,8 @@ fn make_status(root: &Path, game_dir: &str, prefs: &BTreeMap<String, String>) ->
         shader_count,
         benchmark_ready: root.join("scripts").join("run-benchmark.ps1").is_file()
             && root.join("scripts").join("benchmark-report.ps1").is_file(),
+        virage_ready: root.join("scripts").join("virage").join("suite.py").is_file()
+            && root.join("scripts").join("virage").join("visual.py").is_file(),
         cache_exists: cache_dir.is_dir(),
         settings_exists: data_dir.join("7952987A").join("settings.ini").is_file(),
     }
@@ -569,11 +572,19 @@ fn start_benchmark_run(
     mode: &str,
     route: Option<u32>,
     duration_seconds: u32,
+    runs: u32,
+    warmup: bool,
     preset: &str,
 ) -> Result<BenchState, String> {
     let root = &launcher.root;
     if tools::game_running() {
         return Err("O SANJAKE já está em execução.".into());
+    }
+    if !(1..=10).contains(&runs) {
+        return Err("Escolha de 1 a 10 execuções.".into());
+    }
+    if (runs > 1 || warmup) && !root.join("scripts").join("benchmark-series.ps1").is_file() {
+        return Err("benchmark-series.ps1 ausente.".into());
     }
     let script = root.join("scripts").join("run-benchmark.ps1");
     let report_script = root.join("scripts").join("benchmark-report.ps1");
@@ -646,7 +657,10 @@ fn start_benchmark_run(
         let secs = duration_seconds.min(86_400);
         cmd.args(["-RecordSeconds", &secs.to_string()]);
     } else if let Some(route) = route {
-        cmd.args(["-Route", &route.to_string()]);
+        cmd.args(["-Route", &route.to_string(), "-Runs", &runs.to_string()]);
+        if warmup {
+            cmd.arg("-Warmup");
+        }
     }
     let child = cmd.spawn().map_err(|e| format!("Não foi possível iniciar o benchmark: {e}"))?;
     let log_file = run_dir.join("report.txt");
@@ -676,12 +690,161 @@ fn start_benchmark_run(
 
 #[tauri::command]
 fn benchmark_start(launcher: State<'_, Launcher>, duration_seconds: u32, preset: String) -> Result<BenchState, String> {
-    start_benchmark_run(&launcher, "record", None, duration_seconds, &preset)
+    start_benchmark_run(&launcher, "record", None, duration_seconds, 1, false, &preset)
 }
 
 #[tauri::command]
-fn benchmark_replay(launcher: State<'_, Launcher>, route: u32, preset: String) -> Result<BenchState, String> {
-    start_benchmark_run(&launcher, "replay", Some(route), 0, &preset)
+fn benchmark_replay(launcher: State<'_, Launcher>, route: u32, runs: Option<u32>, warmup: Option<bool>, preset: String) -> Result<BenchState, String> {
+    start_benchmark_run(&launcher, "replay", Some(route), 0, runs.unwrap_or(1), warmup.unwrap_or(false), &preset)
+}
+
+const VIRAGE_TRACKS: &[&str] = &[
+    "vodka-gate",
+    "vodka-visual-gate",
+    "vodka-fast-drive-visual",
+    "vodka-visual-all-zones",
+    "vodka-rain-gate",
+    "all",
+    "jason-house",
+    "vice-city-downtown-1",
+    "fast-drive",
+    "abismo-key-road",
+    "atlantic-coast",
+    "emerald-spring",
+    "port-gellhorn-road",
+    "rain-day-night",
+];
+
+#[tauri::command]
+fn benchmark_virage(
+    launcher: State<'_, Launcher>,
+    track: String,
+    runs: Option<u32>,
+    warmup: Option<bool>,
+    visual: Option<bool>,
+    preset: String,
+) -> Result<BenchState, String> {
+    let root = &launcher.root;
+    if tools::game_running() {
+        return Err("O SANJAKE já está em execução.".into());
+    }
+    if !VIRAGE_TRACKS.contains(&track.as_str()) {
+        return Err(format!("Pista VIrage desconhecida: {track}"));
+    }
+    let visual = visual.unwrap_or(false);
+    let runs = if visual { 1 } else { runs.unwrap_or(1) };
+    let warmup = if visual { false } else { warmup.unwrap_or(false) };
+    if !(1..=10).contains(&runs) {
+        return Err("Escolha de 1 a 10 execuções.".into());
+    }
+    let suite = root.join("scripts").join("virage").join("suite.py");
+    if !suite.is_file() {
+        return Err("scripts\\virage\\suite.py não encontrado.".into());
+    }
+    let game_dir = read_game_dir(root);
+    let exe = Path::new(game_dir.trim()).join("game_scarlett_master.exe");
+    if game_dir.trim().is_empty() || !exe.is_file() {
+        return Err("Escolha a pasta do jogo com game_scarlett_master.exe antes do benchmark.".into());
+    }
+    let prefs = load_prefs(root);
+    let data_dir = resolve_data_root(&prefs);
+    let mut bench = launcher.bench.lock().unwrap_or_else(|e| e.into_inner());
+    if bench.as_ref().and_then(|b| b.child.as_ref()).is_some() {
+        return Err("Já existe um benchmark em andamento.".into());
+    }
+    if prefs.get("save_backup").map(|s| s.as_str()) == Some("on") {
+        let _ = tools::backup_saves(&data_dir, root);
+    }
+    let tag = format!("virage-{}-{}", track, util::stamp_now());
+    let run_dir = root.join("logs").join("benchmark").join(&tag);
+    fs::create_dir_all(&run_dir).map_err(|e| format!("Não foi possível criar {}: {e}", run_dir.display()))?;
+    for (name, path) in [
+        ("options.ini", root.join("options.ini")),
+        ("launcher.ini", root.join("launcher.ini")),
+        ("settings.ini", data_dir.join("7952987A").join("settings.ini")),
+    ] {
+        if path.is_file() {
+            let _ = fs::copy(&path, run_dir.join(name));
+        }
+    }
+    let preset_clean: String = preset.replace(['\r', '\n'], " ").chars().take(400).collect();
+    let console = read_console_or_x(root);
+    let mut cmd = util::hidden_command("python");
+    cmd.current_dir(root);
+    cmd.args([
+        suite.display().to_string(),
+        "run".to_string(),
+        track.clone(),
+        "--out".to_string(),
+        run_dir.display().to_string(),
+        "--runs".to_string(),
+        runs.to_string(),
+        "--console".to_string(),
+        console,
+        "--preset".to_string(),
+        preset_clean,
+    ]);
+    if warmup {
+        cmd.arg("--warmup");
+    }
+    if visual {
+        cmd.arg("--visual");
+    }
+    let child = cmd.spawn().map_err(|e| format!("Não foi possível iniciar o VIrage (verifique se Python está no PATH): {e}"))?;
+    let log_file = run_dir.join("report.txt");
+    *bench = Some(BenchRun {
+        child: Some(child),
+        mode: "replay".to_string(),
+        route: None,
+        tag: tag.clone(),
+        run_dir,
+        log_file: log_file.clone(),
+        started: Instant::now(),
+        elapsed_seconds: 0,
+        report: None,
+        error: None,
+    });
+    Ok(BenchState {
+        running: true,
+        mode: Some("replay".to_string()),
+        route: None,
+        tag: Some(tag),
+        elapsed_seconds: 0,
+        report: None,
+        error: None,
+        log_file: Some(log_file.display().to_string()),
+    })
+}
+
+#[tauri::command]
+fn benchmark_virage_compare(
+    launcher: State<'_, Launcher>,
+    baseline: String,
+    candidate: String,
+) -> Result<serde_json::Value, String> {
+    let root = &launcher.root;
+    let script = root.join("scripts").join("virage").join("visual.py");
+    if !script.is_file() {
+        return Err("scripts\\virage\\visual.py não encontrado.".into());
+    }
+    let out_dir = root.join("logs").join("benchmark").join(format!("virage-compare-{}", util::stamp_now()));
+    let output = util::hidden_command("python")
+        .current_dir(root)
+        .args([
+            script.display().to_string(),
+            "compare".to_string(),
+            baseline,
+            candidate,
+            "--out".to_string(),
+            out_dir.display().to_string(),
+        ])
+        .output()
+        .map_err(|e| format!("Não foi possível executar visual.py: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<serde_json::Value>(stdout.trim()).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        format!("Comparação visual falhou: {}", stderr.trim())
+    })
 }
 
 #[tauri::command]
@@ -698,6 +861,7 @@ fn benchmark_state(launcher: State<'_, Launcher>) -> BenchState {
         match child.try_wait() {
             Ok(Some(status)) => {
                 run.child = None;
+                run.report = None;
                 run.elapsed_seconds = run.started.elapsed().as_secs();
                 let text = fs::read_to_string(run.run_dir.join("report.json")).ok();
                 match text.and_then(|t| {
@@ -715,6 +879,13 @@ fn benchmark_state(launcher: State<'_, Launcher>) -> BenchState {
             }
             Ok(None) => {
                 run.elapsed_seconds = run.started.elapsed().as_secs();
+                if run.mode == "replay" {
+                    if let Ok(text) = fs::read_to_string(run.run_dir.join("report.json")) {
+                        if let Ok(report) = serde_json::from_str::<serde_json::Value>(&text) {
+                            run.report = Some(report);
+                        }
+                    }
+                }
             }
             Err(e) => {
                 run.error = Some(format!("Não foi possível acompanhar o benchmark: {}", bench_error_text(&e.to_string())));
@@ -965,6 +1136,8 @@ fn main() {
             launch,
             benchmark_start,
             benchmark_replay,
+            benchmark_virage,
+            benchmark_virage_compare,
             benchmark_list,
             benchmark_state,
             open_folder,

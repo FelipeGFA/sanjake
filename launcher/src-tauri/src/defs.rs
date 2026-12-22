@@ -154,6 +154,7 @@ pub fn runtime_defs() -> Vec<Def> {
     threads.extend(num_range(1, 32));
     let kept = vec!["default".to_string(), "64".into(), "128".into(), "256".into(), "512".into(), "1024".into(), "2048".into()];
     let mut out = vec![
+        def("card_budget", "Limite de VRAM", &["default"], "Teto do orçamento de VRAM em MB. Mínimo de 512 MB. Deixe em branco para usar o orçamento do sistema.", "Memória e áudio"),
         def(
             "stream_budget",
             "Streaming (MB)",
@@ -241,6 +242,16 @@ pub fn validate_options(
             continue;
         }
         if let Some(d) = runtime.iter().find(|d| d.key == key) {
+            if key == "card_budget" && !v.eq_ignore_ascii_case("default") {
+                if v.is_empty() {
+                    out.insert(key, "default".into());
+                } else if v.bytes().all(|b| b.is_ascii_digit()) && matches!(v.parse::<u32>(), Ok(512..)) {
+                    out.insert(key, v.to_string());
+                } else {
+                    return Err("Limite de VRAM inválido. Use pelo menos 512 MB ou deixe em branco.".into());
+                }
+                continue;
+            }
             if key == "audio_reverb" {
                 let Some(choice) = valid_choice(&d.choices, v) else {
                     return Err(format!("{}: use on ou off", key));
@@ -396,6 +407,16 @@ mod tests {
         let prompt = engine.iter().find(|d| d.key == "prompts").unwrap();
         assert_eq!(prompt.section, "Teclado");
         assert!(prompt.choices.contains(&"auto".to_string()));
+    }
+
+    #[test]
+    fn vram_limit() {
+        let runtime = runtime_defs();
+        for (v, expected) in [("", Some("default")), ("default", Some("default")), ("512", Some("512")), ("6183", Some("6183")), ("511", None), ("512.5", None), ("4294967296", None)] {
+            let options = BTreeMap::from([("card_budget".into(), v.to_string())]);
+            let result = validate_options(&options, &[], &runtime, &[]);
+            assert_eq!(result.as_ref().ok().map(|m| m["card_budget"].as_str()), expected);
+        }
     }
 
     #[test]

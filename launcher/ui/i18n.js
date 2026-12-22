@@ -349,6 +349,8 @@ const english = {
   "Cache de shaders limpo.": "Shader cache cleared.",
   "Não foi possível abrir o launcher SANJAKE": "Could not open the SANJAKE launcher",
   "Limita a memória de streaming para texturas e geometria. Um limite baixo demais pode causar recargas frequentes.": "Limit streaming memory for textures and geometry. Too little may cause frequent reloading.",
+  "Limite de VRAM": "VRAM limit",
+  "Teto do orçamento de VRAM em MB. Mínimo de 512 MB. Deixe em branco para usar o orçamento do sistema.": "VRAM budget cap in MB. Minimum 512 MB. Leave blank to use the system budget.",
   "Mips mantidos (MB)": "Retained mipmaps (MB)",
   "Limita a memória reservada para manter níveis de detalhe das texturas na GPU.": "Limit GPU memory reserved for texture detail levels.",
   "Threads de renderização": "Rendering threads",

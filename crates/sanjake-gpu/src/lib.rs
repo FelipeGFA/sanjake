@@ -164,7 +164,7 @@ pub use host::{
     hitch_threshold_us, note_subrender_wait, on_every_report, on_failure, on_frame_thread, on_report, on_window_input,
     set_frame_threads, window_input,
 };
-pub use hostmem::{commit_tight, title_wc_heap};
+pub use hostmem::{commit_tight, inflate_pressure, title_wc_heap};
 /// Whether the selected host adapter is AMD.
 pub fn host_is_amd() -> bool {
     host::host().is_some_and(|h| h.is_amd())

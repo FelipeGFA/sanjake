@@ -58,6 +58,7 @@ mod objdirect;
 /// `SANJAKE_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
+    unchanged::line(frames);
 }
 
 /// Diagnostics, `SANJAKE_OBJECT_DIRECT`: at a submission, the next copies
@@ -163,6 +164,12 @@ pub(crate) struct Shadow {
     /// Never read back over PCIe: every snapshot, compare and merge path
     /// only ever takes copies the GPU owns without one (`owned`).
     object_direct: Option<Box<objdirect::Direct>>,
+    /// Serializes concurrent write-lock closes on the same buffer object so
+    /// off-lock reads and unchanged-hash checks execute in strict order.
+    closing: Mutex<()>,
+    /// Hash state of this buffer object's newest uploaded bytes
+    /// (`SANJAKE_UNLOCK_SKIP_UNCHANGED`).
+    sent: unchanged::Sent,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2584,6 +2591,8 @@ impl Shadow {
             fed_mapped: 0,
             uploaded: None,
             object_direct: None,
+            closing: Mutex::new(()),
+            sent: unchanged::Sent::new(),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -4771,10 +4780,288 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `SANJAKE_UNLOCK_SKIP_UNCHANGED` (default on, `=0` disables; ported from
+/// Vodka `c54de2c3`): a close of a buffer object whose title bytes match the
+/// 64-bit folded hash of its newest uploaded snapshot skips locking
+/// `OWNED_SENDS`, staging, and copying over the copy queue. Exponential
+/// backoff skips hashing dynamic buffers that change every close.
+mod unchanged {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::Shadow;
+
+    const STRIPE: usize = 48;
+    const CHUNK: usize = STRIPE * 512;
+    const FIRST_PASS: u8 = 1;
+    const MOST_MISSES: u8 = 6;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = sanjake_core::switch::on_by_default("SANJAKE_UNLOCK_SKIP_UNCHANGED");
+            tracing::info!(
+                on,
+                "buffer objects: skip unchanged write-lock closes (SANJAKE_UNLOCK_SKIP_UNCHANGED)"
+            );
+            on
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Look {
+        Plain,
+        Learn,
+        Probe,
+    }
+
+    pub(super) struct Sent(Mutex<State>);
+
+    struct State {
+        cuts: u64,
+        known: Option<(u64, u64)>,
+        pass: u8,
+        misses: u8,
+    }
+
+    impl Sent {
+        pub(super) const fn new() -> Sent {
+            Sent(Mutex::new(State { cuts: 0, known: None, pass: FIRST_PASS, misses: 0 }))
+        }
+
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(super) fn look(&self) -> Look {
+            let mut s = self.state();
+            if s.known.is_some_and(|(cut, _)| cut == s.cuts) {
+                Look::Probe
+            } else if s.pass > 0 {
+                s.pass -= 1;
+                Look::Plain
+            } else {
+                Look::Learn
+            }
+        }
+
+        pub(super) fn same(&self, hash: Option<u64>) -> bool {
+            let mut s = self.state();
+            if hash.is_some_and(|hash| s.known == Some((s.cuts, hash))) {
+                s.misses = 0;
+                return true;
+            }
+            s.misses = (s.misses + 1).min(MOST_MISSES);
+            s.pass = (1 << s.misses) - 1;
+            false
+        }
+
+        pub(super) fn cut(&self) -> u64 {
+            let mut s = self.state();
+            s.cuts += 1;
+            s.cuts
+        }
+
+        pub(super) fn carried(&self, cut: u64, hash: u64) {
+            let mut s = self.state();
+            if s.known.is_none_or(|(known, _)| known < cut) {
+                s.known = Some((cut, hash));
+            }
+        }
+    }
+
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    const SAME: usize = 0;
+    const SAME_BYTES: usize = 1;
+    const OTHER: usize = 2;
+    const LEARNED: usize = 3;
+    const HASHED_BYTES: usize = 4;
+
+    fn count(at: usize, n: u64) {
+        COUNTS[at].fetch_add(n, Relaxed);
+    }
+
+    pub(super) fn look(shadow: &Shadow) -> Look {
+        match &shadow.uploaded {
+            Some(object) if on() && object.in_class() && shadow.object_direct.is_none() && shadow.readback.is_none() => {
+                let look = shadow.sent.look();
+                if look == Look::Learn {
+                    count(LEARNED, 1);
+                    count(HASHED_BYTES, shadow.len);
+                }
+                look
+            }
+            _ => Look::Plain,
+        }
+    }
+
+    pub(super) fn same(shadow: &Shadow) -> bool {
+        let Some(object) = &shadow.uploaded else { return false };
+        count(HASHED_BYTES, shadow.len);
+        let hash = hash_title(object.start, object.len);
+        if !shadow.sent.same(hash) || !object.in_class() {
+            count(OTHER, 1);
+            return false;
+        }
+        count(SAME, 1);
+        count(SAME_BYTES, shadow.len);
+        #[cfg(feature = "diagnostics")]
+        crate::bufobj::check::now(object);
+        true
+    }
+
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let c: [u64; 5] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+        if c[SAME] + c[OTHER] + c[LEARNED] == 0 {
+            return;
+        }
+        tracing::info!(
+            "buffer objects' closes with unchanged bytes skipped (SANJAKE_UNLOCK_SKIP_UNCHANGED) per frame: \
+             {:.1} ({:.3} MB); changed {:.1}; learned {:.1}; hashed {:.3} MB",
+            c[SAME] as f64 / frames,
+            c[SAME_BYTES] as f64 / 1e6 / frames,
+            c[OTHER] as f64 / frames,
+            c[LEARNED] as f64 / frames,
+            c[HASHED_BYTES] as f64 / 1e6 / frames,
+        );
+    }
+
+    const KEYS: [u64; 4] = [0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9, 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47];
+
+    #[inline(always)]
+    fn fold(a: u64, b: u64) -> u64 {
+        let product = u128::from(a) * u128::from(b);
+        product as u64 ^ (product >> 64) as u64
+    }
+
+    #[inline(always)]
+    fn word(stripe: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(stripe[at..at + 8].try_into().unwrap())
+    }
+
+    struct Hasher {
+        lanes: [u64; 3],
+        len: u64,
+    }
+
+    impl Hasher {
+        fn new() -> Hasher {
+            Hasher { lanes: [KEYS[0], KEYS[1], KEYS[2]], len: 0 }
+        }
+
+        #[inline]
+        fn stripes(&mut self, bytes: &[u8]) {
+            debug_assert!(bytes.len().is_multiple_of(STRIPE));
+            let [mut a, mut b, mut c] = self.lanes;
+            for s in bytes.chunks_exact(STRIPE) {
+                a = fold(word(s, 0) ^ KEYS[1], word(s, 8) ^ a);
+                b = fold(word(s, 16) ^ KEYS[2], word(s, 24) ^ b);
+                c = fold(word(s, 32) ^ KEYS[3], word(s, 40) ^ c);
+            }
+            self.lanes = [a, b, c];
+            self.len += bytes.len() as u64;
+        }
+
+        fn finish(mut self, rest: &[u8]) -> u64 {
+            debug_assert!(rest.len() < STRIPE);
+            if !rest.is_empty() {
+                let mut last = [0u8; STRIPE];
+                last[..rest.len()].copy_from_slice(rest);
+                self.stripes(&last);
+                self.len -= (STRIPE - rest.len()) as u64;
+            }
+            let [a, b, c] = self.lanes;
+            fold(fold(a ^ KEYS[3], b ^ self.len), c ^ KEYS[0])
+        }
+    }
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn hash_chunks(len: usize, mut read: impl FnMut(usize, &mut [u8]) -> bool, mut each: impl FnMut(usize, &[u8])) -> Option<u64> {
+        SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            scratch.resize(CHUNK, 0);
+            let mut hasher = Hasher::new();
+            let mut at = 0;
+            while len - at >= CHUNK {
+                if !read(at, &mut scratch) {
+                    return None;
+                }
+                hasher.stripes(&scratch);
+                each(at, &scratch);
+                at += CHUNK;
+            }
+            let last = &mut scratch[..len - at];
+            if !last.is_empty() {
+                if !read(at, last) {
+                    return None;
+                }
+                each(at, last);
+            }
+            let whole = last.len() - last.len() % STRIPE;
+            hasher.stripes(&last[..whole]);
+            Some(hasher.finish(&last[whole..]))
+        })
+    }
+
+    fn hash_title(start: usize, len: usize) -> Option<u64> {
+        hash_chunks(len, |at, chunk| crate::host::read_title((start + at) as *const u8, chunk), |_, _| {})
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn read_hashed(start: usize, into: &mut [u8]) -> Option<u64> {
+        hash_chunks(
+            into.len(),
+            |at, chunk| crate::host::read_title((start + at) as *const u8, chunk),
+            |at, chunk| into[at..at + chunk.len()].copy_from_slice(chunk),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unchanged_backoff_and_hash_detect_edits() {
+            let sent = Sent::new();
+            assert_eq!(sent.look(), Look::Plain); // FIRST_PASS=1
+            assert_eq!(sent.look(), Look::Learn);
+            let c1 = sent.cut();
+            let mut buf = vec![0xABu8; 4096];
+            let h1 = hash_chunks(buf.len(), |at, c| { c.copy_from_slice(&buf[at..at + c.len()]); true }, |_, _| {}).unwrap();
+            sent.carried(c1, h1);
+            assert_eq!(sent.look(), Look::Probe);
+            assert!(sent.same(Some(h1)));
+            buf[1234] ^= 1;
+            let h2 = hash_chunks(buf.len(), |at, c| { c.copy_from_slice(&buf[at..at + c.len()]); true }, |_, _| {}).unwrap();
+            assert_ne!(h1, h2);
+            assert!(!sent.same(Some(h2)));
+            // First miss backs off 1 close before learning again.
+            let _ = sent.cut();
+            assert_eq!(sent.look(), Look::Plain);
+            assert_eq!(sent.look(), Look::Learn);
+        }
+    }
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     // `SANJAKE_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
+        return;
+    }
+    let off_lock_close = matches!(why, Upload::Written)
+        && shadow.uploaded.is_some()
+        && shadow.object_direct.is_none()
+        && shadow.readback.is_none();
+    let _closing = off_lock_close.then(|| shadow.closing.lock().unwrap_or_else(|e| e.into_inner()));
+    let look = if off_lock_close { unchanged::look(shadow) } else { unchanged::Look::Plain };
+    if matches!(look, unchanged::Look::Probe) && unchanged::same(shadow) {
         return;
     }
     let mut made: Option<crate::staging::Made> = None;
@@ -4782,7 +5069,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held_with_look(sends, piece, shadow, why, look);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4820,18 +5107,29 @@ fn no_upload(shadow: &Shadow) {
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
+    sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
+    owned_upload_held_with_look(sends, piece, shadow, why, unchanged::Look::Plain);
+}
+
+fn owned_upload_held_with_look(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    look: unchanged::Look,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let cut = shadow.sent.cut();
     // Reserve in close order. Submission waits for all disjoint slices before taking arenas.
     #[cfg(not(feature = "diagnostics"))]
-    if matches!(why, Upload::Written) && shadow.object_direct.is_none() && len >= 64 << 10
+    if matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none()
         && let Some(object) = &shadow.uploaded
     {
         sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
@@ -4849,7 +5147,13 @@ fn owned_upload_held(
             }
         }
         let _writer = Writer;
-        if !crate::host::read_title(shadow.start as *const u8, into) {
+        if matches!(look, unchanged::Look::Learn) {
+            if let Some(hash) = unchanged::read_hashed(shadow.start as usize, into) {
+                shadow.sent.carried(cut, hash);
+            } else {
+                into.fill(0);
+            }
+        } else if !crate::host::read_title(shadow.start as *const u8, into) {
             into.fill(0);
         }
         crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
@@ -4938,7 +5242,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 
 impl Shadow {
     pub(crate) fn plain_upload(&self) -> bool {
-        self.uploaded.is_some() && self.object_direct.is_none() && self.slab.is_none() && self.readback().is_none()
+        self.uploaded.is_some() && self.object_direct.is_none() && self.readback().is_none()
     }
 }
 
@@ -5150,13 +5454,48 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
+struct ZeroBuffer<T> {
+    ready: std::sync::OnceLock<T>,
+    failed: Mutex<Option<u64>>,
+}
+
+impl<T> ZeroBuffer<T> {
+    const fn new() -> Self {
+        Self { ready: std::sync::OnceLock::new(), failed: Mutex::new(None) }
+    }
+
+    fn get(&self, frame: u64, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+        if let Some(value) = self.ready.get() {
+            return Some(value);
+        }
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ready.get().is_some() || failed.is_some_and(|last| last >= frame) {
+            return self.ready.get();
+        }
+        let Some(value) = make() else {
+            *failed = Some(frame);
+            return None;
+        };
+        Some(self.ready.get_or_init(|| value))
+    }
+}
+
+#[test]
+fn zero_buffer_retries_once_next_frame_and_keeps_success() {
+    let buffer = ZeroBuffer::new();
+    assert_eq!(buffer.get(0, || None), None);
+    assert_eq!(buffer.get(0, || panic!("duplicate attempt")), None);
+    assert_eq!(buffer.get(1, || Some(7)), Some(&7));
+    assert_eq!(buffer.get(2, || panic!("already allocated")), Some(&7));
+}
+
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    static ZEROS: ZeroBuffer<(ID3D12Resource, u64)> = ZeroBuffer::new();
     ZEROS
-        .get_or_init(|| {
+        .get(crate::frame::current(), || {
             // A committed resource starts zeroed.
             let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
             crate::host::name(&buffer, || "zeros for views at a null address".into());
@@ -5164,7 +5503,6 @@ pub(crate) fn zeros() -> Option<u64> {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             Some((buffer, gpu))
         })
-        .as_ref()
         .map(|z| z.1)
 }
 

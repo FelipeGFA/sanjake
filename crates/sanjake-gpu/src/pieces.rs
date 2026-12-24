@@ -299,6 +299,7 @@ unsafe impl Send for SettledDrop {}
 
 #[derive(Default)]
 struct State {
+    whole_bytes: u64,
     /// By first slot.
     buffers: BTreeMap<u32, Buffer>,
     /// Slots taken, by any buffer.
@@ -345,6 +346,21 @@ fn slot_of(address: u64) -> u32 {
 
 fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
+}
+
+fn whole_fits(charged: u64, size: u64, target: u64, used: u64) -> bool {
+    let extra = charged.saturating_add(size);
+    extra <= 512 << 20 && target.saturating_sub(used) >= extra + (1 << 30)
+}
+
+#[test]
+fn whole_geometry_checks_both_caps() {
+    let target = 8 << 30;
+    assert!(whole_fits(LARGE, LARGE, target, target - (1 << 30) - 2 * LARGE));
+    assert!(!whole_fits(LARGE, LARGE, target, target - (1 << 30) - 2 * LARGE + 1));
+    assert!(!whole_fits(2 * LARGE, LARGE, target, 0));
+    assert!(!whole_fits(0, LARGE, target, target + 1));
+    assert!(!whole_fits(u64::MAX, LARGE, target, 0));
 }
 
 impl State {
@@ -431,7 +447,12 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
-        let sparse = if large {
+        let whole = (large && host.whole_geometry()
+            && crate::cardmem::figures().is_some_and(|f| whole_fits(self.whole_bytes, size, f.target(), f.used)))
+            .then(|| host.uav_buffer(crate::hostmem::Pool::Geometry, size))
+            .flatten();
+        // Allocation failure still tries the usual sparse path.
+        let sparse = if large && whole.is_none() {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 geometry_chunk(),
@@ -449,6 +470,12 @@ impl State {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
+            }
+            None if whole.is_some() => {
+                self.whole_bytes += size;
+                crate::sparse::whole(crate::sparse::Class::Geometry);
+                tracing::info!(bytes = self.whole_bytes, "AMD committed geometry");
+                whole
             }
             None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
         };

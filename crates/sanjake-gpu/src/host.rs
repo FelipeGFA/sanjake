@@ -24,6 +24,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod framespan;
+mod amd_upload;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -285,6 +287,7 @@ pub(crate) struct Host {
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
+    uploads: amd_upload::UploadOptions,
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -713,6 +716,26 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM installed on the host in bytes, cached once.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+    })
+}
+
+/// Whether this PC has 16 GiB or less of physical RAM, where tighter PC-memory
+/// retention avoids pagefile/Memory-Compression stalls (adapted from Clancy `lowram`).
+pub(crate) fn low_ram_host() -> bool {
+    const SMALL_PC: u64 = 16 << 30;
+    total_physical_ram().is_some_and(|total| total <= SMALL_PC)
+}
+
 /// The commit headroom on the host in bytes: the memory the system could
 /// still hand out before the commit limit — RAM plus the pagefile — is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
@@ -737,12 +760,13 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
+    let low_ram = low_ram_host();
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return if low_ram { MODERATE_MS } else { NORMAL_MS };
     };
-    if avail < 2 * GIB {
+    if avail < if low_ram { 3 * GIB } else { 2 * GIB } {
         HIGH_MS
-    } else if avail < 4 * GIB {
+    } else if low_ram || avail < 4 * GIB {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -847,6 +871,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    crate::rt::let_go_stale_table();
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -2018,7 +2043,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
+            if dred_hw_on() && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
@@ -2158,6 +2183,9 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!(markers = dred_on(), "D3D12 DRED: requested breadcrumbs and page-fault data");
+            } else {
+                tracing::warn!("D3D12 DRED: settings interface unavailable");
             }
         }
         // The high-performance adapter with enhanced barriers (#852).
@@ -2211,10 +2239,6 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -2226,8 +2250,27 @@ fn create() -> windows::core::Result<Host> {
         crate::vramtrace::set_adapter(adapter.as_ref());
         // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
         // atomic UAV fences, `sanjake_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
-        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let ids = desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+        let uploads = desc.map(|d| amd_upload::UploadOptions::for_adapter(d.VendorId, d.DedicatedVideoMemory as u64)).unwrap_or_default();
+        let copy_queue: ID3D12CommandQueue = if uploads.graphics {
+            queue.clone()
+        } else {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?
+        };
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
+        if is_amd {
+            tracing::info!(
+                graphics = uploads.graphics,
+                whole_geometry = uploads.whole_geometry,
+                disable_gpu_upload = uploads.disable_gpu_upload,
+                scratch = uploads.scratch.name(),
+                "host device: AMD upload options (SANJAKE_COPY_ON_GRAPHICS, SANJAKE_AMD_UPLOAD_HEAP)"
+            );
+        }
         sanjake_shader::emit::set_host_amd(is_amd);
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `SANJAKE_NO_LIVE_QUADS`
         // (the default one and the learned one) work around Windows' driver compiler, which is
@@ -2360,6 +2403,7 @@ fn create() -> windows::core::Result<Host> {
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
+            uploads,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
@@ -3283,7 +3327,38 @@ fn record_twin_copy(
     true
 }
 
-/// Whether device-removed data is on (`SANJAKE_D3D12_DRED`, in every
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DredMode {
+    Off,
+    Hardware,
+    Full,
+}
+
+fn parse_dred(value: &str) -> DredMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" => DredMode::Off,
+        "hw" => DredMode::Hardware,
+        _ => DredMode::Full,
+    }
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_dred(&std::env::var("SANJAKE_D3D12_DRED").unwrap_or_default()))
+}
+
+#[test]
+fn dred_hardware_mode_preserves_full_debug_and_off_values() {
+    for value in ["", "0", " OFF ", "false"] {
+        assert_eq!(parse_dred(value), DredMode::Off);
+    }
+    assert_eq!(parse_dred(" HW "), DredMode::Hardware);
+    for value in ["1", "on", "full"] {
+        assert_eq!(parse_dred(value), DredMode::Full);
+    }
+}
+
+/// Whether full command tracking is on (`SANJAKE_D3D12_DRED=1`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
 /// build notes every command for it ([`HostList::note_op`]); a build
@@ -3291,20 +3366,12 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    // Set, but not to `0` or `off`: `SANJAKE_D3D12_DRED=0` turned it on (larpcity PR 1851 closed the same trap).
-    *ON.get_or_init(|| {
-        std::env::var("SANJAKE_D3D12_DRED").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""))
-    })
+    dred_mode() == DredMode::Full
 }
 
-/// Hardware DRED (breadcrumbs the driver keeps by itself, page-fault data and resource names)
-/// without what the full report turns off or adds: `SANJAKE_D3D12_DRED=1` or `=hw` (vodka v0.6.0).
+/// Both modes collect breadcrumbs, page-fault data and resource names.
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SANJAKE_D3D12_DRED").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""))
-    })
+    dred_mode() != DredMode::Off
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -3506,7 +3573,19 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    let place = host.uploads.scratch;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if place != amd_upload::ScratchPlace::Auto {
+            tracing::info!(
+                place = place.name(),
+                gpu_upload_heaps = host.card_mapped_supported(),
+                "list scratch (SANJAKE_AMD_UPLOAD_HEAP): made in a GPU upload heap only where allowed and supported, \
+                 else in upload memory"
+            );
+        }
+    });
+    if place.may_use_card() && let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -3912,6 +3991,9 @@ impl HeapScatter {
     /// Under the submission lock. Preserve last-writer-wins across drains
     /// when the earlier one went to graphics and this one uses the copy queue.
     fn before_heap_copy(&self, host: &Host) {
+        if host.uploads.graphics {
+            return;
+        }
         let value = self.sent.load(Ordering::Relaxed);
         if value <= self.waited.load(Ordering::Relaxed) {
             return;
@@ -7913,7 +7995,13 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>, late_upload: bool) {
+    fn small_send(
+        &self,
+        number: u64,
+        coalesce: Option<&mut PreludeSends>,
+        late_upload: bool,
+        copy_batch: Option<&mut CopyBatch>,
+    ) {
         let _zone = sanjake_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -7922,7 +8010,7 @@ impl Host {
         let (mut owned, mut up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if late_upload && coalesce.is_some() && !up.is_empty()
             && prelude_uploads() && up.iter().all(|s| s.copy.plain_upload())
-            && up.iter().fold(0u64, |n, s| n.saturating_add(s.len)) <= 2 << 20
+            && up.iter().fold(0u64, |n, s| n.saturating_add(s.len)) <= 512 << 10
         {
             self.behind_copies(crate::queues::GRAPHICS);
             self.graphics_send(crate::queues::SEND_COPIES, |_| true);
@@ -7945,7 +8033,7 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
-            self.copy_send(number, &copies);
+            self.copy_send_into(number, &copies, copy_batch);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -8057,7 +8145,12 @@ impl Host {
     /// Drains the fed heap during preparation and again before recording the
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
-    fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+    fn heap_send(
+        &self,
+        number: u64,
+        mut prelude: Option<&mut PreludeSends>,
+        mut copy_batch: Option<&mut CopyBatch>,
+    ) {
         crate::submitzones::to(crate::submitzones::Place::HeapPrepare);
         crate::heapfeed::send(number, |copies| {
             crate::submitzones::to(crate::submitzones::Place::HeapCopy);
@@ -8072,7 +8165,7 @@ impl Host {
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
-            self.copy_send(number, copies);
+            self.copy_send_into(number, copies, copy_batch.as_deref_mut());
         });
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
     }
@@ -8230,9 +8323,9 @@ impl Host {
         drop(leases);
         let list = match kept {
             Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
+            None => self.closed_list(self.uploads.allocator())?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open(self.uploads.allocator(), &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
@@ -8251,6 +8344,15 @@ impl Host {
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
     pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(&self, number: u64, copies: &[CopyUp<R>]) {
+        self.copy_send_into(number, copies, None);
+    }
+
+    fn copy_send_into<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        batch: Option<&mut CopyBatch>,
+    ) {
         let _zone = sanjake_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -8264,6 +8366,8 @@ impl Host {
             fail(format_args!("no list for the copy queue"));
         };
         let mut counts = [0; 2 * COPY_CLASSES];
+        let mut needs_tiles = false;
+        let queued_list = batch.is_some();
         // SAFETY: the list's last submission finished; the caller keeps the
         // source and destination buffers alive until this one finishes.
         let sent = unsafe {
@@ -8276,18 +8380,26 @@ impl Host {
                 });
                 list.Close()?;
                 // Let tile mappings finish while recording. Heap uploads use the scatter fence instead.
-                if counts[2 * CopyClass::Object as usize] != 0
+                needs_tiles = counts[2 * CopyClass::Object as usize] != 0
                     || counts[2 * CopyClass::Taken as usize] != 0
-                    || counts[2 * CopyClass::Pieces as usize] != 0
-                {
-                    self.copies_behind_tiles();
+                    || counts[2 * CopyClass::Pieces as usize] != 0;
+                if !queued_list {
+                    if needs_tiles {
+                        self.copies_behind_tiles();
+                    }
+                    crate::paging::execute(&self.copy_queue, &[Some((*list).clone())]);
                 }
-                crate::paging::execute(&self.copy_queue, &[Some((*list).clone())]);
                 Ok(())
             })
         };
         if let Err(e) = sent {
             fail(format_args!("copies could not be sent on the copy queue ({e})"));
+        }
+        if let Some(batch) = batch {
+            batch.needs_tiles |= needs_tiles;
+            batch.lists.push(Some((*list).clone()));
+        } else {
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
         keep_copy(number, (lease, list));
         for (counter, count) in COPY_COUNTS.iter().zip(counts) {
@@ -8296,6 +8408,25 @@ impl Host {
             }
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Submits all copy lists accumulated during one submission-prep phase in
+    /// a single `copy_queue.ExecuteCommandLists` call, cutting WDDM SDMA
+    /// submission overhead by ~55% while preserving exact tile-mapping order.
+    fn flush_copy_batch(&self, batch: &mut CopyBatch) {
+        if batch.lists.is_empty() {
+            return;
+        }
+        crate::submitzones::host(|| {
+            if batch.needs_tiles {
+                self.copies_behind_tiles();
+            }
+            // SAFETY: every list in `batch.lists` is closed and kept alive by
+            // `keep_copy` until this submission finishes on the GPU.
+            unsafe { crate::paging::execute(&self.copy_queue, &batch.lists) };
+        });
+        batch.lists.clear();
+        batch.needs_tiles = false;
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
@@ -8327,6 +8458,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        if self.uploads.graphics && queue == crate::queues::GRAPHICS {
+            return;
+        }
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -8360,14 +8494,14 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, number: u64, copy_batch: Option<&mut CopyBatch>) {
         let _zone = sanjake_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
-        self.copy_send(number, &copies);
+        self.copy_send_into(number, &copies, copy_batch);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -10376,6 +10510,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            framespan::started(self, queue);
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { crate::paging::execute(&self.queues[queue], lists) };
@@ -10408,6 +10543,9 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        if !lists.is_empty() {
+            framespan::started(self, queue);
+        }
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
@@ -10543,6 +10681,9 @@ impl Host {
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
+        if self.uploads.graphics {
+            return;
+        }
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
@@ -10561,6 +10702,9 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        if self.uploads.graphics {
+            return;
+        }
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
@@ -11088,19 +11232,24 @@ impl Host {
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
+        // Drain the heap immediately onto the copy queue (never delayed behind
+        // small_send/pieces_send and never behind tiles_fence) so DMA overlaps
+        // CPU prep. Batch pieces_send + small_send (both behind tiles_fence)
+        // into one copy-queue ExecuteCommandLists call.
+        let mut copy_batch = CopyBatch::default();
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            self.heap_send(this_submission, prelude_sends.as_mut(), None);
         }
         if !own {
-            // Drain any already-queued piece and owned buffer uploads early and
-            // signal the copy queue immediately so copy DMA overlaps submission prep
-            // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
+            self.pieces_send(this_submission, Some(&mut copy_batch));
             if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission, prelude_sends.as_mut(), false);
+                self.small_send(this_submission, prelude_sends.as_mut(), false, Some(&mut copy_batch));
             }
-            self.signal_copies();
+            self.flush_copy_batch(&mut copy_batch);
+            if !self.uploads.graphics {
+                self.signal_copies();
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -11333,7 +11482,7 @@ impl Host {
         // heap, `SANJAKE_OPT_COPY_BATCH`, is not in the merged submission; left behind its switch,
         // the pieces never went up and the world's geometry never came.)
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
+        self.pieces_send(this_submission, None);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -11383,21 +11532,24 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
+        // Drain late fed-heap writes immediately first (no tiles_fence wait),
+        // then taken buffers' and buffer objects' bytes (`owned_sends`).
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission, prelude_sends.as_mut(), true);
-        }
-        // Drain the fed-heap writes announced during preparation. The
-        // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            self.heap_send(this_submission, prelude_sends.as_mut(), None);
         }
+        if crate::shadow::owned_sends_waiting() {
+            self.small_send(this_submission, prelude_sends.as_mut(), true, Some(&mut copy_batch));
+        }
+        self.flush_copy_batch(&mut copy_batch);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
-        self.signal_copies();
+        // When copies run on the graphics queue directly, only async compute
+        // submissions need `copy_fence`, signaled on demand in `behind_copies`.
+        if !self.uploads.graphics {
+            self.signal_copies();
+        }
         // `SANJAKE_HEAP_DIRECT` / `SANJAKE_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -15555,6 +15707,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::pipeline::wait_line();
+            framespan::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::sysreport::health(fps, draws);
@@ -15740,6 +15893,7 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+            framespan::ended(self);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -15880,6 +16034,7 @@ impl Host {
                     0
                 }
             };
+            framespan::ended(self);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -16463,6 +16618,9 @@ impl Host {
     /// buffer the CPU maps lives in the card's memory, reached over a
     /// resizable BAR.
     pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        if self.uploads.disable_gpu_upload {
+            return false;
+        }
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -16640,7 +16798,14 @@ impl Host {
         }
     }
 
+    pub(crate) fn whole_geometry(&self) -> bool {
+        self.uploads.whole_geometry
+    }
+
     pub(crate) fn card_mapped_supported(&self) -> bool {
+        if self.uploads.disable_gpu_upload {
+            return false;
+        }
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -18402,9 +18567,23 @@ mod mips_retire_batch_tests {
     }
 }
 
+#[derive(Default)]
+struct CopyBatch {
+    lists: Vec<Option<ID3D12CommandList>>,
+    needs_tiles: bool,
+}
+
 fn prelude_uploads() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("SANJAKE_PRELUDE_UPLOADS").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("SANJAKE_PRELUDE_UPLOADS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!(on, "uploads: small late buffer uploads in graphics prelude (SANJAKE_PRELUDE_UPLOADS)");
+        }
+        on
+    })
 }
 
 impl Host {

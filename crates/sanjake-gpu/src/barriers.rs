@@ -1331,21 +1331,18 @@ pub(crate) enum Wait {
 }
 
 fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Whether buffer-only copy waits (`Wait::BufferCopyBefore` / `Wait::BufferCopyAfter`)
 /// narrow `SYNC_ALL` to buffer/shader/copy/RT stages so active `RENDER_TARGET` and
-/// `DEPTH_STENCIL` work is not drained (`SANJAKE_SCOPED_COPY_BARRIER=1`, opt-in / default off).
-/// Leaving `SANJAKE_SCOPED_COPY_BARRIER` unset (or `0`/`off`/`false`/`no`) preserves legacy
-/// full `SYNC_ALL` waits.
+/// `DEPTH_STENCIL` work is not drained (`SANJAKE_SCOPED_COPY_BARRIER`, default on;
+/// set `0`/`off`/`false`/`no` to restore legacy full `SYNC_ALL` waits).
 pub(crate) fn scoped_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_scoped_copy_barriers(std::env::var("SANJAKE_SCOPED_COPY_BARRIER").ok().as_deref());
-        if on {
-            tracing::info!("barriers: SANJAKE_SCOPED_COPY_BARRIER=1, using scoped buffer copy waits");
-        }
+        tracing::info!(on, "barriers: scoped buffer copy waits (SANJAKE_SCOPED_COPY_BARRIER)");
         on
     })
 }
@@ -1498,14 +1495,43 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         offset: 0,
         size: u64::MAX,
     };
+    record_buffers_on(&list.list7, &[barrier]);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&barrier as *const Buffer).cast() },
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
     };
-    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
-    // `barrier` outlives the call, and `dst` is borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
+    // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the resources through this call.
+    unsafe { list.Barrier(&[group]) };
+}
+
+/// A UAV barrier alone does not order a copy after the shader that filled its source.
+pub(crate) fn around_buffer_reads<'a>(
+    list: &ID3D12GraphicsCommandList,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    copies: impl FnOnce(),
+) {
+    let list7 = list.cast::<ID3D12GraphicsCommandList7>()
+        .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
+    let mut barriers: smallvec::SmallVec<[Buffer; 4]> = sources
+        .map(|source| Buffer {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+            resource: source.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    record_buffers_on(&list7, &barriers);
+    copies();
+    for barrier in &mut barriers {
+        barrier.sync.reverse();
+        barrier.access.reverse();
+    }
+    record_buffers_on(&list7, &barriers);
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2802,14 +2828,14 @@ mod copy_source_layout_tests {
     }
 
     #[test]
-    fn scoped_copy_barriers_env_defaults_off_and_honors_enable_values() {
-        assert!(!parse_scoped_copy_barriers(None));
-        assert!(!parse_scoped_copy_barriers(Some("")));
+    fn scoped_copy_barriers_env_defaults_on_and_honors_disable_values() {
+        assert!(parse_scoped_copy_barriers(None));
+        assert!(parse_scoped_copy_barriers(Some("")));
         assert!(!parse_scoped_copy_barriers(Some("0")));
         assert!(!parse_scoped_copy_barriers(Some("off")));
         assert!(!parse_scoped_copy_barriers(Some("FALSE")));
         assert!(!parse_scoped_copy_barriers(Some(" no ")));
-        assert!(!parse_scoped_copy_barriers(Some("invalid")));
+        assert!(parse_scoped_copy_barriers(Some("invalid")));
         assert!(parse_scoped_copy_barriers(Some("1")));
         assert!(parse_scoped_copy_barriers(Some("on")));
         assert!(parse_scoped_copy_barriers(Some("TRUE")));

@@ -54,18 +54,11 @@ pub(crate) fn upload_arena_shared() -> bool {
     env_bool(&ON, "SANJAKE_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
 }
 
-/// Heaps of placed buffers (`crate::heaps`): one thread at a time makes a
-/// heap of a kind and the others short of room wait for it; upload heaps are
-/// made ahead in the background when their room runs low
-/// (`SANJAKE_HEAP_GROW_ONE`, default on).
+/// Coordinate upload heap growth only on a pool miss.
 #[inline]
 pub(crate) fn heap_grow_one() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "SANJAKE_HEAP_GROW_ONE",
-        "one heap creation per kind at a time, upload heaps ahead",
-    )
+    env_bool(&ON, "SANJAKE_HEAP_GROW_ONE", "one upload heap creation at a time")
 }
 
 /// Read-only title textures committed not resident and made resident by the

@@ -1776,8 +1776,13 @@ fn texevent_shard_for(address: u64, shards: usize) -> usize {
     if shards <= 1 {
         return 0;
     }
-    let mixed = (address >> 12) ^ (address >> 24);
-    (mixed as usize) % shards
+    // SplitMix64 finalizer on the page number (Vodka f95c0ab0) so aligned
+    // strides spread evenly across texture reader shards while every event
+    // targeting the same page keeps strict FIFO order on the same worker.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % shards
 }
 fn init_reader_flags() -> bool {
     REPORT_READ_WAITS.get_or_init(|| {

@@ -413,7 +413,11 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 
 fn coalesce_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("SANJAKE_QUEUE_COALESCE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        let on = sanjake_core::switch::on_by_default("SANJAKE_QUEUE_COALESCE");
+        tracing::info!(on, "queues: coalesce consecutive ready held submissions (SANJAKE_QUEUE_COALESCE)");
+        on
+    })
 }
 
 // Fence waits and signals are hard boundaries, even at forced presents.

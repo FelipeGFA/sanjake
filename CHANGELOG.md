@@ -3,6 +3,23 @@
 Changes of SANJAKE (and of the `iceboerg00/larp-amd` fork before it) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.5] - 2026-12-24
+
+### Added
+
+- **Shader compiler optimizations.** Ported Vodka value placement (`ActivateRays` RDNA 2 register-pressure control) and heavy bitcode passes (`fuse_cbuffer_rows`, `fuse_same_cond_diamonds`, `sink_and_rematerialize`), Clancy LICM, memory-fence coalescing, uniform wave folding, bounded-loop simplification, wave-wide reflections and optional shadow atlas layout, plus Victory Bogdy AMD branch transformations.
+- **Pipeline seeding.** Shipped drawn (2,403) and quad-mask (283) pipeline keys for Series X 1.0.2.1 (`SANJAKE_SEED_PIPELINES=0` to disable) to warm pipelines before local caches populate and eliminate PSO compilation hitches.
+- **GPU & runtime architecture.** Added Clancy descriptor stripes (1,024 locks), Victory Bogdy GPU frame-span timestamping and AMD upload options, scoped copy barriers, queue coalescing, unchanged buffer unlock skipping, and title CPU detours (CAS add, fast scan, job ring and PSO cache).
+
+### Fixed
+
+- **Ray-tracing VRAM growth.** Added `SANJAKE_RT_TRIM_LIVE` (default on) and empty RT slab trimming under VRAM pressure to prevent ray-tracing pool accumulation over long sessions. `SANJAKE_RT_COMPACT_PREBUILT` is available opt-in (`=1`) with COM barrier cleanup and per-frame budget caps.
+- **D16_S8 depth bias.** Scaled `DepthBias` by 256 when title `D16_S8` depth buffers are hosted as `D24_UNORM_S8_UINT` (`SANJAKE_D16_BIAS=0` to disable), fixing headlight shadow ripples.
+
+### Changed
+
+- **Memory & lock contention.** Adopted SplitMix64 texture-event sharding, lock-free paged `RangeSet` for `WC_HEAPS`/`COHERENT` regions, tuned ReadBack/Shared heap sizes and idle read-pool caps on 16 GiB hosts, and skipped NVIDIA `DXCache` probing on AMD adapters.
+
 ## [0.1.4] - 2026-12-22
 
 ### Added

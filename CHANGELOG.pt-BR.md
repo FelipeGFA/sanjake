@@ -2,6 +2,23 @@
 
 Notas de versão do SANJAKE em português. O histórico anterior à 0.1.1 está em [CHANGELOG.md](CHANGELOG.md).
 
+## [0.1.5] - 2026-12-24
+
+### Adicionado
+
+- **Otimizações do compilador de shaders.** Portados o value placement do Vodka (controle de pressão de registradores RDNA 2 no `ActivateRays`) e os passes pesados de bitcode (`fuse_cbuffer_rows`, `fuse_same_cond_diamonds`, `sink_and_rematerialize`), LICM do Clancy, coalescing de barreiras de memória, dobramento de wave uniforme, simplificação de loops limitados, reflexos wave-wide e layout opcional do shadow atlas, além das transformações de ramificações AMD do Victory Bogdy.
+- **Pré-semeadura de pipelines.** Incluídas as chaves de pipelines desenhados (2.403) e quad-mask (283) para o build Series X 1.0.2.1 (`SANJAKE_SEED_PIPELINES=0` para desativar), aquecendo PSOs antes do cache local e eliminando travamentos de compilação.
+- **Arquitetura de GPU e runtime.** Adicionados descriptor stripes do Clancy (1.024 locks), medição de frame-span por timestamps da GPU e opções de upload AMD do Victory Bogdy, barreiras restritas de cópia, coalescing de fila, skip de unlocks sem alteração de bytes e detours de CPU do título (CAS add, fast scan, job ring e cache de PSO).
+
+### Corrigido
+
+- **Crescimento de VRAM do Ray Tracing.** Adicionados `SANJAKE_RT_TRIM_LIVE` (ativo por padrão) e liberação de slabs vazios de RT sob pressão de VRAM para evitar acúmulo em sessões longas. `SANJAKE_RT_COMPACT_PREBUILT` fica disponível por ativação explícita (`=1`) com liberação correta de referências COM e limite por quadro.
+- **Viés de profundidade D16_S8.** Escala `DepthBias` em 256× quando buffers de profundidade `D16_S8` do título são hospedados como `D24_UNORM_S8_UINT` (`SANJAKE_D16_BIAS=0` para desativar), corrigindo ondulações nas sombras dos faróis.
+
+### Alterado
+
+- **Memória e contenção de locks.** Adotados sharding SplitMix64 para eventos de textura, `RangeSet` paginado sem lock para regiões `WC_HEAPS`/`COHERENT`, ajuste dos heaps ReadBack/Shared e limite do read-pool em máquinas de 16 GiB, além de pular a verificação do `DXCache` da NVIDIA em placas AMD.
+
 ## [0.1.4] - 2026-12-22
 
 ### Adicionado

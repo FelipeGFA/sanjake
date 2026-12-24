@@ -289,7 +289,7 @@ pub(super) struct Miss(Option<(Key, usize)>);
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn lookup(request: &Request) -> Lookup {
     // Reclaim on a storage worker, outside the submission and scheduler locks.
-    let low = sanjake_gpu::commit_tight();
+    let low = sanjake_gpu::inflate_pressure();
     if low != under_pressure() && !UNDER_PRESSURE.swap(low, Relaxed) && low {
         release_decoded();
     }

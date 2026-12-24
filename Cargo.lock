@@ -389,6 +389,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "memchr",
  "mimalloc",
  "sanjake-core",

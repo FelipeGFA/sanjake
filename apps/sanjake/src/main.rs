@@ -18,6 +18,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod title_cpu;
 mod translate;
 mod ultrawide;
 mod ziplogs;

@@ -17,6 +17,24 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read the switch `name` from the environment: on when unset or an on word,
+/// off for an off word (`0`, `off`, `false`, `no`, empty), and on with a
+/// warning for any other value.
+pub fn on_by_default(name: &str) -> bool {
+    value_on_by_default(name, std::env::var_os(name).as_deref())
+}
+
+fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+    match said(value) {
+        Said::Unset | Said::On => true,
+        Said::Off => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+    }
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -129,6 +147,17 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn on_by_default_reads_unset_as_on_and_off_words_as_off() {
+        let on = |value: Option<&str>| super::value_on_by_default("SANJAKE_TEST", value.map(OsStr::new));
+        assert!(on(None), "unset");
+        assert!(!on(Some("0")), "\"0\"");
+        assert!(!on(Some("off")), "\"off\"");
+        assert!(!on(Some("")), "empty");
+        assert!(on(Some("1")), "\"1\"");
+        assert!(on(Some("garbage")), "unknown reads as on");
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

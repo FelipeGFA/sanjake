@@ -2135,8 +2135,7 @@ mod queue_tests {
         let mut out = [0u8; 16];
         assert_eq!(read_from(&request, &mut out), Ok(()));
         assert_eq!(out[..], bytes[40..56]);
-        let (handle, ptr) = mip_handle_with_buffer(24);
-        let into = sanjake_gpu::mips::destination(ptr as usize, 24);
+        let (handle, ptr, into) = mip_handle_with_buffer(24);
         let mip = Request { destination: ptr.cast(), destination_size: 24, ..request };
         // SAFETY: the mip hold owns all 24 bytes until landed.
         unsafe { ptr.write_bytes(0xa5, 24) };
@@ -2272,7 +2271,8 @@ mod queue_tests {
         release(a);
         release(b);
     }
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+    // Keep the address out of the allocator while parallel tests check its removal.
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8, Destination) {
         let handle = sanjake_gpu::mips::hand_out(&sanjake_gpu::mips::Range {
             kind: sanjake_gpu::mips::Kind::Whole,
             texinfo: 0x1000,
@@ -2287,17 +2287,15 @@ mod queue_tests {
         let ptr = sanjake_gpu::mips::read_into(handle, 0, len);
         sanjake_gpu::mips::issued(handle);
         assert!(sanjake_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            sanjake_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
-        (handle, ptr)
+        let hold = sanjake_gpu::mips::destination(ptr as usize, len as usize);
+        assert!(matches!(hold, Destination::Buffer(_)));
+        (handle, ptr, hold)
     }
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
@@ -2328,7 +2326,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
         // Reserve 1 byte of staging while submitting a read whose staging size
@@ -2385,7 +2383,7 @@ mod queue_tests {
         let q = queue_for_test();
         close(q);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),

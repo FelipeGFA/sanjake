@@ -366,3 +366,60 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
 }
+
+/// Places code built by `build(at)` in an executable page within a 32-bit
+/// jump of `target` and overwrites `old` with `jmp rel32` to it (padded with
+/// `0xCC`). `build` is called twice: first to measure length (which must not
+/// depend on `at`), then with the final address.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions entered
+/// only at their first byte; the stub preserves every register and flag read
+/// after its exits; no thread is executing those bytes.
+pub unsafe fn jump_stub(target: usize, old: &[u8], build: impl Fn(usize) -> Vec<u8>) -> Result<usize, DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    let need = build(target).len().next_multiple_of(16);
+    if need == 0 || need > PAGE {
+        return Err(DetourError::Length(need));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + need <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
+        }
+    };
+    let (page, used) = pages[index];
+    let at = page + used;
+    let code = build(at);
+    if code.len().next_multiple_of(16) != need {
+        return Err(DetourError::Length(code.len()));
+    }
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: our page, executable whenever code in it can run.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+    }
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    pages[index].1 = used + need;
+    Ok(at)
+}

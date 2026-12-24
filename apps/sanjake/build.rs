@@ -126,6 +126,9 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, position_counts: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
+    if !to.parent().is_some_and(|dir| dir.ends_with("atlas-host")) {
+        command.arg("-DSANJAKE_ATLAS_CONSOLE=1");
+    }
     if position_counts {
         command.arg("-DSANJAKE_RT_POSITION_COUNTERS=1");
     }
@@ -156,6 +159,8 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let atlas = out.join("atlas-host");
+    std::fs::create_dir_all(&atlas).expect("create atlas-host");
     let diagnostics = out.join("diagnostics");
     std::fs::create_dir_all(&diagnostics).unwrap_or_else(|e| panic!("{}: {e}", diagnostics.display()));
     let mut include = None;
@@ -195,6 +200,9 @@ fn replacements() {
             }
         };
         build(&out, false);
+        if std::fs::read_to_string(path).is_ok_and(|src| src.contains("#include \"shadow_atlas.hlsli\"")) {
+            build(&atlas, false);
+        }
         // Keep both forms in the distribution. A normal and a diagnostics
         // player can then share one replacement folder, in either build order.
         if std::fs::read_to_string(path.with_extension("views"))

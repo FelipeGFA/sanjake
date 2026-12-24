@@ -124,6 +124,8 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(sanjake_shader::emit::half_convert::native()),
         u8::from(sanjake_shader::emit::half_convert::native_ops()),
         u8::from(sanjake_shader::emit::half_convert::native_min_max()),
+        u8::from(sanjake_shader::emit::host_is_amd_now()),
+        u8::from(sanjake_shader::emit::host_is_rdna2()),
         u8::from(sanjake_shader::emit::host_is_rdna4()),
         u8::from(sanjake_shader::emit::loop_exit()),
         u8::from(sanjake_shader::emit::join_edges()),

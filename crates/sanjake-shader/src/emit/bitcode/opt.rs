@@ -50,6 +50,58 @@
 //! Which passes run is `emit::shader_opt()` (`SANJAKE_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+mod values;
+mod licm;
+mod amd_branches;
+mod bounded_loops;
+mod fences;
+mod vodka_passes;
+mod wave;
+
+use vodka_passes::SinkRematMode;
+
+fn env_default_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn shader_wave_uniform_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_WAVE_UNIFORM"))
+}
+
+fn shader_bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_BOUNDED_LOOPS"))
+}
+
+fn shader_memfence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_MEMFENCE"))
+}
+
+fn env_default_off(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn shader_fuse_cbuffer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_FUSE_CBUFFER"))
+}
+
+fn shader_fuse_diamonds_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_FUSE_DIAMONDS"))
+}
+
+fn shader_sink_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("SANJAKE_SHADER_SINK_REMAT"))
+}
+use amd_branches::AmdBranches;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
@@ -684,13 +736,42 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with_branches(passes, AmdBranches::Off);
+    }
+
+    pub(crate) fn optimise_shader(&mut self, passes: u32, compute: bool) {
+        let amd = crate::emit::host_is_amd_now();
+        let hash = crate::emit::by_hash::current_hash();
+        self.optimise_program(
+            passes,
+            AmdBranches::for_shader(amd, hash),
+            crate::emit::shader_licm(),
+            compute && amd && crate::emit::place_values(),
+        );
+    }
+
+    #[cfg(test)]
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        self.optimise_program(passes, branches, false, false);
+    }
+
+    fn optimise_program(&mut self, passes: u32, branches: AmdBranches, run_licm: bool, place: bool) {
+        let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if passes & WIDE != 0 && shader_fuse_cbuffer_enabled() {
+                    changed |= self.fuse_cbuffer_rows(true);
+                }
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                }
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
@@ -723,7 +804,21 @@ impl Module {
                 }
             }
         } else if passes & WIDE != 0 {
+            if shader_fuse_cbuffer_enabled() {
+                self.fuse_cbuffer_rows(true);
+            }
             self.coalesce_raw_loads();
+        }
+        if passes & FOLD != 0 && !self.blocks.is_empty() {
+            if shader_wave_uniform_enabled() {
+                self.fold_uniform_wave_ops();
+            }
+            if shader_bounded_loops_enabled() {
+                self.drop_bounded_loop_limits();
+            }
+        }
+        if run_licm && passes & REUSE != 0 && !self.blocks.is_empty() {
+            self.licm();
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
             self.drop_dead();
@@ -736,6 +831,10 @@ impl Module {
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             self.fold_simple_diamonds();
+            if shader_fuse_diamonds_enabled() && self.fuse_same_cond_diamonds() {
+                self.merge_linear_blocks();
+                self.merge(passes);
+            }
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
@@ -771,9 +870,22 @@ impl Module {
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             self.narrow_raw_loads();
         }
+        if place && passes & REUSE != 0 && !self.blocks.is_empty()
+            && self.place_shared_values(passes, values::MIN_MERGED, values::MIN_SHARE)
+            && passes & FOLD != 0
+        {
+            // Placement ends with a merge that can expose another negated branch.
+            self.branch_on_plain_conditions();
+        }
         if passes & DEAD != 0 {
+            if passes & REUSE != 0 && shader_sink_remat_enabled() && !self.blocks.is_empty() {
+                self.sink_and_rematerialize(SinkRematMode::CrossBlockAndRemat);
+            }
             self.drop_dead();
             self.dedup_barriers();
+            if shader_memfence_enabled() {
+                self.coalesce_fences();
+            }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
             if passes & REUSE != 0 {
@@ -3577,7 +3689,9 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].mutable => {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }
@@ -4478,6 +4592,10 @@ impl Module {
 
     /// One walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
+        self.merge_scoped(passes, values::irradiance_masks())
+    }
+
+    fn merge_scoped(&mut self, passes: u32, local_masks: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -4535,6 +4653,7 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
+        let mut masks = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         let mut known_dom_loads: FxHashMap<Key, V> = FxHashMap::default();
         let mut dom_loads_undo: Vec<Key> = Vec::new();
@@ -4631,6 +4750,9 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            if local_masks {
+                masks.clear();
+            }
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -4698,7 +4820,9 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    match known.get_or_insert(&ctx, i) {
+                    let local = local_masks && self.is_lane_mask(i);
+                    let set = if local { &mut masks } else { &mut known };
+                    match set.get_or_insert(&ctx, i) {
                         Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
@@ -4708,6 +4832,7 @@ impl Module {
                             continue;
                         }
                         Lookup::Hit(_) => {}
+                        Lookup::Inserted(_) if local => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -10532,15 +10657,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();

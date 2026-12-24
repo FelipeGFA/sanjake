@@ -56,6 +56,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("fast_legacy_mul", 1),
     ("native_half_ops", 1),
     ("native_min_max", 1),
+    ("rdna2", 1),
     ("rdna4", 1),
 ];
 
@@ -77,6 +78,7 @@ fn takes(name: &str) -> bool {
         "fast_legacy_mul" => lower::fast_legacy_mul(),
         "native_half_ops" => super::half_convert::native_ops(),
         "native_min_max" => super::half_convert::native_min_max(),
+        "rdna2" => lower::host_is_rdna2(),
         "rdna4" => lower::host_is_rdna4(),
         _ => true,
     }

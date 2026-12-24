@@ -83,6 +83,9 @@ pub const SWITCHES: &[&str] = &[
     "SANJAKE_MESH_EXACT",
     "SANJAKE_SHADER_LOOP_LIMIT",
     "SANJAKE_SHADER_OPT",
+    "SANJAKE_PLACE_VALUES",
+    "SANJAKE_SHADER_LICM",
+    "SANJAKE_SHADER_LICM_CBUF",
 ];
 
 #[cfg(test)]

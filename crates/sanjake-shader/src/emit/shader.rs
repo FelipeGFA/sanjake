@@ -941,7 +941,7 @@ impl Shader {
         self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_shader(passes, self.threads.is_some() && self.mesh.is_none());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

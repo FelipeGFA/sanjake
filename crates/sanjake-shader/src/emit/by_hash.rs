@@ -198,10 +198,62 @@ thread_local! {
     pub(super) static TEST_GI_REFLECT_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+pub(super) fn on_unless_off(value: Option<&str>) -> bool {
+    gi_reflect_fix_asked(value)
+}
+
+/// The two translated writers of the ray-traced local shadows' atlas, by the length and FNV-1a
+/// of their code: CS_TraceShadowRays_ScreenSpaceOnlyFullRes (eb9a057a81d18c42) and its
+/// checkerboard form (e6ac855a4cddb16d). Their [`CODE`] rules store the atlas byte in the
+/// layout the replacements of the atlas' other passes read (`shaders/replace`), and hold only
+/// while [`shadow_atlas_layout`] is on.
+pub(super) const SHADOW_ATLAS_WRITERS: [(usize, u64); 2] = [(29632, 0x40c3_10aa_bce1_82f4), (32896, 0x342a_9848_c7dc_1377)];
+
+/// Enable only alongside the seven matching atlas-host replacements.
+pub fn shadow_atlas_layout() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADOW_ATLAS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SANJAKE_SHADOW_ATLAS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// The reflections' two ray pre-passes, CS_RayPrePass_Opaque_SSR (7168dd781ca7efb9) and
+/// CS_RayPrePass_Alpha (d2b169b82f67ec5b), by their hash: their [`WHOLE`] entries hold only
+/// while [`ssr_wave_wide`] is on.
+pub(super) const SSR_PRE_PASSES: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b];
+
+/// Whether the reflections' ray pre-passes ([`SSR_PRE_PASSES`]) run as the console runs them on
+/// a host of 32-lane waves (`Rule::WaveWide`): on unless `SANJAKE_SSR_WAVE_WIDE` is `0`, `off` or
+/// `false` (read once). Off, they take the forms with their branches left out, as before. Each
+/// program's cache key takes its rule ([`rules_for`]), so the switch changes those two keys.
+pub fn ssr_wave_wide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SSR_WAVE_WIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off(std::env::var("SANJAKE_SSR_WAVE_WIDE").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`shadow_atlas_layout`], for its thread only.
+    pub(super) static TEST_SHADOW_ATLAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`ssr_wave_wide`], for its thread only.
+    pub(super) static TEST_SSR_WAVE_WIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the rules by code of the program of `len` bytes and FNV-1a `fnv` hold: all of them
 /// but those [`gi_reflect_fix`] turns off.
 pub(super) fn switched_on(len: usize, fnv: u64) -> bool {
-    !GI_REFLECT.contains(&(len, fnv)) || gi_reflect_fix()
+    (!GI_REFLECT.contains(&(len, fnv)) || gi_reflect_fix())
+        && (!SHADOW_ATLAS_WRITERS.contains(&(len, fnv)) || shadow_atlas_layout())
 }
 
 /// Group memory a program's replaced code takes beyond what its header allocates, by the same
@@ -621,8 +673,32 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
-fn rule_of(h: u64) -> Option<Rule> {
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+
+#[cfg(test)]
+#[test]
+fn atlas_and_reflection_rules_switch_together_per_program() {
+    for on in [true, false] {
+        TEST_SHADOW_ATLAS.set(Some(on));
+        TEST_SSR_WAVE_WIDE.set(Some(on));
+        for (len, fnv) in SHADOW_ATLAS_WRITERS {
+            let rules: Vec<_> = code_rules_for(len, fnv).collect();
+            assert_eq!(rules.len(), if on { 2 } else { 0 });
+            for r in rules {
+                assert_eq!(r.to, r.from + 4 * r.words.len());
+                assert!(r.every_host && r.to <= len);
+            }
+        }
+        for h in SSR_PRE_PASSES {
+            assert_eq!(rule_of(h), on.then_some(Rule::WaveWide));
+            assert!(STRIPPED_GONE.contains(&h));
+        }
+    }
+    TEST_SHADOW_ATLAS.set(None);
+    TEST_SSR_WAVE_WIDE.set(None);
+}
+
+pub(super) fn rule_of(h: u64) -> Option<Rule> {
+    WHOLE.iter().find(|e| e.0 == h).filter(|_| !SSR_PRE_PASSES.contains(&h) || ssr_wave_wide()).map(|e| e.1)
 }
 
 /// [`rules_for`] of a program no table names.

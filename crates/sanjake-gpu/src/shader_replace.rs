@@ -367,6 +367,16 @@ fn retired_allowed_asked(value: Option<&str>) -> bool {
     !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
+const ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -379,6 +389,14 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        let path = if sanjake_shader::emit::shadow_atlas_layout()
+            && path.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_suffix(".compute.dxil"))
+                .is_some_and(|h| ATLAS.contains(&h))
+        {
+            dir.join("atlas-host").join(path.file_name().unwrap())
+        } else {
+            path
+        };
         #[cfg(feature = "diagnostics")]
         let path = {
             let variant = dir.join("diagnostics").join(path.file_name().unwrap_or_default());
@@ -451,6 +469,16 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    if sanjake_shader::emit::shadow_atlas_layout() {
+        let excluded = std::env::var("SANJAKE_AMD_REPLACE_EXCLUDE").unwrap_or_default();
+        for hash in ATLAS {
+            if excluded.split(',').any(|s| s.trim().eq_ignore_ascii_case(hash))
+                || !files.contains_key(&(ReplacementHash::parse(hash).unwrap(), "compute"))
+            {
+                return Err(format!("shadow atlas shader {hash} unavailable, rebuild shader-replace or set SANJAKE_SHADOW_ATLAS=0"));
+            }
         }
     }
     REFUSED.fetch_add(refused, Relaxed);

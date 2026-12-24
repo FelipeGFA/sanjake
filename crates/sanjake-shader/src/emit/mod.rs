@@ -106,7 +106,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rule_names, rules_for};
+pub use by_hash::{shadow_atlas_layout, code_key, rule_names, rules_for};
 pub mod sites;
 mod bary_gs;
 mod container;
@@ -145,9 +145,9 @@ pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled, defer_pixel_discards,
-    heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4, host_max_wave, host_nvidia,
-    host_uses_wave32, set_emulate_barycentrics, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
-    set_host_rdna4,
+    heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna2, host_is_rdna4, host_max_wave,
+    host_nvidia, host_uses_wave32, set_emulate_barycentrics, set_host_amd, set_host_max_wave, set_host_nvidia,
+    set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -283,6 +283,40 @@ fn windows_switch(name: &str) -> bool {
 pub fn loop_exit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("SANJAKE_LOOP_EXIT"))
+}
+
+/// `SANJAKE_PLACE_VALUES` (default on; `0`, `off`, `false` or `no` turns it off):
+/// on Radeon cards, places repeated pure arithmetic in sibling branches of compute
+/// shaders once between operands and readers (`bitcode::opt::values`). Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_on_unless_off(std::env::var("SANJAKE_PLACE_VALUES").ok().as_deref()))
+}
+
+/// `SANJAKE_SHADER_LICM` (default on; `0`, `off`, `false` or `no` turns it off):
+/// hoists loop-invariant pure instructions and known-readable constant buffer rows
+/// before natural loops (`bitcode::opt::licm`). Part of the translation: the shader
+/// cache keys on it ([`crate::SWITCHES`]).
+pub fn shader_licm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_on_unless_off(std::env::var("SANJAKE_SHADER_LICM").ok().as_deref()))
+}
+
+fn opt_on_unless_off(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+}
+
+#[cfg(test)]
+#[test]
+fn place_values_and_shader_licm_are_on_unless_said_off() {
+    assert!(opt_on_unless_off(None));
+    assert!(opt_on_unless_off(Some("1")) && opt_on_unless_off(Some("on")) && opt_on_unless_off(Some("")));
+    for off in ["0", " off ", "FALSE", "no"] {
+        assert!(!opt_on_unless_off(Some(off)), "{off}");
+    }
+    assert!(crate::SWITCHES.contains(&"SANJAKE_PLACE_VALUES"));
+    assert!(crate::SWITCHES.contains(&"SANJAKE_SHADER_LICM"));
 }
 
 /// `SANJAKE_JOIN_EDGES`: empty edge blocks are left out of the module

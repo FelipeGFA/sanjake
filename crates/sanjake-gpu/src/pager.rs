@@ -399,6 +399,7 @@ fn initial_stream_budget(asked: u64, process: u64, physical: u64, radeon_s: bool
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget(native_pool: bool) {
+    *NATIVE_LIMITS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -435,6 +436,15 @@ fn lower_budget(native_pool: bool) {
     let protected = categories.iter().filter(|c| c[0] != 0 && c[0] <= SMALL_CATEGORY).count();
     // Keep room for loads the category fitter cannot discard.
     if native_pool {
+        if vodka {
+            *NATIVE_LIMITS.lock().unwrap_or_else(|e| e.into_inner()) = Some(NativeLimits {
+                pool: own,
+                ceiling: asked,
+                current: asked,
+                initial: categories.map(|c| c[1]),
+                samples: 0,
+            });
+        }
         tracing::info!(pool_mb = own >> 20, category_target_mb = asked >> 20,
             "streamed memory: native pool with scaled categories");
         return;
@@ -497,6 +507,89 @@ unsafe fn scale_categories(t: &Title, asked: u64, scaling: Scaling) -> Option<[[
         unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
+}
+
+// Only the automatic Radeon Series S profile participates. The native pool must
+// continue admitting required loads, even when the category fitter is over target.
+static NATIVE_LIMITS: Mutex<Option<NativeLimits>> = Mutex::new(None);
+
+struct NativeLimits {
+    pool: u64,
+    ceiling: u64,
+    current: u64,
+    initial: [u64; CATEGORIES],
+    samples: i8,
+}
+
+impl NativeLimits {
+    fn next(&mut self, used: u64, target: u64) -> Option<u64> {
+        let floor = self.ceiling.saturating_sub(2 * auto::STEP);
+        let next = if target != 0 && used > target && self.current > floor {
+            self.samples = self.samples.min(0) - 1;
+            if self.samples > -2 {
+                return None;
+            }
+            (self.current - ELASTIC_STEP).max(floor)
+        } else if target.saturating_sub(used) >= auto::STEP && self.current < self.ceiling {
+            self.samples = self.samples.max(0) + 1;
+            if self.samples < auto::GROW_TICKS as i8 {
+                return None;
+            }
+            (self.current + ELASTIC_STEP).min(self.ceiling)
+        } else {
+            self.samples = 0;
+            return None;
+        };
+        self.samples = 0;
+        Some(next)
+    }
+
+    fn categories(&self, target: u64) -> [u64; CATEGORIES] {
+        self.initial.map(|v| scaled(v, target, self.ceiling).max(v.min(SMALL_CATEGORY)))
+    }
+
+    fn apply(&mut self, t: &Locked<'_>, next: u64) -> bool {
+        let slots = t.0.categories as *mut u64;
+        // SAFETY: live, aligned image counters under the pager lock. Stop if the
+        // title changed any budget since our last write.
+        if t.budget() != self.pool || self.categories(self.current).iter().enumerate()
+            .any(|(i, &v)| unsafe { slots.add(i).read_volatile() } != v)
+        {
+            return false;
+        }
+        for (i, v) in self.categories(next).into_iter().enumerate() {
+            if self.initial[i] > SMALL_CATEGORY {
+                // SAFETY: same live category counters, still locked.
+                unsafe { slots.add(i).write_volatile(v) };
+            }
+        }
+        self.current = next;
+        true
+    }
+}
+
+fn native_tick(frame: u64, card: u64, target: u64) {
+    if !frame.is_multiple_of(30) {
+        return;
+    }
+    let (from, next) = {
+        let Ok(mut state) = NATIVE_LIMITS.try_lock() else { return };
+        let Some(limits) = state.as_mut() else { return };
+        let Some(next) = limits.next(card, target) else { return };
+        (limits.current, next)
+    };
+    let t = Locked::take();
+    let Ok(mut state) = NATIVE_LIMITS.try_lock() else { return };
+    let Some(limits) = state.as_mut().filter(|s| s.current == from) else { return };
+    let changed = limits.apply(&t, next);
+    drop(t);
+    if !changed {
+        *state = None;
+        tracing::warn!("streamed memory: native budgets changed, stopped adjusting categories");
+        return;
+    }
+    tracing::info!(from_mb = from >> 20, to_mb = next >> 20, card_mb = card >> 20, target_mb = target >> 20,
+        "streamed memory: native category target moved with card pressure");
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -2155,7 +2248,11 @@ fn growth_requires_sustained_room_after_pressure() {
 /// if it moved.
 pub(crate) fn elastic_tick(frame: u64, card: u64, room: u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
-    if base == 0 || ARENA[1].load(Relaxed) == 0 {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    if base == 0 {
+        native_tick(frame, card, target);
         return None;
     }
     let total = budget_refusals();
@@ -2521,6 +2618,42 @@ mod tests_pool {
             assert_eq!(categories[5..], original[5..]);
             assert_eq!(t.budget(), 3977 * MIB);
             assert!(t.allows(3799 * MIB));
+        });
+    }
+
+    #[test]
+    fn native_pressure_needs_repeated_samples_and_recovers_without_drift() {
+        let ceiling = 3600 << 20;
+        let initial = [930, 87, 90, 72, 90, 16, 8, 16, 1, 0].map(|mb| mb << 20);
+        let mut limits = NativeLimits { pool: 3977 << 20, ceiling, current: ceiling, initial, samples: 0 };
+        assert_eq!(limits.next(7827 << 20, 6707 << 20), None);
+        assert_eq!(limits.next(6707 << 20, 6707 << 20), None);
+        assert_eq!(limits.next(7827 << 20, 0), None);
+        with_map_pool(limits.pool, 2, |t, _| {
+            let mut categories = initial;
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            let t = Locked(&title);
+            for _ in 0..40 {
+                if let Some(next) = limits.next(7827 << 20, 6707 << 20) {
+                    assert!(limits.apply(&t, next));
+                }
+            }
+            assert_eq!(limits.current, 3088 << 20);
+            assert_eq!(categories[3], SMALL_CATEGORY);
+            assert_eq!(categories[5..], initial[5..]);
+            assert!(categories[0] < initial[0]);
+            assert!(t.allows(3799 << 20));
+            assert_eq!(t.budget(), limits.pool);
+            for _ in 0..80 {
+                if let Some(next) = limits.next(6000 << 20, 6707 << 20) {
+                    assert!(limits.apply(&t, next));
+                }
+            }
+            assert_eq!(limits.current, ceiling);
+            assert_eq!(categories, initial);
+            categories[9] = PAGE as u64;
+            assert!(!limits.apply(&t, ceiling - ELASTIC_STEP));
+            assert_eq!(categories[0], initial[0]);
         });
     }
 

@@ -48,6 +48,8 @@
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
+mod refill;
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -72,6 +74,11 @@ const MOST: u64 = 32 << 20;
 fn heap_size(kind: Kind) -> u64 {
     if kind == Kind::CardTiles {
         return 16 << 20;
+    }
+    if matches!(kind, Kind::ReadBack | Kind::Shared) {
+        // Observed peak usage is <= 5 MiB (ReadBack) and <= 2 MiB (Shared);
+        // 8 MiB avoids pinning ~118 MiB of unused non-pageable PC RAM.
+        return 8 << 20;
     }
     if kind == Kind::Brief && crate::cardmem::tight_budget() {
         return 8 << 20;
@@ -241,7 +248,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
+/// comment, "Heaps go back"), best fit for persistent card pieces; a heap is made when none
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
@@ -250,19 +257,36 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Upload workers recheck the pool after another worker grows it.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let (heap, number, at, _) = take_mapped(device, kind, len)?;
     Some((heap, number, at))
 }
 
+// Only search the chosen heap. Long-lived pieces would otherwise split a large hole
+// even when a smaller one in the same heap fits.
+fn fit(kind: Kind, free: &BTreeMap<u64, u64>, len: u64, first: (u64, u64)) -> (u64, u64) {
+    if first.1 == len || !matches!(kind, Kind::Card | Kind::CardTiles) {
+        return first;
+    }
+    let mut best = first;
+    for (&at, &n) in free.range(first.0..) {
+        if n >= len && n < best.1 {
+            best = (at, n);
+            if n == len {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// As [`take`], with the piece's address in the heap's mapping for a
 /// [`Kind::Zeroed`] heap.
 #[track_caller]
 fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>)> {
-    {
+    let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -271,6 +295,9 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
+                if h.free_bytes < len {
+                    return None;
+                }
                 let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
                 Some((h.free_bytes, i, at, n))
             })
@@ -278,6 +305,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
+            let (at, n) = fit(kind, &h.free, len, (at, n));
             h.free.remove(&at);
             if n > len {
                 h.free.insert(at + len, n - len);
@@ -288,12 +316,21 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             let data = h.span.as_ref().map(|&(_, d)| unsafe { d.add(at as usize) });
             let heap = h.heap.clone();
             pool.less_free(len);
-            return Some((heap, i, at, data));
+            return Some(Some((heap, i, at, data)));
         }
-        if pool.refused {
-            return None;
-        }
+        pool.refused.then_some(None)
+    };
+    let make = || grow_heap(device, kind, len);
+    if kind == Kind::Upload && crate::perf_flags::heap_grow_one() {
+        static GROWTH: refill::Refill = refill::Refill::new();
+        GROWTH.get_or_grow(std::time::Duration::from_secs(2), available, make)
+    } else {
+        available().unwrap_or_else(make)
     }
+}
+
+#[track_caller]
+fn grow_heap(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>)> {
     let mut size = heap_size(kind).max(len);
     if kind == Kind::CardTiles {
         if let Some(f) = crate::cardmem::figures() {
@@ -493,13 +530,20 @@ impl Drop for DeferredHeap {
 pub(crate) static RETURNED_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn release(kind: usize, h: Heap) {
-    if KIND_OF[kind].place() == crate::hostmem::Place::Card {
+    let place = KIND_OF[kind].place();
+    if place == crate::hostmem::Place::Card {
         RETURNED_CARD.fetch_add(h.size, Ordering::Relaxed);
     }
-    crate::hostmem::heap_of_pieces_gone(KIND_OF[kind].place(), h.size);
+    crate::hostmem::heap_of_pieces_gone(place, h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     let size = h.size;
-    if KIND_OF[kind].place() == crate::hostmem::Place::Card
+    if place == crate::hostmem::Place::Pc {
+        // Offload PC-memory heap destruction to `sanjake-reaper` so
+        // `D3DKMTDestroyAllocation` never stalls present or recording threads.
+        crate::host::reap_now(0, h);
+        return;
+    }
+    if place == crate::hostmem::Place::Card
         && defer_card(size, &DEFERRED, crate::cardmem::figures())
     {
         crate::host::reap_now(0, DeferredHeap { heap: Some(h), bytes: size });
@@ -515,14 +559,32 @@ pub(crate) fn second() {
     if base_secs == 0 {
         return;
     }
-    // Under VRAM pressure (vodka-rdna #1905), trim empty spare heaps after 1 s
-    // instead of waiting 30 s so card memory returns to the driver promptly.
-    let over_target = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    let secs = if over_target { base_secs.min(1) } else { base_secs };
+    // Above target, return empty card heaps at this sweep, after the last piece retired.
+    // Under PC physical RAM pressure (or <= 16 GiB RAM), release empty PC-memory
+    // spare heaps sooner (2 s / 5 s) to reduce non-pageable footprint.
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let card_secs = if over_target { 0 } else { base_secs };
+    let pc_secs = if crate::hostmem::commit_tight() {
+        base_secs.min(2)
+    } else if crate::host::low_ram_host() {
+        base_secs.min(5)
+    } else {
+        base_secs
+    };
     let mut released = Vec::new();
     {
         let mut pools = pools();
         for (kind, pool) in pools.iter_mut().enumerate() {
+            let k = KIND_OF[kind];
+            let secs = if k.place() == crate::hostmem::Place::Card {
+                card_secs
+            } else if k == Kind::Upload {
+                // Keep active 64 MiB upload heaps warm to avoid CreateHeap
+                // stalls and Refill::get_or_grow serialization during bursts.
+                base_secs
+            } else {
+                pc_secs
+            };
             for i in 0..pool.heaps.len() {
                 let old = pool.heaps[i]
                     .as_ref()
@@ -849,6 +911,18 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 mod tests {
     use super::*;
     use crate::cardmem::Figures;
+
+    #[test]
+    fn persistent_card_pieces_preserve_large_holes() {
+        let free = BTreeMap::from([(0, 16), (24, 3), (32, 5), (40, 4)]);
+        for kind in [Kind::Card, Kind::CardTiles] {
+            assert_eq!(fit(kind, &free, 4, (0, 16)), (40, 4));
+            assert_eq!(fit(kind, &free, 6, (0, 16)), (0, 16));
+            assert_eq!(fit(kind, &free, 2, (0, 16)), (24, 3));
+        }
+        assert_eq!(fit(Kind::Brief, &free, 4, (0, 16)), (0, 16));
+        assert_eq!(fit(Kind::Upload, &free, 4, (0, 16)), (0, 16));
+    }
 
     #[test]
     fn card_heaps_fit_headroom_without_splitting_required_buffers() {

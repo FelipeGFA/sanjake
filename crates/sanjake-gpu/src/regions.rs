@@ -18,9 +18,9 @@
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, fence};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -704,53 +704,128 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
+struct Page<const N: usize> {
+    slots: [(AtomicUsize, AtomicUsize); N],
+    next: OnceLock<Box<Page<N>>>,
+}
+
+impl<const N: usize> Page<N> {
+    const fn new() -> Self {
+        assert!(N > 0);
+        Self {
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; N],
+            next: OnceLock::new(),
+        }
+    }
+
+    fn published_next(&self) -> &Self {
+        self.next.get().expect("published reservation page missing")
+    }
+}
+
+/// Lock-free append-only paged range set for historical reservation labels
+/// (`WC_HEAPS` and `COHERENT`, ported from Vodka `f95c0ab0`).
+struct RangeSet<const N: usize> {
+    writer: Mutex<()>,
+    published: AtomicUsize,
+    first: Page<N>,
+}
+
+impl<const N: usize> RangeSet<N> {
+    const fn new() -> Self {
+        Self { writer: Mutex::new(()), published: AtomicUsize::new(0), first: Page::new() }
+    }
+
+    #[inline]
+    fn ranges(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
+        let count = self.published.load(Acquire);
+        let mut page = &self.first;
+        (0..count).map(move |i| {
+            let index = i % N;
+            if index == 0 && i != 0 {
+                page = page.published_next();
+            }
+            let (base, end) = &page.slots[index];
+            (base.load(Relaxed), end.load(Relaxed))
+        })
+    }
+
+    fn add(&self, base: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(len) else {
+            return false;
+        };
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranges = self.ranges();
+        let count = ranges.len();
+        if ranges.any(|(b, e)| b <= base && end <= e) {
+            return false;
+        }
+        let next = count.checked_add(1).expect("reservation count overflow");
+        let mut page = &self.first;
+        for _ in 0..count.saturating_sub(1) / N {
+            page = page.published_next();
+        }
+        let index = count % N;
+        if index == 0 && count != 0 {
+            page = page.next.get_or_init(|| Box::new(Page::new()));
+        }
+        let slot = &page.slots[index];
+        slot.0.store(base, Relaxed);
+        slot.1.store(end, Relaxed);
+        self.published.store(next, Release);
+        true
+    }
+
+    #[inline]
+    fn contains(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        self.ranges().any(|(b, e)| b <= at && end <= e)
+    }
+
+    #[inline]
+    fn meets(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        self.ranges().any(|(b, e)| b < end && at < e)
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut parts: Vec<_> = self
+            .ranges()
+            .filter(|&(b, e)| b < to && from < e)
+            .map(|(b, e)| (from.max(b), to.min(e)))
+            .collect();
+        parts.sort_unstable();
+        parts
+    }
+}
+
 /// The write-combined heap's reservations.
-static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`WC_HEAPS`] holds any range.
-static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in the write-combined heap's
 /// reservation; a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    WC_HEAPS.contains(at, len)
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.
+#[inline]
 pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base < end && at < base + n)
+    WC_HEAPS.meets(at, len)
 }
 
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    if !ANY_WC_HEAP.load(Relaxed) || from >= to {
-        return Vec::new();
-    }
-    let mut parts: Vec<(usize, usize)> = WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|&&(base, n)| base < to && from < base + n)
-        .map(|&(base, n)| (from.max(base), to.min(base + n)))
-        .collect();
-    parts.sort_unstable();
-    parts
+    WC_HEAPS.parts(from, to)
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -762,15 +837,9 @@ pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's.
 fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
-    if (kind, flags, protect) != WC_HEAP {
+    if (kind, flags, protect) != WC_HEAP || !WC_HEAPS.add(base, len) {
         return;
     }
-    let mut heaps = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    heaps.push((base, len));
-    ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
@@ -785,22 +854,13 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 const GPU_COHERENT: u32 = 0x2_0000;
 
 /// The reservations whose protection carries [`GPU_COHERENT`].
-static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`COHERENT`] holds any range.
-static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COHERENT: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
-    if !ANY_COHERENT.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    COHERENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    COHERENT.contains(at, len)
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted
@@ -809,12 +869,7 @@ fn coherent(base: usize, len: usize, protect: u32) {
     if protect & GPU_COHERENT == 0 {
         return;
     }
-    let mut all = COHERENT.write().unwrap_or_else(|e| e.into_inner());
-    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    all.push((base, len));
-    ANY_COHERENT.store(true, Relaxed);
+    COHERENT.add(base, len);
 }
 
 /// The title's heaps committed at their reservation: the write-combined

@@ -448,9 +448,12 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-// Clancy cbc35cb. Sample commit headroom outside the streaming lock.
-// Only idle textures and decoded cache entries are affected. Recovery bands avoid cycling the cache.
+// Clancy cbc35cb + lowram / Vodka ram: sample both commit headroom and
+// available physical RAM outside the streaming lock. On 16 GiB PCs with a
+// large pagefile, commit headroom stays high even while physical RAM runs out
+// and Windows compresses/pages working set. Hysteresis bands avoid cycling.
 static COMMIT_PRESSURE: AtomicU32 = AtomicU32::new(0);
+static RAM_PRESSURE: AtomicU32 = AtomicU32::new(0);
 
 fn commit_pressure(previous: u32, available: u64) -> u32 {
     const MIB: u64 = 1 << 20;
@@ -463,12 +466,36 @@ fn commit_pressure(previous: u32, available: u64) -> u32 {
     }
 }
 
+fn ram_pressure(previous: u32, available: u64) -> u32 {
+    const MIB: u64 = 1 << 20;
+    match available / MIB {
+        0..1280 => 2,
+        1280..2048 if previous == 2 => 2,
+        1280..2560 => 1,
+        2560..3584 if previous != 0 => 1,
+        _ => 0,
+    }
+}
+
 pub fn commit_tight() -> bool {
-    COMMIT_PRESSURE.load(Ordering::Relaxed) != 0
+    COMMIT_PRESSURE.load(Ordering::Relaxed) != 0 || RAM_PRESSURE.load(Ordering::Relaxed) >= 2
+}
+
+pub(crate) fn ram_tight() -> bool {
+    RAM_PRESSURE.load(Ordering::Relaxed) != 0 || COMMIT_PRESSURE.load(Ordering::Relaxed) != 0
+}
+
+/// Critical memory pressure for shedding DirectStorage's decoded zlib cache:
+/// keeps the working set intact under mild RAM pressure (avoiding CPU
+/// re-inflate regressions) and sheds only when commit or physical RAM is
+/// critically low.
+pub fn inflate_pressure() -> bool {
+    COMMIT_PRESSURE.load(Ordering::Relaxed) >= 2 || RAM_PRESSURE.load(Ordering::Relaxed) >= 2
 }
 
 pub(crate) fn idle_mip_limit(limit: u64) -> u64 {
-    match COMMIT_PRESSURE.load(Ordering::Relaxed) {
+    let level = COMMIT_PRESSURE.load(Ordering::Relaxed).max(RAM_PRESSURE.load(Ordering::Relaxed));
+    match level {
         2 => 0,
         1 => limit / 2,
         _ => limit,
@@ -485,6 +512,13 @@ fn commit_pressure_recovers_only_after_the_headroom_margin() {
     assert_eq!(commit_pressure(2, 2560 * MIB), 1);
     assert_eq!(commit_pressure(1, 5119 * MIB), 1);
     assert_eq!(commit_pressure(1, 5120 * MIB), 0);
+    assert_eq!(ram_pressure(0, 2560 * MIB), 0);
+    assert_eq!(ram_pressure(0, 2559 * MIB), 1);
+    assert_eq!(ram_pressure(1, 1279 * MIB), 2);
+    assert_eq!(ram_pressure(2, 2047 * MIB), 2);
+    assert_eq!(ram_pressure(2, 2048 * MIB), 1);
+    assert_eq!(ram_pressure(1, 3583 * MIB), 1);
+    assert_eq!(ram_pressure(1, 3584 * MIB), 0);
 }
 
 /// Once a second (the frame line's): writes the account's line every
@@ -494,12 +528,26 @@ pub(crate) fn second() {
         let name = "SANJAKE_COMMIT_PRESSURE";
         std::env::var_os(name).map_or_else(|| !crate::host::on_wine(), |_| sanjake_core::switch::on(name))
     });
-    if *WATCH && let Some(available) = crate::host::available_commit_headroom() {
-        let previous = COMMIT_PRESSURE.load(Ordering::Relaxed);
-        let level = commit_pressure(previous, available);
-        if previous != level {
-            COMMIT_PRESSURE.store(level, Ordering::Relaxed);
-            tracing::info!(level, available_mib = available >> 20, "commit pressure changed for idle textures and decompression cache");
+    if *WATCH {
+        if let Some(available) = crate::host::available_commit_headroom() {
+            let previous = COMMIT_PRESSURE.load(Ordering::Relaxed);
+            let level = commit_pressure(previous, available);
+            if previous != level {
+                COMMIT_PRESSURE.store(level, Ordering::Relaxed);
+                tracing::info!(level, available_mib = available >> 20, "commit pressure changed for idle textures and decompression cache");
+            }
+        }
+        if let Some(avail_phys) = crate::host::available_physical_ram() {
+            let previous = RAM_PRESSURE.load(Ordering::Relaxed);
+            let level = ram_pressure(previous, avail_phys);
+            if previous != level {
+                RAM_PRESSURE.store(level, Ordering::Relaxed);
+                tracing::info!(level, available_mib = avail_phys >> 20, "physical RAM pressure changed for idle caches and streaming arena");
+            }
+        }
+        let pressure = COMMIT_PRESSURE.load(Ordering::Relaxed).max(RAM_PRESSURE.load(Ordering::Relaxed));
+        if pressure > 0 {
+            crate::mips::trim_read_pool(pressure);
         }
     }
     let every = if tracing::enabled!(tracing::Level::DEBUG) { EVERY } else { EVERY_RELEASE };
@@ -526,6 +574,9 @@ pub(crate) fn second() {
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
+    if as_info || passed {
+        crate::rt::compaction_line();
+    }
     if crate::cardzones::times() {
         crate::residency::paging_line();
         for pool in [Pool::RayTracing, Pool::Geometry] {

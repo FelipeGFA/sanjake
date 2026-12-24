@@ -910,9 +910,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         placed.push((0, top * PAGE as u64, usize::MAX));
         (offsets, vec![placed])
     } else if limit_overlap {
-        // Largest first, each at the lowest offset (0, or the end of one
-        // placed) where everything placed that it would overlap shares a page
-        // with it, by no more than the common-byte limit above.
+        // Largest first, testing aligned starts against all earlier placements.
         let allow = |i: usize, j: usize, floor: u64| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
             let common = common[i][j];
@@ -925,14 +923,31 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         let mut order: Vec<usize> = (0..ones.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let layout = |floor| {
+        let layout = |order: &[usize], floor, partial| {
             let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
             let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
             let mut offsets = vec![0u64; ones.len()];
-            for &i in &order {
+            for &i in order {
                 let one = &ones[i];
                 let there = &mut placed[one.heap];
-                let at = ends[one.heap]
+                let mut candidates;
+                let starts = if partial {
+                    candidates = ends[one.heap].clone();
+                    for &(_, to, j) in there.iter() {
+                        if shares[i][j] {
+                            let overlap = allow(i, j, floor);
+                            if overlap > 0 {
+                                candidates.push(to - overlap);
+                            }
+                        }
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    &candidates
+                } else {
+                    &ends[one.heap]
+                };
+                let at = starts
                     .iter()
                     .map(|&end| end.next_multiple_of(one.alignment))
                     .find(|&at| {
@@ -942,7 +957,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                                 || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j, floor))
                         })
                     })
-                    .unwrap_or(0);
+                    .expect("the aligned end of the heap is always free");
+                debug_assert!(there.iter().all(|&(from, to, j)| {
+                    let overlap = to.min(at + one.size).saturating_sub(from.max(at));
+                    overlap == 0 || (shares[i][j] && overlap <= allow(i, j, floor))
+                }));
                 offsets[i] = at;
                 there.push((at, at + one.size, i));
                 let end = at + one.size;
@@ -953,7 +972,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
             (offsets, placed)
         };
-        let mut best = layout(0);
+        let mut best = layout(&order, 0, false);
         // Clancy 7963242. Higher minimum overlap can improve greedy packing.
         // Try only stricter pairings, keeping the common-byte and format checks.
         static BEST: std::sync::LazyLock<bool> =
@@ -964,11 +983,30 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             };
             let mut bytes = cost(&best.1);
             for floor in [5, 10, 25, 50] {
-                let candidate = layout(floor);
+                let candidate = layout(&order, floor, false);
                 let size = cost(&candidate.1);
                 if size <= bytes {
                     bytes = size;
                     best = candidate;
+                }
+            }
+            // Keep neighbours that can share the most bytes together before filling gaps.
+            let mut paired = order.clone();
+            for pos in 1..paired.len() {
+                let i = paired[pos - 1];
+                let next = (pos..paired.len()).max_by_key(|&k| {
+                    let j = paired[k];
+                    let overlap = if shares[i][j] && ones[i].heap == ones[j].heap { allow(i, j, 0) } else { 0 };
+                    (overlap, ones[j].size, std::cmp::Reverse(ones[j].address))
+                }).unwrap();
+                paired.swap(pos, next);
+            }
+            for sequence in [&order, &paired] {
+                let candidate = layout(sequence, 0, true);
+                let size = cost(&candidate.1);
+                if size < bytes {
+                    best = candidate;
+                    bytes = size;
                 }
             }
         }

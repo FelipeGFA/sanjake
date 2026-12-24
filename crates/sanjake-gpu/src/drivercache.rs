@@ -9,9 +9,19 @@ const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
 /// Seconds between looks and whether views are taken out; `None` off.
+/// Unset defaults to active only on NVIDIA adapters (where `NVIDIA\DXCache`
+/// exists); explicit `SANJAKE_DRIVER_CACHE_TRIM` overrides on any adapter.
 fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("SANJAKE_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
-    match v.trim() {
+    let raw = match std::env::var("SANJAKE_DRIVER_CACHE_TRIM") {
+        Ok(v) => v,
+        Err(_) => {
+            if !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+                return None;
+            }
+            "1".to_owned()
+        }
+    };
+    match raw.trim() {
         "report" => Some((60, false)),
         "1" => Some((60, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),

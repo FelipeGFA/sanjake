@@ -511,8 +511,14 @@ const MEMORY_ALIGN: usize = 64;
 const POOL_MIN_SHIFT: u32 = 12;
 /// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
 const POOL_CLASSES: usize = 20;
-/// The most bytes the pool keeps for later buffers.
+/// The most bytes the pool keeps for later buffers (32 MiB on <= 16 GiB PCs
+/// to leave working set for the title, 128 MiB on larger PCs).
 const POOL_BYTES: usize = 128 << 20;
+const POOL_BYTES_LOW_RAM: usize = 32 << 20;
+
+fn pool_budget() -> usize {
+    if crate::host::low_ram_host() { POOL_BYTES_LOW_RAM } else { POOL_BYTES }
+}
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -541,15 +547,54 @@ impl Pool {
     }
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
-    /// caller frees it) when the pool holds [`POOL_BYTES`] already.
+    /// caller frees it) when the pool holds [`pool_budget`] already.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+        if self.bytes + cap > pool_budget() {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
         free.push(at);
         self.bytes += cap;
         true
+    }
+
+    /// Removes largest idle blocks until `self.bytes <= limit`, returning
+    /// `(at, cap)` pairs to deallocate outside the lock.
+    fn trim(&mut self, limit: usize) -> Vec<(usize, usize)> {
+        let mut freed = Vec::new();
+        for class in (0..POOL_CLASSES).rev() {
+            let cap = 1usize << (POOL_MIN_SHIFT + class as u32);
+            while self.bytes > limit {
+                let Some(at) = self.free[class].pop() else { break };
+                self.bytes -= cap;
+                freed.push((at, cap));
+            }
+            if self.bytes <= limit {
+                break;
+            }
+        }
+        freed
+    }
+}
+
+/// Releases idle pooled mip read buffers under physical RAM or commit pressure.
+pub(crate) fn trim_read_pool(pressure: u32) {
+    let limit = match pressure {
+        0 => return,
+        1 => 16 << 20,
+        _ => 0,
+    };
+    let freed = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.bytes <= limit {
+            return;
+        }
+        pool.trim(limit)
+    };
+    for (at, cap) in freed {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: blocks placed into `POOL` were allocated with this exact layout.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
     }
 }
 
@@ -2899,6 +2944,24 @@ const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
+fn compact_limit(moved: usize, bytes: u64, refused: u32, elapsed: std::time::Duration) -> bool {
+    moved >= COMPACT_MOST_TEXTURES
+        || bytes >= COMPACT_MOST_BYTES
+        || refused >= COMPACT_MOST_REFUSED
+        || (moved > 0 && elapsed >= std::time::Duration::from_millis(1))
+}
+
+#[test]
+fn compaction_allows_progress_but_bounds_moves() {
+    use std::time::Duration;
+    assert!(!compact_limit(0, 0, 0, Duration::from_millis(2)));
+    assert!(!compact_limit(1, 4096, 0, Duration::from_micros(999)));
+    assert!(compact_limit(1, 4096, 0, Duration::from_millis(1)));
+    assert!(compact_limit(0, 0, COMPACT_MOST_REFUSED, Duration::ZERO));
+    assert!(compact_limit(COMPACT_MOST_TEXTURES, 0, 0, Duration::ZERO));
+    assert!(compact_limit(1, COMPACT_MOST_BYTES, 0, Duration::ZERO));
+}
+
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -3041,8 +3104,10 @@ fn compact(shards: &mut [std::sync::MutexGuard<'_, Mips>], kept: &mut Store, spa
         .collect();
     order.sort_unstable_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    // Count relocation time only, so a slow handle scan cannot starve compaction.
+    let start = std::time::Instant::now();
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if compact_limit(moved, bytes, refused, start.elapsed()) {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -4577,7 +4642,7 @@ mod kept_limit_tests {
 
 #[cfg(test)]
 mod read_pool_tests {
-    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+    use super::{POOL_CLASSES, Pool, class_of, pool_budget};
 
     #[test]
     fn a_read_takes_the_power_of_two_class_that_holds_it() {
@@ -4603,11 +4668,20 @@ mod read_pool_tests {
         assert_eq!(pool.take(3, 32 << 10), None);
         assert_eq!(pool.bytes, 0);
         // Past the cap, the caller frees the block.
-        let big = POOL_BYTES / 2;
-        assert!(pool.give(15, big, 0x10_0000));
-        assert!(pool.give(15, big, 0x20_0000));
+        let cap = pool_budget();
+        let big = cap / 2;
+        let big_class = class_of(big).unwrap().0;
+        assert!(pool.give(big_class, big, 0x10_0000));
+        assert!(pool.give(big_class, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
-        assert_eq!(pool.bytes, POOL_BYTES);
+        assert_eq!(pool.bytes, cap);
+        // Trimming drops largest idle blocks down to target limit.
+        let freed = pool.trim(big);
+        assert_eq!(freed, vec![(0x20_0000, big)]);
+        assert_eq!(pool.bytes, big);
+        let freed = pool.trim(0);
+        assert_eq!(freed, vec![(0x10_0000, big)]);
+        assert_eq!(pool.bytes, 0);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

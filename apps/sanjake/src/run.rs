@@ -29,7 +29,11 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = sanjake_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
+        Some(build) => {
+            println!("build          {} ({hash})", build.label);
+            let seed = build.seed_pipelines;
+            sanjake_hle::modules::d3d12x::seed_pipelines(seed.drawn, seed.quads);
+        }
         None => println!("build          unknown ({hash})"),
     }
 
@@ -288,6 +292,7 @@ options: {}
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::title_cpu::install(&hash, image.base());
     // Sleeping workers woken for queued jobs when the main thread waits (`SANJAKE_JOIN_WAKE`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { sanjake_hle::joinwake::install(&hash, image.base()) };

@@ -487,12 +487,57 @@ impl<'a> ListedShaders<'a> {
     }
 }
 
+struct Seed {
+    drawn: &'static str,
+    quads: &'static str,
+}
+
+static SEED: std::sync::OnceLock<Seed> = std::sync::OnceLock::new();
+
+/// Adds the build's shipped drawn and quad mask variant keys, one per line,
+/// to those the cache lists, unless `SANJAKE_SEED_PIPELINES=0`.
+pub fn seed_pipelines(drawn: &'static str, quads: &'static str) {
+    if SEED.set(Seed { drawn, quads }).is_ok() {
+        tracing::info!(
+            drawn = drawn.lines().count(),
+            quads = quads.lines().count(),
+            on = seeding(),
+            "pipelines: the build's seed of drawn pipelines (SANJAKE_SEED_PIPELINES=0 to disable)"
+        );
+    }
+}
+
+fn seeding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SANJAKE_SEED_PIPELINES")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off")
+        )
+    })
+}
+
+fn with_seed(mut keys: HashSet<String>, pick: impl FnOnce(&Seed) -> &'static str) -> HashSet<String> {
+    if seeding()
+        && let Some(seed) = SEED.get()
+    {
+        keys.extend(pick(seed).lines().filter(|line| !line.is_empty()).map(str::to_owned));
+    }
+    keys
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    let local = super::blobs::dir()
+        .map(|dir| std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default())
+        .map_or_else(HashSet::new, |listed| {
+            listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+        });
+    with_seed(local, |s| s.quads)
 }
 
 /// The keys of the compute pipelines a dispatch of some run asked for
@@ -507,7 +552,8 @@ pub(crate) fn dispatched() -> HashSet<String> {
 /// and the list keeps ([`drawn_kept`]), and this session's number.
 pub(crate) fn drawn() -> (HashSet<String>, u32) {
     let (kept, session, _) = drawn_kept();
-    (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
+    let local = kept.iter().map(|(key, _)| key.clone()).collect();
+    (with_seed(local, |s| s.drawn), *session)
 }
 
 /// The drawn list as this run reads it once ([`drawn_list`] of

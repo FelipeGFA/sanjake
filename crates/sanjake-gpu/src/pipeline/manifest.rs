@@ -114,6 +114,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "SANJAKE_DS_LIGHTBAR",
     "SANJAKE_DS_TOUCHPAD",
     "SANJAKE_DS_SDL",
+    "SANJAKE_DUALSENSE",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "SANJAKE_OWNED",
     "SANJAKE_DSTORAGE_CACHE_GB",
@@ -146,6 +147,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "SANJAKE_DLSS_KEEP_SR",
     "SANJAKE_MMCSS_RELAY",
     "SANJAKE_ALIAS_TILED",
+    "SANJAKE_DESCRIPTOR_STRIPES",
+    "SANJAKE_SCOPED_COPY_BARRIER",
+    "SANJAKE_PRELUDE_UPLOADS",
+    "SANJAKE_QUEUE_COALESCE",
+    "SANJAKE_UNLOCK_SKIP_UNCHANGED",
+    "SANJAKE_AMD_GPU_SPAN",
+    "SANJAKE_AMD_UPLOAD_HEAP",
+    "SANJAKE_COPY_ON_GRAPHICS",
+    "SANJAKE_WHOLE_GEOMETRY",
+    "SANJAKE_GPU_UPLOAD",
+    "SANJAKE_TITLE_CAS_ADD",
+    "SANJAKE_TITLE_FAST_SCAN",
+    "SANJAKE_TITLE_JOB_RING",
+    "SANJAKE_TITLE_PSO_CACHE",
+    // SDK locations do not enter the title's pipeline descriptions.
+    "SANJAKE_DLSS_PATH",
+    "SANJAKE_DLSS_INT8_DIR",
+    "SANJAKE_STREAMLINE_DIR",
+    "SANJAKE_FSR_PATH",
+    "SANJAKE_XESS_PATH",
     "SANJAKE_LATEWARP_PATH",
 ];
 /// Nor do those with these prefixes.
@@ -736,6 +757,8 @@ mod tests {
             "SANJAKE_XESS_FG", "Sanjake_Input_Script", "SANJAKE_PROMPTS", "SANJAKE_MNK_BINDINGS", "SANJAKE_DS_TRIGGERS",
             "SANJAKE_DS_TRIGGER_STRENGTH", "SANJAKE_DS_TRIGGER_RUMBLE", "SANJAKE_DS_HAPTICS", "SANJAKE_DS_LIGHTBAR",
             "SANJAKE_DS_TOUCHPAD", "SANJAKE_DS_SDL", "SANJAKE_OWNED", "SANJAKE_DSTORAGE_CACHE_GB", "SANJAKE_SUBRENDER_WORKERS",
+            "SANJAKE_DUALSENSE", "SANJAKE_DLSS_PATH", "SANJAKE_DLSS_INT8_DIR", "SANJAKE_STREAMLINE_DIR",
+            "SANJAKE_FSR_PATH", "SANJAKE_XESS_PATH",
             "SANJAKE_ASYNC_COMPUTE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
@@ -744,6 +767,7 @@ mod tests {
         for key in [
             "SANJAKE_INPUT_SCRIPT_2", "SANJAKE_DS_UNKNOWN", "SANJAKE_MIP_BIAS", "SANJAKE_SHADER_REPLACE", "SANJAKE_DLSS_INT8",
             "SANJAKE_MFG_UNLOCKER", "SANJAKE_RT", "VKD3D_CONFIG",
+            "SANJAKE_DUALSENSE_UNKNOWN", "SANJAKE_STREAMLINE_DIR_EXTRA", "SANJAKE_FSR_PATH_EXTRA",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

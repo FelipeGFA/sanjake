@@ -5,6 +5,7 @@
 pub mod hooks;
 pub mod mips;
 pub mod prompts;
+pub mod seed_pipelines;
 pub mod settings;
 pub mod sgd5;
 pub mod spin_fixes;
@@ -32,12 +33,15 @@ pub struct KnownBuild {
     pub denoiser_filters: &'static [CodePatch],
     /// Temporal reflection and GI history, disabled only by SANJAKE_TITLE_DENOISERS=0.
     pub denoiser_histories: &'static [CodePatch],
+    /// Shipped drawn and quad-mask pipeline keys to warm before the local cache has them.
+    pub seed_pipelines: seed_pipelines::SeedPipelines,
 }
 
 /// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Series X 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    seed_pipelines: seed_pipelines::XBOX_SERIES_MASTER,
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),

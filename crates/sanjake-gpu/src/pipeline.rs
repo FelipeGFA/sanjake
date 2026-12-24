@@ -1358,6 +1358,8 @@ pub(crate) fn prepare_host() {
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
+pub use created::seed_pipelines;
+
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();

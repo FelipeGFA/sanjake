@@ -43,7 +43,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     sanjake_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use sanjake_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use sanjake_gpu::pipeline::{save_pipeline_cache, seed_pipelines, stacks_at_stall, wait_until_all_made};
 /// Offline shader cache warming helpers (`sanjake prepare-shaders`).
 pub use sanjake_gpu::shader_cache::{
     prepare_host_for_cache, stats as shader_cache_stats, warm_container,

@@ -1,4 +1,4 @@
-# Otimizações do Vodka e do Clancy no SANJAKE
+# Otimizações do Vodka, Clancy e VIctory Bogdy no SANJAKE
 
 Bases consultadas nesta integração
 
@@ -18,6 +18,28 @@ Os hashes abaixo identificam as implementações de origem. As adaptações pres
 | Clancy `6c55337`, `d0cf712` | `structure.rs`, `emit/threading.rs` | Na tradução dos shaders, testar condições mais recentes primeiro permite compartilhar subárvores. Se a tabela lotar, a tradução tenta a ordem antiga. A avaliação de desvios recusa conclusões com uma tabela incompleta. |
 | Vodka `e4cf540`, Clancy `7ad9b8b`, `9346b15` | `mip_bias.rs`, `indirect.rs`, `list.rs` | Correção da identificação de filtros de comparação, divisão de despachos grandes de rastros e espalhamento de luz e validação de resoluções MSAA. |
 | Clancy `6b75e57`, `c571942` | `mvfg.rs`, `dlssfg.rs`, `host.rs` | Retenção de recursos de quadros anteriores até a conclusão dos comandos. Uma espera que expira não autoriza liberar os recursos nem redimensionar a janela. |
+
+## Integração de Clancy, VIctory Bogdy e Vodka sobre 536c405
+
+| Origem | Adaptação no SANJAKE |
+| --- | --- |
+| Clancy 194d4397 e 43b9be3c | Após mover pelo menos uma textura, a compactação deixa de iniciar novos movimentos ao atingir 1 ms. A ordenação anterior e o término de um movimento em andamento ficam fora desse limite. |
+| Clancy f3b39c34 | Os testes de DirectStorage mantêm a alocação de destino viva durante o uso do endereço. A mudança se limita aos testes. |
+| VIctory Bogdy 2318db0, refill de otormund a25f70de7d | Apenas no pool de upload, uma thread cria o heap e as demais voltam a consultar o espaço. Em reentrada ou após 2 s de espera sem espaço, o chamador pode alocar um buffer individual. `SANJAKE_HEAP_GROW_ONE=0` desativa a coordenação. |
+| VIctory Bogdy 2318db0, zeroretry | Se a criação do buffer de zeros de 64 KiB falhar, a próxima tentativa pode ocorrer no quadro seguinte. Aplica-se a todos os adaptadores. O primeiro sucesso permanece em cache. |
+| Vodka d00d4e7b e manifesto de 330ec304 | Alterar a opção de DualSense ou os caminhos de DLSS, INT8, Streamline, FSR e XeSS preserva as entradas de aquecimento de pipelines. |
+| Vodka c73e2333 | Barreiras D3D12 nos buffers de origem delimitam as cópias de volta à CPU, inclusive quando um shader acabou de escrever os dados. |
+
+## Ports arquiteturais de Vodka, Clancy e VIctory Bogdy
+
+| Origem | Caminho no SANJAKE | Mudança e chave de controle |
+| --- | --- | --- |
+| Vodka (`values.rs`) | `opt/values.rs`, `opt.rs`, `lower.rs`, `shader_cache.rs` | Value Placement tardio em compute shaders AMD (`SANJAKE_PLACE_VALUES`, padrão ligado), com verificação de pico de escalares vivos e máscaras de lane locais em RDNA 2; mantém o caminho medido para `CS_ScreenProbes_ActivateRays` (`39f0e9aeb156a61c`) e máscaras locais nos dois shaders de cache de irradiância em RDNA 2 (`a53a7977fe762268`, `5a51983c7d66607b`). |
+| Clancy (`licm.rs`) | `opt/licm.rs`, `opt.rs`, `lib.rs` | Loop-Invariant Code Motion (`SANJAKE_SHADER_LICM` e `SANJAKE_SHADER_LICM_CBUF`, padrão ligado), preservando variáveis privadas mutáveis (`private_global`, como `loop_stuck`) dentro do loop. Caso surja regressão em sombras direcionais (investigada no Clancy 2.0, `329f0406`), desative com `SANJAKE_SHADER_LICM=0`. |
+| Clancy (`1cb4c2fa`) | `by_hash.rs`, `by_hash/code.rs`, `by_hash/whole.rs`, `shader_replace.rs`, `apps/sanjake/build.rs`, `shaders/replace/shadow_atlas.hlsli` + 7 `.compute.hlsl` | Layout de host do Shadow Atlas (`SANJAKE_SHADOW_ATLAS=1`, opt-in para não quebrar pastas antigas sem `atlas-host/`, exigindo os 7 shaders compatíveis juntos aos 2 escritores traduzidos) e pré-passes de reflexos wave-wide (`SANJAKE_SSR_WAVE_WIDE`, padrão ligado). |
+| VIctory Bogdy (`amd_branches.rs`) | `opt/amd_branches.rs`, `opt.rs` | Dobramento do teste repetido de contagem no shader de skinning (`dd24ff46af3ae6ee`) em AMD sem alterar o join do skip; normalização de branches negados (`branch_on_plain_conditions`) preservada e reexecutada após Value Placement. |
+| Clancy (`stripes.rs`) | `descriptor/host/stripes.rs`, `descriptor/host.rs`, `pipeline/manifest.rs` | Sincronização de descritores por heap configurável (`SANJAKE_DESCRIPTOR_STRIPES=0\|1\|2`: 64, até 1.024 ou até 16.384 locks em cache lines separadas). Runtime-only. |
+| VIctory Bogdy (`framespan.rs`, `amd_upload.rs`) | `host/framespan.rs`, `host/amd_upload.rs`, `host.rs`, `pieces.rs`, `pipeline/manifest.rs` | Medição do tempo real da fila gráfica por timestamps da GPU (`SANJAKE_AMD_GPU_SPAN=1`, AMD Windows, fora do Wine) e opções de upload/geometria AMD (`SANJAKE_AMD_UPLOAD_HEAP`, `SANJAKE_COPY_ON_GRAPHICS`, `SANJAKE_WHOLE_GEOMETRY`, `SANJAKE_GPU_UPLOAD`). Todas runtime-only e opt-in. |
 
 ## Configuração e limites
 
